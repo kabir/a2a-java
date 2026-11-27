@@ -1,7 +1,8 @@
 # P3-T18-D6 progress: shared HTTP transport follow-up (JDK client race after an SSE HTTP error)
 
-Status: **CHECKPOINT, not accepted.** Implementation and tests are written and locally green; the code is **not yet committed**,
-no independent review has run, and the final full verification is still to be repeated on the final tree.
+Status: **Independent review 1 ACCEPTED (non-blocking findings N1-N6 retained below); awaiting coordinator import.** The text below is the
+2026-11-27T11:59Z checkpoint, kept as written except where a "Superseded"/"Correction" note says otherwise. At that checkpoint the code was
+uncommitted and no review had run; since then the code is committed (`b9e1e2a4`), the records are committed and review 1 has reported.
 
 ## Identity, time and model
 - Base `26799fe724633b205a2d4a4f5f8c96114b47e31b`, branch `work/p3-t18-d6`. T19 not touched, T20 not started, no push/PR.
@@ -9,7 +10,7 @@ no independent review has run, and the final full verification is still to be re
   a fresh session does not renew it. Checkpoint written 2026-11-27T11:59Z.
 - Model: requested IBM Bob configured model. Observed model ID unavailable (no telemetry). No Sol/Terra/Luna claim; Astra not used.
 - Private repo `/tmp/p3-t18-d6-m2` (empty at start, populated by the first build); logs `/tmp/p3-t18-d6-logs/`.
-- tmux: session `p3-t18-d6` is the user's implementation session. Review sessions: none started yet (see "Reviews").
+- tmux: session `p3-t18-d6` is the user's implementation session. Review session: `p3-t18-d6-review-1` (see "Reviews").
 
 ## What is demonstrated and what is not
 - **Demonstrated (deterministic):** `JdkA2AHttpClientConnectionReuseTest` forces the interleaving: the terminal callback of call 1
@@ -18,7 +19,7 @@ no independent review has run, and the final full verification is still to be re
   chunked, or SSE completion; follow-up = unary POST, status-aware GET, status-aware POST) with the original signature
   `IOException: fixed content-length: 188, bytes received: 0` (also `...: 11, bytes received: 0` and
   `HTTP/1.1 header parser received no bytes`; GET follow-ups are silently retried by the JDK when no bytes were received, so the test
-  also asserts the follow-up reaches the peer exactly once). The same test passes 16/16 with the fix. The REST and JSON-RPC consumer
+  also asserts the follow-up reaches the peer exactly once). The same test passes with the fix (at this checkpoint 16/16; the file later gained a mid-stream control and has 17 tests: 15 parameterized variants that fail on the base plus 2 controls). The REST and JSON-RPC consumer
   tests fail on the base (`A2AClientException: Failed to send input: java.io.IOException: fixed content-length: 188, bytes received: 0`;
   `Failed to get task: java.io.IOException: fixed content-length: 29, bytes received: 0`) and pass with the fix.
   A **mutating unary POST** follow-up is hit: the peer received it and the client surfaced an I/O error, so the outcome is indeterminate to the caller.
@@ -80,3 +81,51 @@ decide whether a many-run base-vs-fix comparison is required. The final run of t
 
 ## Reviews
 - **Review 1 (fresh full review): tmux session `p3-t18-d6-review-1`**, started 2026-11-27T12:00Z in `/tmp/p3-t18-d6-review-1`, interactive Bob, candidate `5fd3ac2a` (HEAD: code `b9e1e2a4`, records `4920004b`, brief `5fd3ac2a`), brief `reviews/P3-T18-D6-brief.md`. Expected output `reviews/P3-T18-D6-p3-t18-d6-review-1.md`. Not yet complete; its command approvals are given interactively by the implementer for read-only/build commands only.
+
+---
+
+# Update after independent review 1 (2026-11-27T12:22Z; same deadline 13:41:06Z)
+
+Review: [`reviews/P3-T18-D6-p3-t18-d6-review-1.md`](reviews/P3-T18-D6-p3-t18-d6-review-1.md), tmux `p3-t18-d6-review-1`, candidate `5fd3ac2a`
+(code `b9e1e2a4`), verdict **ACCEPTED**, no blocking finding, six non-blocking findings. The reviewer used its own worktrees and Maven repo, and did not edit
+the implementer's tree. Reviewer model: requested IBM Bob configured model, observed ID unavailable. **No test or production code was changed in
+response to the review**, so no targeted re-review or second full review was run; the reviewed code is the final code (`b9e1e2a4`).
+
+## Reproducer on the fixed build, second run (`/tmp/p3-t18-d6-logs/fixed-run2.log`, 11:58:15-12:02:46Z, exit 0)
+`D6Repro` on the fixed classes: CANCEL_AFTER_SIGNAL 1750 iterations, 0 first and 0 second failures; NO_CANCEL 691, 0/0; CANCEL_BEFORE_SIGNAL 686, 0/0.
+Together with run 1 (1155 + 1159), the fixed build shows 0 failures in 4064 CANCEL_AFTER_SIGNAL iterations. This is a consistency check, not proof: the base rate on this
+instance was 1 failure in 8000 requests, so this sample is small and slow (connection reuse, about 85 ms per iteration).
+
+## N1 corrected: the earlier local mid-stream explanation was wrong
+**Superseded:** my "Reading, stated cautiously" paragraph above attributed the one failed fixed run (`expected 0 but was 1`) to a timing-dependent late delivery of the
+JDK's "Request cancelled" error after `cancel()`. Review 1's harness (`/tmp/p3-t18-d6-review-src/mid/`, own base and fix classes) contradicts that:
+- cancel 20 ms after the peer opened the stream, 520 runs each: **base 520/520 and fix 520/520** had exactly one error callback (`IOException: Request cancelled`),
+  always delivered **synchronously inside `cancel()`**, `completion().isCancelled()` always true, no `completeRunnable`, no failure of a later request on the same client;
+- cancel immediately after the peer opened, no delay, 500 runs each: base 442 no callback / 58 callback; fix 452 / 48 (same distribution).
+Accurate reading: the mid-stream test waits for the **peer** to open the stream (`streamOpened`), not for the **client** to have received the response, so the cancel can
+precede the response headers. A cancel before the headers goes through the suppressed `CancellationException` path (no callback); after them, the synchronous
+`IOException` callback. That explains the single failed fixed run and the removed assertion. **No behavioural difference between base and fix was found** in
+1020 comparison runs, and the original failed run and the one-sample base run above remain in the record unchanged. Retained limit (N1): the current
+`cancelMidStreamStillClosesTheOpenConnectionAndALaterRequestSucceeds` can still cancel before the client has the headers, so it does not always exercise the live-stream
+branch (flag false, `source.cancel(true)`); the held-open REST and JSON-RPC suites (`cancellingAHeldOpenObservationClosesItWithoutAnotherRequest`) and the reviewer's harness cover it. Not
+changed (a latch on the client event consumer would fix it; the developer may request it).
+
+## Verification recorded by the reviewer (not rerun by me; unchanged code, per the instruction not to rerun unchanged broad checks)
+- Reuse test on base `http-client/src/main`, 3 runs (12:08:00, 12:20:02, 12:20:08): exit 1, 17 run, **15 failures**, 0 skipped each; with the fix 5 runs, exit 0, 17/0/0/0.
+  (My earlier "15/16" counted before the 17th test existed; correct statement: 15 of 17 fail on the base, the 2 non-parameterized tests are controls.)
+- Consumer tests on base: REST 1 failure, JSON-RPC 1 failure; green with the fix.
+- `-pl http-client,client/transport/spi,client/transport/jsonrpc,client/transport/rest,client/base -am test` (12:04-12:09Z): exit 0; http-client 205/0/0/0, JSON-RPC 99, REST 99, client base 219, http-client-vertx 91 with **3 skips** (Vert.x `Assumption failed: Implementation does not support SSEParserConfig`).
+- `-pl tests/multiversion/rest,tests/multiversion/jsonrpc -am verify` (12:09:28-12:19:02Z, 39 modules): exit 0; multiversion-rest 172/0/0/18, multiversion-jsonrpc 165/0/0/0, reference rest 309/0/0/27, compat03 reference rest 200/0/0/27, transport/jsonrpc 80/0/0/1 (`@Disabled`). All skips pre-existing, none in a changed or new test.
+- My own runs: the module runs recorded in the table above (http-client 204 before the 17th test; the 11:56 reactor run predates the mid-stream test) were **not repeated** on the final tree by me; the reviewer's runs are the evidence for the final code.
+
+## Retained limits N1-N6 and "not verified" (all kept)
+- **N1** mid-stream test may cancel before the headers (above); explanation corrected.
+- **N2** no test covers the 401/403 path (flag deliberately unset, cancel still releases the open exchange) or the oversize-error path; those decisions rest on reading only.
+- **N3** the residual cross-thread window (D2), JDK 17.0.20.1-only source reading, and **HTTP/2 and TLS not tested and not analysed in the records** (the reviewer reasoned HTTP/2 neutral by reading; the test servers are HTTP/1.1 cleartext only). **Unverified.**
+- **N4** consumer tests use a 500 ms time margin (can only false-pass on the base, never fail the fixed code); the REST consumer test calls `selected.close()` outside a `finally`/`@AfterEach` and would leak a transport if an assertion fails.
+- **N5** `Phase3ClientGenerationTest.httpErrorBodies...` with a shared transport is probabilistic (about 1 in 8000 requests); the deterministic reuse test is the proof.
+- **N6** the checkpoint wording "uncommitted / IN PROGRESS / no review" is superseded by this section and the handoff; "15/16" is corrected above.
+- Not verified by anyone: HTTP/2 or TLS behaviour; any JDK other than 17.0.20.1; JDK debug tracing of the interleaving; Vert.x and Android analogues; the original random failure rate with the fix at scale; a loop of `Phase3ClientGenerationTest`; a cancel from another thread inside the pool-return window; the 401/403 and oversize paths beyond reading.
+
+## Reviews (updated)
+- `p3-t18-d6-review-1`: fresh full review of `5fd3ac2a`, 12:00-~12:25Z, **ACCEPTED**, 6 non-blocking findings. No correction made, therefore no targeted re-review or second full review is outstanding.

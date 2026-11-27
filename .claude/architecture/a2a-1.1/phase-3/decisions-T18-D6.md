@@ -28,7 +28,7 @@ Model: requested IBM Bob configured model, observed ID unavailable. Reference: `
 
 ## D3. Tests
 - Strict regression: `JdkA2AHttpClientConnectionReuseTest` (forced interleaving using the peer's view of the client port and a latch; no sleep).
-  It **reliably exercises the race**: RED 15/16 on the base in each of three runs, GREEN 16/16 with the fix (the 17th test is the mid-stream cancel check).
+  It **reliably exercises the race**: RED on the base in each run (my three runs at 16 tests: 15 failures; the reviewer's three runs at 17 tests: 15 failures, the other 2 are controls), GREEN with the fix (the 17th test is the mid-stream cancel check).
 - Consumer tests (`Phase3HttpErrorFollowUpTest`, REST and JSON-RPC): real transports and listeners, deterministic ordering except that the
   peer releases the follow-up body after a 500 ms margin (the cancel has no observable hook). On a slow machine the margin could be missed,
   which would make the base pass spuriously, never make the fixed code fail. Both were RED on the base once each.
@@ -39,3 +39,13 @@ Model: requested IBM Bob configured model, observed ID unavailable. Reference: `
 ## D4. Not done on purpose
 No change to `AbstractSSEEventListener`, transports, protocol behaviour, Vert.x/Android, T19, or any shared status file. No retry added
 (the JDK silently retries idempotent GETs when no response byte was received; mutating POSTs are never retried and the tests assert one send).
+
+## D5. After independent review 1 (ACCEPTED, 2026-11-27)
+- No code or test was changed in response to the review (non-blocking findings only); the accepted code is `b9e1e2a4`. Chosen: record, do not extend scope.
+  Alternative offered to the developer: add a client-side latch to the mid-stream test (N1), tests for the 401/403 and oversize-error paths (N2), and a
+  `finally`/`@AfterEach` close in the REST consumer test (N4); any such change would need a targeted re-review and a fresh full review.
+- **Correction to D2, last bullet:** the claim that the local mid-stream error callback is "timing-dependent after the cancel" was wrong. Review 1's 1020 base-versus-fix runs
+  showed identical behaviour: the JDK delivers `IOException("Request cancelled")` synchronously inside `cancel()` when the client already has the response headers, and nothing
+  when the cancel precedes them; the single failed fixed run came from the test cancelling before the headers. The fix did not change this. The original failed run stays in `progress-T18-D6.md`.
+- Retained, unverified limits (N1-N6): HTTP/2 and TLS (no fixture; reasoned neutral only), JDK versions other than 17.0.20.1, Vert.x/Android analogues, the cross-thread window,
+  the 401/403 and oversize paths beyond reading, the time-based consumer tests (N4), and the probabilistic shared-transport test (N5).
