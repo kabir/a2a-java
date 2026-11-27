@@ -363,6 +363,44 @@ public class EventConsumerTest {
     }
 
     @Test
+    public void cancelledConsumerClosesItsChildQueue() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            EventConsumer consumer = new EventConsumer(eventQueue, executor);
+            CountDownLatch completed = new CountDownLatch(1);
+            consumer.consumeAll().subscribe(new Flow.Subscriber<>() {
+                @Override
+                public void onSubscribe(Flow.Subscription subscription) {
+                    subscription.request(1);
+                }
+
+                @Override
+                public void onNext(EventQueueItem item) {
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                }
+
+                @Override
+                public void onComplete() {
+                    completed.countDown();
+                }
+            });
+            consumer.cancel();
+
+            assertTrue(completed.await(5, TimeUnit.SECONDS), "a cancelled consumer completes its stream");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!eventQueue.isClosed() && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertTrue(eventQueue.isClosed(), "nothing reads a cancelled consumer's child queue, so it must be released");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     public void testCreateAgentRunnableDoneCallbackSetsError() {
         EnhancedRunnable mockRunnable = new EnhancedRunnable() {
             @Override

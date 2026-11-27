@@ -1643,6 +1643,7 @@ public class DefaultRequestHandler implements RequestHandler {
         // Instead of enqueuing and hoping EventConsumer polls it in time, we prepend it
         // directly to the Publisher stream, ensuring synchronous delivery to subscriber
         EventConsumer consumer = new EventConsumer(queue, eventConsumerExecutor);
+        context.setEventConsumerCancelCallback(consumer::cancel);
         Flow.Publisher<EventQueueItem> results = resultAggregator.consumeAndEmit(consumer);
         LOGGER.debug("onSubscribeToTask - prepending initial task snapshot to stream, taskId: {}", params.id());
         return insertingProcessor(

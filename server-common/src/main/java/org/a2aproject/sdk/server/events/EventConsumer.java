@@ -108,6 +108,13 @@ public class EventConsumer {
                             LOGGER.debug("EventConsumer detected cancellation, exiting polling loop for queue {}", System.identityHashCode(queue));
                             completed = true;
                             tube.complete();
+                            // The client is gone, so nothing will read this child queue: release it, otherwise it stays
+                            // registered with the main queue until the task ends. Closing can read the task store.
+                            try {
+                                queue.close(true);
+                            } catch (RuntimeException e) {
+                                LOGGER.warn("Failed to close the queue {} of a cancelled EventConsumer", System.identityHashCode(queue), e);
+                            }
                             return;
                         }
 

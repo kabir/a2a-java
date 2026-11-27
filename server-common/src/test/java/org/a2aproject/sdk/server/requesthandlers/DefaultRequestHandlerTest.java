@@ -71,6 +71,7 @@ import org.a2aproject.sdk.spec.PushNotificationNotSupportedError;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
+import org.a2aproject.sdk.spec.TaskIdParams;
 import org.a2aproject.sdk.spec.TaskNotCancelableError;
 import org.a2aproject.sdk.spec.TaskNotFoundError;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
@@ -2053,6 +2054,39 @@ public class DefaultRequestHandlerTest {
         } finally {
             unrelatedWatcher.close(true);
         }
+    }
+
+    @Test
+    void cancellingASubscribeToTaskStreamReleasesItsChildQueue() throws Exception {
+        Task workingTask = Task.builder()
+                .id("task-subscribe-cancel")
+                .contextId("ctx-subscribe-cancel")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
+                .history(List.of())
+                .artifacts(List.of())
+                .build();
+        taskStore.save(workingTask, false);
+        ServerCallContext context = contextWithEffectiveCard(true);
+        CountDownLatch snapshot = new CountDownLatch(1);
+
+        requestHandler.onSubscribeToTask(new TaskIdParams(workingTask.id()), context)
+                .subscribe(new Flow.Subscriber<>() {
+                    public void onSubscribe(Flow.Subscription subscription) { subscription.request(Long.MAX_VALUE); }
+                    public void onNext(StreamingEventKind event) { snapshot.countDown(); }
+                    public void onError(Throwable throwable) { }
+                    public void onComplete() { }
+                });
+        assertTrue(snapshot.await(5, TimeUnit.SECONDS), "the initial task snapshot");
+        assertEquals(1, queueManager.getActiveChildQueueCount(workingTask.id()), "the subscription's child queue");
+
+        context.invokeEventConsumerCancelCallback();
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (queueManager.getActiveChildQueueCount(workingTask.id()) > 0 && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertEquals(0, queueManager.getActiveChildQueueCount(workingTask.id()),
+                "a client disconnect must release the subscription's child queue");
     }
 
     @Test
