@@ -69,6 +69,7 @@ import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.MessageSendParams;
+import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
@@ -260,6 +261,30 @@ public class GrpcTransport implements VersionedClientTransport {
                 agentCard, context);
         return startObservation(options, "Failed to send streaming input: ", observer ->
                 createAsyncStubWithMetadata(context, payloadAndHeaders).sendStreamingMessage(grpcRequest, observer));
+    }
+
+    /**
+     * Starts the no-cursor ordinary subscription as a decoded observation. A cursor is rejected before any request
+     * because cursor replay is not implemented; a selected 1.0 transport keeps its callback-only subscription.
+     */
+    @Override
+    public TransportObservation observe(ObserveTaskParams request, SpiCallOptions options,
+            @Nullable ClientCallContext context) {
+        checkNotNullParam("request", request);
+        checkNotNullParam("options", options);
+        if (!"1.1".equals(protocolVersion)) {
+            throw new UnsupportedOperationException("Task observation requires protocol version 1.1");
+        }
+        if (request.lastSeenGeneration() != null) {
+            throw new UnsupportedOperationException("Cursor observation is not supported");
+        }
+        org.a2aproject.sdk.grpc.SubscribeToTaskRequest grpcRequest =
+                org.a2aproject.sdk.grpc.SubscribeToTaskRequest.newBuilder()
+                        .setTenant(resolveTenant(request.tenant())).setId(request.id()).build();
+        PayloadAndHeaders payloadAndHeaders = applyInterceptors(SUBSCRIBE_TO_TASK_METHOD, grpcRequest, agentCard,
+                context);
+        return startObservation(options, "Failed to observe task: ", observer ->
+                createAsyncStubWithMetadata(context, payloadAndHeaders).subscribeToTask(grpcRequest, observer));
     }
 
     @Override

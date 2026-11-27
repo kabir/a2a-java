@@ -25,6 +25,7 @@ import org.a2aproject.sdk.compat03.spec.AgentCard_v0_3;
 import org.a2aproject.sdk.compat03.spec.AgentInterface_v0_3;
 import org.a2aproject.sdk.compat03.spec.Message_v0_3;
 import org.a2aproject.sdk.compat03.spec.TaskQueryParams_v0_3;
+import org.a2aproject.sdk.compat03.spec.Task_v0_3;
 import org.a2aproject.sdk.compat03.spec.TextPart_v0_3;
 
 /** Uses the unchanged public 0.3 SDK with its native configured endpoint and wire shape. */
@@ -58,6 +59,30 @@ final class Public03ClientSupport {
             assertNotNull(response.get());
             assertEquals(request.messageId(), response.get().messageId());
             assertEquals("test message", ((TextPart_v0_3) response.get().parts().get(0)).text());
+        }
+    }
+
+    /** Sends one unary message to an existing task with the unchanged public 0.3 SDK and waits for any reply. */
+    static void sendToTask(String endpoint, String taskId, String contextId, String text) throws Exception {
+        try (Handle handle = create(endpoint)) {
+            Message_v0_3 request = new Message_v0_3.Builder().messageId("public03-" + System.nanoTime())
+                    .taskId(taskId).contextId(contextId).role(Message_v0_3.Role.USER)
+                    .parts(new TextPart_v0_3(text)).build();
+            CountDownLatch completed = new CountDownLatch(1);
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            handle.client().sendMessage(request, List.of((event, card) -> completed.countDown()), error -> {
+                failure.set(error);
+                completed.countDown();
+            }, null);
+            assertTrue(completed.await(10, TimeUnit.SECONDS));
+            assertNull(failure.get());
+        }
+    }
+
+    /** Reads a task, with its full history, through the unchanged public 0.3 SDK. */
+    static Task_v0_3 getTask(String endpoint, String taskId) throws Exception {
+        try (Handle handle = create(endpoint)) {
+            return handle.client().getTask(new TaskQueryParams_v0_3(taskId, 100), null);
         }
     }
 

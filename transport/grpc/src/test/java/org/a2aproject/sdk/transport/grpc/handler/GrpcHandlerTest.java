@@ -63,6 +63,7 @@ import org.a2aproject.sdk.spec.Artifact;
 import org.a2aproject.sdk.spec.Event;
 import org.a2aproject.sdk.spec.InternalError;
 import org.a2aproject.sdk.spec.MessageSendParams;
+import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
 import org.a2aproject.sdk.spec.TimelineEntry;
@@ -71,6 +72,7 @@ import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
@@ -120,7 +122,7 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
     }
 
     @Test
-    void selected11StreamingArtifactsAndGuardsStopBeforeAuthorization() throws Exception {
+    void selected11StreamingArtifactsAndGuardsReachCompanionStreamBoundary() throws Exception {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
         GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
         List<SendMessageRequest> requests = List.of(
@@ -136,24 +138,20 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
                         .build());
         for (SendMessageRequest request : requests) {
             StreamRecorder<StreamResponse> recorder = StreamRecorder.create();
-            io.grpc.Context grpcContext = io.grpc.Context.current()
-                    .withValue(org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys.VERSION_HEADER_KEY, "1.1");
-            io.grpc.Context previous = grpcContext.attach();
-            try {
-                handler.sendStreamingMessage(request, recorder);
-            } finally {
-                grpcContext.detach(previous);
-            }
+            withVersion("1.1", () -> handler.sendStreamingMessage(request, recorder));
             recorder.awaitCompletion(5, TimeUnit.SECONDS);
-            Assertions.assertInstanceOf(StatusRuntimeException.class, recorder.getError());
-            assertEquals(Status.Code.FAILED_PRECONDITION,
-                    ((StatusRuntimeException) recorder.getError()).getStatus().getCode());
+            // The default companion boundary refuses advanced input; transport admission must not.
+            assertGrpcReason(recorder, Status.Code.FAILED_PRECONDITION, "UNSUPPORTED_OPERATION");
         }
-        Mockito.verifyNoInteractions(customHandler);
+        ArgumentCaptor<SendInputParams> captor = ArgumentCaptor.forClass(SendInputParams.class);
+        Mockito.verify(customHandler, Mockito.times(2)).onSendInputStream(captor.capture(), Mockito.any());
+        assertEquals(1, captor.getAllValues().get(0).artifactUpdates().size());
+        assertEquals(0L, captor.getAllValues().get(1).configuration().ifGenerationMatch());
+        Mockito.verify(customHandler, Mockito.never()).onMessageSendStream(Mockito.any(), Mockito.any());
     }
 
     @Test
-    void selected11TimelineOptionIsRejectedBeforeCustomHandler() throws Exception {
+    void selected11UnaryTimelineOptionReachesCompanionBoundary() throws Exception {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
         GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
         SendMessageRequest request = SendMessageRequest.newBuilder()
@@ -162,20 +160,136 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
                 .build();
         StreamRecorder<SendMessageResponse> recorder = StreamRecorder.create();
 
-        io.grpc.Context grpcContext = io.grpc.Context.current()
-                .withValue(org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys.VERSION_HEADER_KEY, "1.1");
-        io.grpc.Context previous = grpcContext.attach();
-        try {
-            handler.sendMessage(request, recorder);
-        } finally {
-            grpcContext.detach(previous);
-        }
+        withVersion("1.1", () -> handler.sendMessage(request, recorder));
         recorder.awaitCompletion(5, TimeUnit.SECONDS);
 
-        Assertions.assertInstanceOf(StatusRuntimeException.class, recorder.getError());
-        assertEquals(Status.Code.FAILED_PRECONDITION,
-                ((StatusRuntimeException) recorder.getError()).getStatus().getCode());
+        assertGrpcReason(recorder, Status.Code.FAILED_PRECONDITION, "UNSUPPORTED_OPERATION");
+        ArgumentCaptor<SendInputParams> captor = ArgumentCaptor.forClass(SendInputParams.class);
+        Mockito.verify(customHandler).onSendInput(captor.capture(), Mockito.any());
+        assertEquals(5, captor.getValue().configuration().timelineLength());
+        Mockito.verify(customHandler, Mockito.never()).onMessageSend(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    void selected11DeliveryVersionIsRejectedBeforeCustomHandler() throws Exception {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
+        SendMessageRequest request = SendMessageRequest.newBuilder()
+                .setMessage(GRPC_MESSAGE)
+                .setConfiguration(org.a2aproject.sdk.grpc.SendMessageConfiguration.newBuilder()
+                        .setTaskPushNotificationConfig(TaskPushNotificationConfig.newBuilder()
+                                .setUrl("https://example.invalid/hook").setProtocolVersion("1.1")))
+                .build();
+        StreamRecorder<SendMessageResponse> unary = StreamRecorder.create();
+        StreamRecorder<StreamResponse> streaming = StreamRecorder.create();
+
+        withVersion("1.1", () -> handler.sendMessage(request, unary));
+        withVersion("1.1", () -> handler.sendStreamingMessage(request, streaming));
+        unary.awaitCompletion(5, TimeUnit.SECONDS);
+        streaming.awaitCompletion(5, TimeUnit.SECONDS);
+
+        assertGrpcReason(unary, Status.Code.FAILED_PRECONDITION, "UNSUPPORTED_OPERATION");
+        assertGrpcReason(streaming, Status.Code.FAILED_PRECONDITION, "UNSUPPORTED_OPERATION");
         Mockito.verifyNoInteractions(customHandler);
+    }
+
+    @Test
+    void explicit10AdvancedInputIsRejectedBeforeLegacyDispatch() throws Exception {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        GrpcHandler handler = handlerWithVersion(CARD, customHandler, "1.0");
+        List<SendMessageRequest> requests = List.of(
+                SendMessageRequest.newBuilder().setMessage(GRPC_MESSAGE)
+                        .setConfiguration(org.a2aproject.sdk.grpc.SendMessageConfiguration.newBuilder()
+                                .setIfGenerationMatch(0))
+                        .build(),
+                SendMessageRequest.newBuilder().setMessage(GRPC_MESSAGE)
+                        .setConfiguration(org.a2aproject.sdk.grpc.SendMessageConfiguration.newBuilder()
+                                .setTimelineLength(1))
+                        .build(),
+                SendMessageRequest.newBuilder()
+                        .addArtifactUpdates(org.a2aproject.sdk.grpc.TaskArtifactUpdateEvent.newBuilder()
+                                .setTaskId("task-1").setContextId("context-1")
+                                .setArtifact(org.a2aproject.sdk.grpc.Artifact.newBuilder()
+                                        .setArtifactId("input-1").addParts(Part.newBuilder().setText("payload"))))
+                        .build());
+        for (SendMessageRequest request : requests) {
+            StreamRecorder<SendMessageResponse> unary = StreamRecorder.create();
+            StreamRecorder<StreamResponse> streaming = StreamRecorder.create();
+            withVersion("1.0", () -> handler.sendMessage(request, unary));
+            withVersion("1.0", () -> handler.sendStreamingMessage(request, streaming));
+            unary.awaitCompletion(5, TimeUnit.SECONDS);
+            streaming.awaitCompletion(5, TimeUnit.SECONDS);
+            assertGrpcReason(unary, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
+            assertGrpcReason(streaming, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
+        }
+        Mockito.verifyNoInteractions(customHandler);
+    }
+
+    @Test
+    void timelineLengthOnQueriesIsForwardedFor11AndRejectedForExplicit10() throws Exception {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        Mockito.when(customHandler.onGetTask(Mockito.any(), Mockito.any())).thenReturn(MINIMAL_TASK);
+        Mockito.when(customHandler.onListTasks(Mockito.any(), Mockito.any()))
+                .thenReturn(new org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult(List.of(MINIMAL_TASK), 1, 1, null));
+        GrpcHandler handler11 = handlerWithVersion(selected11Card(), customHandler, "1.1");
+        StreamRecorder<Task> get = StreamRecorder.create();
+        StreamRecorder<ListTasksResponse> list = StreamRecorder.create();
+
+        withVersion("1.1", () -> handler11.getTask(GetTaskRequest.newBuilder()
+                .setId(MINIMAL_TASK.id()).setTimelineLength(2).build(), get));
+        withVersion("1.1", () -> handler11.listTasks(ListTasksRequest.newBuilder()
+                .setTimelineLength(2).build(), list));
+        get.awaitCompletion(5, TimeUnit.SECONDS);
+        list.awaitCompletion(5, TimeUnit.SECONDS);
+
+        Assertions.assertNull(get.getError());
+        Assertions.assertNull(list.getError());
+        ArgumentCaptor<org.a2aproject.sdk.spec.TaskQueryParams> getCaptor =
+                ArgumentCaptor.forClass(org.a2aproject.sdk.spec.TaskQueryParams.class);
+        Mockito.verify(customHandler).onGetTask(getCaptor.capture(), Mockito.any());
+        assertEquals(2, getCaptor.getValue().timelineLength());
+        ArgumentCaptor<org.a2aproject.sdk.spec.ListTasksParams> listCaptor =
+                ArgumentCaptor.forClass(org.a2aproject.sdk.spec.ListTasksParams.class);
+        Mockito.verify(customHandler).onListTasks(listCaptor.capture(), Mockito.any());
+        assertEquals(2, listCaptor.getValue().timelineLength());
+
+        RequestHandler legacyHandler = Mockito.mock(RequestHandler.class);
+        GrpcHandler handler10 = handlerWithVersion(CARD, legacyHandler, "1.0");
+        StreamRecorder<Task> get10 = StreamRecorder.create();
+        StreamRecorder<ListTasksResponse> list10 = StreamRecorder.create();
+        withVersion("1.0", () -> handler10.getTask(GetTaskRequest.newBuilder()
+                .setId(MINIMAL_TASK.id()).setTimelineLength(2).build(), get10));
+        withVersion("1.0", () -> handler10.listTasks(ListTasksRequest.newBuilder()
+                .setTimelineLength(2).build(), list10));
+        get10.awaitCompletion(5, TimeUnit.SECONDS);
+        list10.awaitCompletion(5, TimeUnit.SECONDS);
+        assertGrpcReason(get10, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
+        assertGrpcReason(list10, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
+        Mockito.verifyNoInteractions(legacyHandler);
+    }
+
+    @Test
+    void taskGenerationMismatchIsTypedErrorInfoForUnaryAndStreaming() throws Exception {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        Mockito.when(customHandler.onSendInput(Mockito.any(), Mockito.any()))
+                .thenThrow(new org.a2aproject.sdk.spec.TaskGenerationMismatchError());
+        Mockito.when(customHandler.onSendInputStream(Mockito.any(), Mockito.any()))
+                .thenThrow(new org.a2aproject.sdk.spec.TaskGenerationMismatchError());
+        GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
+        SendMessageRequest request = SendMessageRequest.newBuilder().setMessage(GRPC_MESSAGE)
+                .setConfiguration(org.a2aproject.sdk.grpc.SendMessageConfiguration.newBuilder()
+                        .setIfGenerationMatch(3))
+                .build();
+        StreamRecorder<SendMessageResponse> unary = StreamRecorder.create();
+        StreamRecorder<StreamResponse> streaming = StreamRecorder.create();
+
+        withVersion("1.1", () -> handler.sendMessage(request, unary));
+        withVersion("1.1", () -> handler.sendStreamingMessage(request, streaming));
+        unary.awaitCompletion(5, TimeUnit.SECONDS);
+        streaming.awaitCompletion(5, TimeUnit.SECONDS);
+
+        assertGrpcReason(unary, Status.Code.ABORTED, "TASK_GENERATION_MISMATCH");
+        assertGrpcReason(streaming, Status.Code.ABORTED, "TASK_GENERATION_MISMATCH");
     }
 
     @Test
@@ -2046,6 +2160,21 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
                 .setTenant("bad/tenant").build(), recorder);
 
         assertGrpcReason(recorder, Status.Code.INTERNAL, "INTERNAL");
+    }
+
+    private static void withVersion(String version, org.junit.jupiter.api.function.Executable call) throws Exception {
+        io.grpc.Context grpcContext = io.grpc.Context.current()
+                .withValue(org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys.VERSION_HEADER_KEY, version);
+        io.grpc.Context previous = grpcContext.attach();
+        try {
+            call.execute();
+        } catch (Exception | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IllegalStateException(t);
+        } finally {
+            grpcContext.detach(previous);
+        }
     }
 
     private AgentCard selected11Card() {

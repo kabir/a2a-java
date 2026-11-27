@@ -69,6 +69,7 @@ import org.a2aproject.sdk.spec.JSONParseError;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.Message;
+import org.a2aproject.sdk.spec.MessageSendConfiguration;
 import org.a2aproject.sdk.spec.MessageSendParams;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
@@ -227,7 +228,7 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             EventKind taskOrMessage;
             if (context.getVersionPolicy().supportsPhase2Output()) {
                 SendInputParams params = FromProto.sendInputParams(canonicalRequest);
-                rejectUnsupportedInputOptions(params);
+                rejectDeliveryVersion(params.configuration());
                 Message message = params.message();
                 if (message != null) {
                     InputModeValidator.validate(message, Objects.requireNonNull(context.getEffectiveAgentCard()).card());
@@ -266,7 +267,7 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             ServerCallContext context = createCallContext(responseObserver, tenant);
             TaskQueryParams params = FromProto.taskQueryParams(
                     request.toBuilder().setTenant(canonicalTenant(context)).build());
-            rejectUnsupportedQuery(params);
+            rejectUnsupportedQuery(params, context);
             Task task = getRequestHandler().onGetTask(params, context);
             if (task != null) {
                 responseObserver.onNext(ToProto.task(VersionedOutputProjector.projectTask(task,
@@ -294,7 +295,7 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             ServerCallContext context = createCallContext(responseObserver, tenant);
             org.a2aproject.sdk.spec.ListTasksParams params = FromProto.listTasksParams(
                     request.toBuilder().setTenant(canonicalTenant(context)).build());
-            rejectUnsupportedListOptions(params);
+            rejectLegacyTimeline(params.timelineLength(), context);
             ListTasksResult result = getRequestHandler().onListTasks(params, context);
             ListTasksResult projected = new ListTasksResult(result.tasks().stream()
                     .map(task -> VersionedOutputProjector.projectTask(task, context.getVersionPolicy())).toList(),
@@ -462,7 +463,7 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             Flow.Publisher<StreamingEventKind> publisher;
             if (context.getVersionPolicy().supportsPhase2Output()) {
                 SendInputParams params = FromProto.sendInputParams(canonicalRequest);
-                rejectUnsupportedStreamingInput(params);
+                rejectDeliveryVersion(params.configuration());
                 Message message = params.message();
                 if (message != null) {
                     InputModeValidator.validate(message, Objects.requireNonNull(context.getEffectiveAgentCard()).card());
@@ -743,17 +744,10 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
      * @see CallContextFactory
      * @see org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys
      */
-    private static void rejectUnsupportedInputOptions(SendInputParams params) throws UnsupportedOperationError {
-        if (params.configuration() != null
-                && (params.configuration().timelineLength() != null
-                        || params.configuration().taskPushNotificationConfig() != null
-                                && params.configuration().taskPushNotificationConfig().protocolVersion() != null)) {
-            throw new UnsupportedOperationError();
-        }
-    }
-
-    private static void rejectUnsupportedStreamingInput(SendInputParams params) throws UnsupportedOperationError {
-        if (!params.artifactUpdates().isEmpty() || hasAdvancedConfiguration(params)) {
+    private static void rejectDeliveryVersion(@Nullable MessageSendConfiguration configuration)
+            throws UnsupportedOperationError {
+        if (configuration != null && configuration.taskPushNotificationConfig() != null
+                && configuration.taskPushNotificationConfig().protocolVersion() != null) {
             throw new UnsupportedOperationError();
         }
     }
@@ -772,17 +766,19 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
                                 && params.configuration().taskPushNotificationConfig().protocolVersion() != null);
     }
 
-    private static void rejectUnsupportedQuery(TaskQueryParams params) throws A2AError {
-        if (params.currentGeneration() != null && params.currentGeneration() < 0) {
-            throw new InvalidParamsError("currentGeneration must be non-negative");
-        }
-        if (params.currentGeneration() != null || params.timelineLength() != null) {
+    private static void rejectLegacyTimeline(@Nullable Integer timelineLength, ServerCallContext context)
+            throws UnsupportedOperationError {
+        if (timelineLength != null && context.getVersionPolicy() == ServerVersionPolicy.V1_0) {
             throw new UnsupportedOperationError();
         }
     }
 
-    private static void rejectUnsupportedListOptions(org.a2aproject.sdk.spec.ListTasksParams params) throws A2AError {
-        if (params.timelineLength() != null) {
+    private static void rejectUnsupportedQuery(TaskQueryParams params, ServerCallContext context) throws A2AError {
+        rejectLegacyTimeline(params.timelineLength(), context);
+        if (params.currentGeneration() != null && params.currentGeneration() < 0) {
+            throw new InvalidParamsError("currentGeneration must be non-negative");
+        }
+        if (params.currentGeneration() != null) {
             throw new UnsupportedOperationError();
         }
     }
