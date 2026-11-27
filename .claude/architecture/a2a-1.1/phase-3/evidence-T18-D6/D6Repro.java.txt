@@ -1,0 +1,115 @@
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import org.a2aproject.sdk.client.http.A2AHttpClient;
+import org.a2aproject.sdk.client.http.JdkA2AHttpClient;
+
+/**
+ * D6 bounded repro: shared JdkA2AHttpClient, status-aware SSE call that receives an HTTP error response, the error
+ * consumer completes a waiter ("observation.fail") and then cancels the call (AbstractSSEEventListener order);
+ * the waiter immediately issues the next request on the same client.
+ * Modes: CANCEL_AFTER_SIGNAL (production order), NO_CANCEL, CANCEL_BEFORE_SIGNAL.
+ */
+public class D6Repro {
+    static final String NOT_FOUND = "{\"error\":{\"code\":404,\"message\":\"Task not found\",\"details\":["
+            + "{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"TASK_NOT_FOUND\"}]}}";
+    static final String MISMATCH = "{\"error\":{\"code\":409,\"message\":\"generation mismatch\","
+            + "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\","
+            + "\"reason\":\"TASK_GENERATION_MISMATCH\",\"metadata\":{\"taskId\":\"task-409\"}}]}}";
+
+    enum Mode { CANCEL_AFTER_SIGNAL, NO_CANCEL, CANCEL_BEFORE_SIGNAL }
+
+    public static void main(String[] args) throws Exception {
+        int iterations = Integer.parseInt(args[0]);
+        long budgetMillis = Long.parseLong(args[1]);
+        System.out.println("java " + System.getProperty("java.version") + " cpus=" + Runtime.getRuntime().availableProcessors()
+                + " notFoundLen=" + NOT_FOUND.length() + " mismatchLen=" + MISMATCH.length());
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newCachedThreadPool());
+        server.createContext("/", D6Repro::handle);
+        server.start();
+        String base = "http://127.0.0.1:" + server.getAddress().getPort();
+        try {
+            for (Mode mode : Mode.values()) {
+                if (args.length > 2 && !args[2].equals(mode.name())) continue;
+                run(mode, base, iterations, budgetMillis);
+            }
+        } finally {
+            server.stop(0);
+            System.exit(0);
+        }
+    }
+
+    static void handle(HttpExchange exchange) throws IOException {
+        exchange.getRequestBody().readAllBytes();
+        boolean first = exchange.getRequestURI().getPath().contains("missing");
+        byte[] body = (first ? NOT_FOUND : MISMATCH).getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", "application/json");
+        exchange.sendResponseHeaders(first ? 404 : 409, body.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+            out.write(body);
+        }
+    }
+
+    static Throwable errorOf(A2AHttpClient client, String url, Mode mode, int status) throws Exception {
+        CountDownLatch signalled = new CountDownLatch(1);
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        AtomicReference<A2AHttpClient.AsyncSSECall> call = new AtomicReference<>();
+        CountDownLatch callSet = new CountDownLatch(1);
+        A2AHttpClient.AsyncSSECall created = client.createGet().url(url).addHeader("Accept", "text/event-stream")
+                .getAsyncSSECallStatusAware(event -> { }, failure -> {
+                    error.set(failure);
+                    try {
+                        callSet.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (mode == Mode.CANCEL_BEFORE_SIGNAL) {
+                        call.get().cancel();
+                    }
+                    signalled.countDown();
+                    if (mode == Mode.CANCEL_AFTER_SIGNAL) {
+                        call.get().cancel();
+                    }
+                }, () -> signalled.countDown());
+        call.set(created);
+        callSet.countDown();
+        if (!signalled.await(10, TimeUnit.SECONDS)) {
+            return new IllegalStateException("no signal in 10s for " + url);
+        }
+        return error.get();
+    }
+
+    static void run(Mode mode, String base, int iterations, long budgetMillis) throws Exception {
+        A2AHttpClient client = new JdkA2AHttpClient();
+        long end = System.currentTimeMillis() + budgetMillis;
+        int done = 0;
+        int secondFailures = 0;
+        int firstFailures = 0;
+        List<String> samples = new ArrayList<>();
+        for (; done < iterations && System.currentTimeMillis() < end; done++) {
+            Throwable first = errorOf(client, base + "/tasks/missing-" + done + ":subscribe", mode, 404);
+            if (!(first != null && first.getCause() != null && String.valueOf(first.getCause()).contains("404"))) {
+                firstFailures++;
+                if (samples.size() < 3) samples.add("first#" + done + ": " + first);
+            }
+            Throwable second = errorOf(client, base + "/tasks/other-" + done + ":subscribe", mode, 409);
+            boolean typed = second != null && second.getCause() != null && String.valueOf(second.getCause()).contains("409");
+            if (!typed) {
+                secondFailures++;
+                if (samples.size() < 3) samples.add("second#" + done + ": " + second);
+            }
+        }
+        System.out.println("RESULT mode=" + mode + " iterations=" + done + " firstFailures=" + firstFailures
+                + " secondFailures=" + secondFailures + " samples=" + samples);
+    }
+}

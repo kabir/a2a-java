@@ -1,0 +1,19 @@
+2026-11-27T10:27:47Z
+RESULT mode=CANCEL_AFTER_SIGNAL iterations=1500 firstFailures=0 secondFailures=0 samples=[]
+RESULT mode=NO_CANCEL iterations=295 firstFailures=0 secondFailures=0 samples=[]
+RESULT mode=CANCEL_BEFORE_SIGNAL iterations=1500 firstFailures=0 secondFailures=0 samples=[]
+2026-11-27T10:28:14Z
+RESULT mode=CANCEL_AFTER_SIGNAL iterations=1500 firstFailures=1 secondFailures=0 samples=[first#387: java.io.IOException: fixed content-length: 140, bytes received: 0]
+RESULT mode=NO_CANCEL iterations=294 firstFailures=0 secondFailures=0 samples=[]
+RESULT mode=CANCEL_BEFORE_SIGNAL iterations=1500 firstFailures=0 secondFailures=0 samples=[]
+2026-11-27T10:28:54Z
+RESULT mode=NO_CANCEL iterations=712 firstFailures=0 secondFailures=0 samples=[]
+2026-11-27T10:29:55Z
+2026-11-27T10:30:03Z
+RESULT mode=CANCEL_AFTER_SIGNAL iterations=4000 firstFailures=2 secondFailures=1 samples=[first#63: java.io.IOException: fixed content-length: 140, bytes received: 0, second#222: java.io.IOException: fixed content-length: 188, bytes received: 0, first#755: java.io.IOException: fixed content-length: 140, bytes received: 0]
+RESULT mode=CANCEL_BEFORE_SIGNAL iterations=4000 firstFailures=0 secondFailures=0 samples=[]
+2026-11-27T10:30:10Z
+(first 300-iteration run, 2026-11-27 ~10:26Z, from console:)
+RESULT mode=CANCEL_AFTER_SIGNAL iterations=300 firstFailures=2 secondFailures=2 samples=[first#50: java.io.IOException: fixed content-length: 140, bytes received: 0, second#80: java.io.IOException: fixed content-length: 188, bytes received: 0, second#112: ...]
+RESULT mode=NO_CANCEL iterations=300 firstFailures=0 secondFailures=0
+RESULT mode=CANCEL_BEFORE_SIGNAL iterations=300 firstFailures=0 secondFailures=0
