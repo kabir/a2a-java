@@ -155,6 +155,33 @@ class Phase3GrpcPublicClientTest {
     }
 
     @ParameterizedTest
+    @EnumSource(Route.class)
+    void generationsAboveIntRangeAreReducedAndGuardedUnchanged(Route route) throws Exception {
+        long big = 5_000_000_000L;
+        long latest = route.streaming() ? big + 1 : big;
+        try (Peer peer = new Peer()) {
+            peer.unary = unary(task(big));
+            peer.stream = out -> {
+                out.onNext(frame(task(big)));
+                out.onNext(frame(statusUpdate(big + 1)));
+                out.onCompleted();
+            };
+            Client client = client(peer, "1.1", route.streaming());
+            List<ClientEvent> events = new CopyOnWriteArrayList<>();
+            runEntry(client, route, events);
+            assertEquals(latest, lastTask(events).generation());
+            int before = peer.requests.size();
+
+            client.sendInput(guarded(latest), List.of(), error -> { }, null);
+
+            assertTrue(peer.awaitRequests(before + 1));
+            SendMessageRequest sent = assertInstanceOf(SendMessageRequest.class, peer.requests.get(before));
+            assertEquals(latest, sent.getConfiguration().getIfGenerationMatch());
+            client.close();
+        }
+    }
+
+    @ParameterizedTest
     @EnumSource(value = Route.class, names = {"SEND_STREAMING", "SUBSCRIBE_NO_CURSOR"})
     void streamingSendAndNoCursorObserveReduceTheSameStampsTimelineAndMessageCounts(Route route) throws Exception {
         try (Peer peer = new Peer()) {

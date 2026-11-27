@@ -643,7 +643,8 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
                     } else {
                         handleInternalError(responseObserver, throwable);
                     }
-                    completeStream();
+                    // handleError/handleInternalError already terminate the call: mark it so completeStream is a no-op.
+                    completed.set(true);
                 }
 
                 @Override
@@ -768,7 +769,7 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
 
     private static void rejectLegacyTimeline(@Nullable Integer timelineLength, ServerCallContext context)
             throws UnsupportedOperationError {
-        if (timelineLength != null && context.getVersionPolicy() == ServerVersionPolicy.V1_0) {
+        if (timelineLength != null && context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
             throw new UnsupportedOperationError();
         }
     }

@@ -58,6 +58,8 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(20)
 class Phase3ClientGenerationTest {
 
+    private final java.util.concurrent.atomic.AtomicInteger terminals = new java.util.concurrent.atomic.AtomicInteger();
+
     private static final Metadata.Key<String> VERSION_KEY = Metadata.Key.of("a2a-version",
             Metadata.ASCII_STRING_MARSHALLER);
 
@@ -86,6 +88,8 @@ class Phase3ClientGenerationTest {
             assertFalse(sent.hasLastSeenGeneration(), "A no-cursor observation must not send a generation cursor");
             assertEquals("tenant-default", sent.getTenant());
             assertEquals(List.of("1.1"), peer.versions);
+            Thread.sleep(100);
+            assertEquals(1, terminals.get(), "exactly one terminal signal per observation");
             selected.close();
         }
     }
@@ -157,6 +161,30 @@ class Phase3ClientGenerationTest {
     }
 
     @Test
+    void generationsAboveIntRangeAreReportedUnchanged() throws Exception {
+        long big = 5_000_000_000L;
+        try (Peer peer = new Peer()) {
+            peer.script = out -> {
+                out.onNext(StreamResponse.newBuilder().setTask(task("task-long", big)).build());
+                out.onNext(status("task-long", big + 1));
+                out.onNext(ToProto.streamResponse(messageUpdate("task-long", big + 2, "m-long")));
+                out.onCompleted();
+            };
+            GrpcTransport selected = transport(peer.card(), "1.1");
+            List<TransportFrame> frames = new CopyOnWriteArrayList<>();
+            TransportObservation observation = selected.observe(new ObserveTaskParams("task-long", null, null),
+                    SpiCallOptions.defaults(), null);
+            assertTrue(collect(observation, frames).await(5, TimeUnit.SECONDS));
+
+            assertEquals(3, frames.size());
+            assertEquals(big, ((Task) frames.get(0).event()).generation());
+            assertEquals(big + 1, ((TaskStatusUpdateEvent) frames.get(1).event()).generation());
+            assertEquals(big + 2, ((TaskMessageUpdateEvent) frames.get(2).event()).generation());
+            selected.close();
+        }
+    }
+
+    @Test
     void streamErrorEnvelopeFailsTheObservationWithItsTypedError() throws Exception {
         try (Peer peer = new Peer()) {
             peer.script = out -> {
@@ -177,6 +205,8 @@ class Phase3ClientGenerationTest {
             assertEquals(TransportEnd.Kind.FAILED, end.kind());
             assertTrue(hasCause(end.cause(), TaskNotFoundError.class), () -> "typed error expected: " + end.cause());
             assertTrue(frames.isEmpty());
+            Thread.sleep(100);
+            assertEquals(1, terminals.get(), "exactly one terminal signal per observation");
             selected.close();
         }
     }
@@ -259,13 +289,13 @@ class Phase3ClientGenerationTest {
         return false;
     }
 
-    private static CountDownLatch collect(TransportObservation observation, List<TransportFrame> frames) {
+    private CountDownLatch collect(TransportObservation observation, List<TransportFrame> frames) {
         CountDownLatch completed = new CountDownLatch(1);
         observation.frames().subscribe(new Flow.Subscriber<>() {
             @Override public void onSubscribe(Flow.Subscription subscription) { subscription.request(Long.MAX_VALUE); }
             @Override public void onNext(TransportFrame frame) { frames.add(frame); }
-            @Override public void onError(Throwable failure) { completed.countDown(); }
-            @Override public void onComplete() { completed.countDown(); }
+            @Override public void onError(Throwable failure) { terminals.incrementAndGet(); completed.countDown(); }
+            @Override public void onComplete() { terminals.incrementAndGet(); completed.countDown(); }
         });
         return completed;
     }

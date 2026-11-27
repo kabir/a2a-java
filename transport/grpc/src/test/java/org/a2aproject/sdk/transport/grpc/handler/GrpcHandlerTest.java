@@ -1,6 +1,7 @@
 package org.a2aproject.sdk.transport.grpc.handler;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.net.URL;
@@ -290,6 +291,95 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
 
         assertGrpcReason(unary, Status.Code.ABORTED, "TASK_GENERATION_MISMATCH");
         assertGrpcReason(streaming, Status.Code.ABORTED, "TASK_GENERATION_MISMATCH");
+    }
+
+    @Test
+    void streamErrorTerminatesTheCallExactlyOnce() throws Exception {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        Mockito.when(customHandler.onSendInputStream(Mockito.any(), Mockito.any())).thenReturn(subscriber -> {
+            subscriber.onSubscribe(new java.util.concurrent.Flow.Subscription() {
+                @Override
+                public void request(long n) {
+                }
+
+                @Override
+                public void cancel() {
+                }
+            });
+            subscriber.onError(new org.a2aproject.sdk.spec.TaskGenerationMismatchError());
+        });
+        GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
+        java.util.concurrent.atomic.AtomicInteger errors = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger completions = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger values = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.CountDownLatch errored = new java.util.concurrent.CountDownLatch(1);
+        StreamObserver<StreamResponse> observer = new StreamObserver<>() {
+            @Override
+            public void onNext(StreamResponse value) {
+                values.incrementAndGet();
+            }
+
+            @Override
+            public void onError(Throwable t) {
+                errors.incrementAndGet();
+                errored.countDown();
+            }
+
+            @Override
+            public void onCompleted() {
+                completions.incrementAndGet();
+            }
+        };
+
+        withVersion("1.1", () -> handler.sendStreamingMessage(SendMessageRequest.newBuilder()
+                .setMessage(GRPC_MESSAGE).build(), observer));
+        assertTrue(errored.await(5, TimeUnit.SECONDS));
+        Thread.sleep(200);
+
+        assertEquals(1, errors.get());
+        assertEquals(0, completions.get(), "an errored call must not also complete");
+        assertEquals(0, values.get());
+    }
+
+    @Test
+    void generationsAboveIntRangeAreForwardedUnchanged() throws Exception {
+        long guard = 5_000_000_001L;
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
+        SendMessageRequest request = SendMessageRequest.newBuilder().setMessage(GRPC_MESSAGE)
+                .setConfiguration(org.a2aproject.sdk.grpc.SendMessageConfiguration.newBuilder()
+                        .setIfGenerationMatch(guard))
+                .build();
+        StreamRecorder<SendMessageResponse> recorder = StreamRecorder.create();
+
+        withVersion("1.1", () -> handler.sendMessage(request, recorder));
+        recorder.awaitCompletion(5, TimeUnit.SECONDS);
+
+        ArgumentCaptor<SendInputParams> captor = ArgumentCaptor.forClass(SendInputParams.class);
+        Mockito.verify(customHandler).onSendInput(captor.capture(), Mockito.any());
+        assertEquals(guard, captor.getValue().configuration().ifGenerationMatch());
+    }
+
+    @Test
+    void unspecifiedVersionStillRejectsTimelineOnQueries() throws Exception {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        AgentCard card = AgentCard.builder(CARD).supportedInterfaces(List.of(
+                new AgentInterface("GRPC", "http://localhost:9999", null, "0.3"),
+                new AgentInterface("GRPC", "http://localhost:9999", null, "1.0"),
+                new AgentInterface("GRPC", "http://localhost:9999", null, "1.1"))).build();
+        GrpcHandler handler = handlerWithVersion(card, customHandler, null);
+        StreamRecorder<Task> get = StreamRecorder.create();
+        StreamRecorder<ListTasksResponse> list = StreamRecorder.create();
+
+        withVersion(null, () -> handler.getTask(GetTaskRequest.newBuilder()
+                .setId(MINIMAL_TASK.id()).setTimelineLength(2).build(), get));
+        withVersion(null, () -> handler.listTasks(ListTasksRequest.newBuilder().setTimelineLength(2).build(), list));
+        get.awaitCompletion(5, TimeUnit.SECONDS);
+        list.awaitCompletion(5, TimeUnit.SECONDS);
+
+        assertGrpcReason(get, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
+        assertGrpcReason(list, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
+        Mockito.verifyNoInteractions(customHandler);
     }
 
     @Test
@@ -2162,7 +2252,7 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
         assertGrpcReason(recorder, Status.Code.INTERNAL, "INTERNAL");
     }
 
-    private static void withVersion(String version, org.junit.jupiter.api.function.Executable call) throws Exception {
+    private static void withVersion(@org.jspecify.annotations.Nullable String version, org.junit.jupiter.api.function.Executable call) throws Exception {
         io.grpc.Context grpcContext = io.grpc.Context.current()
                 .withValue(org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys.VERSION_HEADER_KEY, version);
         io.grpc.Context previous = grpcContext.attach();
@@ -2183,7 +2273,8 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
                 .build();
     }
 
-    private GrpcHandler handlerWithVersion(AgentCard card, RequestHandler customHandler, String version) {
+    private GrpcHandler handlerWithVersion(AgentCard card, RequestHandler customHandler,
+            @org.jspecify.annotations.Nullable String version) {
         return new TestGrpcHandler(card, customHandler, internalExecutor) {
             @Override
             protected CallContextFactory getCallContextFactory() {

@@ -22,7 +22,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import org.a2aproject.sdk.client.transport.spi.ClientTransport;
+import org.a2aproject.sdk.client.transport.spi.SpiCallOptions;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallInterceptor;
 import org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders;
@@ -40,6 +40,7 @@ import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.MessageSendParams;
+import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.TaskIdParams;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskQueryParams;
@@ -335,7 +336,7 @@ class GrpcTransportTest {
         assertEquals(TASK_ID, result.taskId());
         assertEquals(CALLBACK_URL, result.url());
     }
-    private static List<Consumer<ClientCallContext>> operations(ClientTransport transport) {
+    private static List<Consumer<ClientCallContext>> operations(GrpcTransport transport) {
         MessageSendParams message = MessageSendParams.builder().message(Message.builder()
                 .messageId("message").role(Message.Role.ROLE_USER).parts(List.of(new TextPart("hello"))).build()).build();
         return List.of(
@@ -350,6 +351,7 @@ class GrpcTransportTest {
                 context -> transport.listTaskPushNotificationConfigurations(new ListTaskPushNotificationConfigsParams("task"), context),
                 context -> transport.deleteTaskPushNotificationConfigurations(new DeleteTaskPushNotificationConfigParams("task", "config"), context),
                 context -> transport.subscribeToTask(new TaskIdParams("task"), event -> { }, error -> { }, context),
+                context -> transport.observe(new ObserveTaskParams("task", null, null), SpiCallOptions.defaults(), context),
                 context -> transport.getExtendedAgentCard(new GetExtendedAgentCardParams(null), context));
     }
 
