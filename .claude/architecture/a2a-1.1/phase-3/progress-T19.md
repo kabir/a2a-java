@@ -35,7 +35,7 @@ evidence (all `-B -ntp -Dmaven.repo.local=/tmp/p3-t19-m2`):
 | **req1c (plan check 1, on `191a300a5`)** | exact plan command 1 | exit 0: GrpcHandlerTest 74, GrpcErrorMapperTest 10, grpc Phase2PublicClientTest 5, grpc Phase3ClientGenerationTest 10 (+19+7 JSON-RPC namesakes via `-am`), 0 failures/skips |
 | **req2c (plan check 2, on `191a300a5`)** | exact plan command 2 | exit 0: `Phase3GrpcMutationTest` 22/22, 0 skips |
 
-Backstop: user extensions 08:53, 10:06 and 11:33Z (final deadline 14:06Z); final full review accepted 14:06Z.
+Backstop: user extensions 08:53, 10:06 and 11:33Z (deadline 14:06Z); final full review accepted 14:06Z. At 14:06Z the user added two more hours (extension 4, deadline 16:06Z) to finish the handoff; no check was weakened. Recorded in `/tmp/p3-t19-logs/deadlines.txt`.
 
 ## Scenario coverage (gRPC)
 
