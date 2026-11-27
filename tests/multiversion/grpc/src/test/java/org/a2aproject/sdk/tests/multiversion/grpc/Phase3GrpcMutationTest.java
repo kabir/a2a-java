@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import jakarta.inject.Inject;
@@ -22,6 +23,7 @@ import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.MetadataUtils;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
+import org.a2aproject.sdk.client.Client;
 import org.a2aproject.sdk.client.ClientBuilder;
 import org.a2aproject.sdk.client.transport.grpc.GrpcManagedChannelOptions;
 import org.a2aproject.sdk.client.transport.grpc.GrpcTransport;
@@ -53,6 +55,7 @@ import org.a2aproject.sdk.spec.TaskIdParams;
 import org.a2aproject.sdk.spec.TaskMessageUpdateEvent;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.Test;
 
 /** P3-T19 gRPC production slice: the shared scenarios against the real reference gRPC server. */
 @QuarkusTest
@@ -240,6 +243,33 @@ public class Phase3GrpcMutationTest extends Phase3MutationScenarios {
             channel.shutdownNow();
             channel.awaitTermination(10, TimeUnit.SECONDS);
         }
+    }
+
+    @Test
+    public void closingAPublicSubscriptionReleasesTheServerChildQueue() throws Exception {
+        Task base = createWorkingTask();
+        Client subscriber = open("1.1", true, false);
+        CountDownLatch snapshot = new CountDownLatch(1);
+        subscriber.subscribeToTask(new TaskIdParams(base.id()), List.of((event, card) -> snapshot.countDown()),
+                error -> { }, null);
+        assertTrue(snapshot.await(10, TimeUnit.SECONDS), "initial snapshot");
+        assertTrue(awaitChildQueueCount(base.id(), 1), "the open subscription holds one child queue");
+
+        subscriber.close();
+
+        assertTrue(awaitChildQueueCount(base.id(), 0),
+                "the cancelled subscription releases its child queue, count=" + childQueueCount(base.id()));
+    }
+
+    private boolean awaitChildQueueCount(String taskId, int expected) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (System.nanoTime() < deadline) {
+            if (childQueueCount(taskId) == expected) {
+                return true;
+            }
+            Thread.sleep(20);
+        }
+        return childQueueCount(taskId) == expected;
     }
 
     private static TaskArtifactUpdateEvent update(String taskId, String contextId, String artifactId) {

@@ -17,6 +17,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -27,6 +28,7 @@ import io.grpc.Context;
 import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.protobuf.StatusProto;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import org.a2aproject.sdk.common.A2AErrorMessages;
 import org.a2aproject.sdk.grpc.A2AServiceGrpc;
@@ -573,6 +575,21 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
     private void convertToStreamResponse(Flow.Publisher<StreamingEventKind> publisher,
                                          StreamObserver<org.a2aproject.sdk.grpc.StreamResponse> responseObserver,
                                          ServerCallContext context) {
+        // Some servers (the Quarkus reference server) never cancel the gRPC Context on a client disconnect, but always
+        // signal it through the call observer. The handler must be registered while the service method is still
+        // running, i.e. before the asynchronous subscription below, so the upstream is bound lazily.
+        AtomicBoolean clientCancelled = new AtomicBoolean();
+        AtomicReference<Flow.Subscription> upstream = new AtomicReference<>();
+        if (responseObserver instanceof ServerCallStreamObserver<?> callObserver) {
+            callObserver.setOnCancelHandler(() -> {
+                clientCancelled.set(true);
+                context.invokeEventConsumerCancelCallback();
+                Flow.Subscription current = upstream.get();
+                if (current != null) {
+                    current.cancel();
+                }
+            });
+        }
         CompletableFuture.runAsync(() -> {
             publisher.subscribe(new Flow.Subscriber<StreamingEventKind>() {
                 private  Flow.@Nullable Subscription subscription;
@@ -581,6 +598,11 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
                 @Override
                 public void onSubscribe(Flow.Subscription subscription) {
                     this.subscription = subscription;
+                    upstream.set(subscription);
+                    if (clientCancelled.get()) {
+                        subscription.cancel();
+                        return;
+                    }
                     if (this.subscription != null) {
                         this.subscription.request(1);
                     }
