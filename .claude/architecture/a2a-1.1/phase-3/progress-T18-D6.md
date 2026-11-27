@@ -79,4 +79,4 @@ decide whether a many-run base-vs-fix comparison is required. The final run of t
 6. Handoff `handoffs/P3-T18-D6.md` final disposition; coordinator imports only after independent acceptance.
 
 ## Reviews
-None started at this checkpoint. Session names will be recorded here and in the handoff when started.
+- **Review 1 (fresh full review): tmux session `p3-t18-d6-review-1`**, started 2026-11-27T12:00Z in `/tmp/p3-t18-d6-review-1`, interactive Bob, candidate `5fd3ac2a` (HEAD: code `b9e1e2a4`, records `4920004b`, brief `5fd3ac2a`), brief `reviews/P3-T18-D6-brief.md`. Expected output `reviews/P3-T18-D6-p3-t18-d6-review-1.md`. Not yet complete; its command approvals are given interactively by the implementer for read-only/build commands only.
