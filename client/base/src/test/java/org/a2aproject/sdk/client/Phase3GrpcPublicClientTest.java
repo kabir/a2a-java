@@ -218,6 +218,31 @@ class Phase3GrpcPublicClientTest {
     }
 
     @Test
+    void ordinarySubscribeToTaskUsesObserveSoAnUnknownVariantKeepsTheViewFromAdvancing() throws Exception {
+        // Through the ordinary subscribeToTask entry point only: with the observe companion the unknown frame is
+        // skipped evidence and the later update is not folded into the task; the callback fallback would drop the
+        // unknown frame silently and advance the task to generation 2.
+        try (Peer peer = new Peer()) {
+            peer.stream = out -> {
+                out.onNext(frame(task(1)));
+                out.onNext(futureStreamVariant());
+                out.onNext(frame(statusUpdate(2)));
+                out.onCompleted();
+            };
+            Client client = client(peer, "1.1", true);
+            List<ClientEvent> events = new CopyOnWriteArrayList<>();
+
+            runEntry(client, Route.SUBSCRIBE_NO_CURSOR, events);
+
+            assertEquals(2, events.size(), String.valueOf(events));
+            assertEquals(1L, lastTask(events).generation(), "uncertain: the update must not advance the task");
+            assertEquals(1, peer.requests.size());
+            assertInstanceOf(SubscribeToTaskRequest.class, peer.requests.get(0));
+            client.close();
+        }
+    }
+
+    @Test
     void unknownStreamVariantRetainsUncertaintyAndCancellationDetachesOnlyTheObserver() throws Exception {
         try (Peer peer = new Peer()) {
             peer.stream = out -> {

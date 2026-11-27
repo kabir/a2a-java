@@ -241,6 +241,30 @@ class GrpcTransportTest {
     }
 
     @Test
+    void observeAttachesContextAndInterceptorHeadersToTheRequestMetadata() throws Exception {
+        ClientCallInterceptor interceptor = new ClientCallInterceptor() {
+            @Override
+            public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
+                    AgentCard card, ClientCallContext context) {
+                Map<String, String> merged = new java.util.HashMap<>(headers);
+                merged.put("x-intercepted", method);
+                return new PayloadAndHeaders(payload, merged);
+            }
+        };
+        GrpcTransport transport = track(new GrpcTransport(channel(), CARD, "", List.of(interceptor)));
+        ClientCallContext context = new ClientCallContext(Map.of(), Map.of("x-context", "from-context"));
+
+        transport.observe(new ObserveTaskParams("task", null, null), SpiCallOptions.defaults(), context);
+
+        receivedVersions();
+        Metadata metadata = receivedMetadata.get();
+        assertNotNull(metadata);
+        assertEquals("from-context", metadata.get(Metadata.Key.of("x-context", Metadata.ASCII_STRING_MARSHALLER)));
+        assertEquals(org.a2aproject.sdk.spec.A2AMethods.SUBSCRIBE_TO_TASK_METHOD,
+                metadata.get(Metadata.Key.of("x-intercepted", Metadata.ASCII_STRING_MARSHALLER)));
+    }
+
+    @Test
     void defaultCardConstructorRejectsOneZeroOnlyCard() {
         AgentCard legacy = cardWithInterfaces(List.of(new AgentInterface("GRPC", endpoint(), null, "1.0")));
         assertThrows(A2AClientException.class, () -> new GrpcTransport(channel(), legacy));
