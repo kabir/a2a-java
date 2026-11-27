@@ -44,6 +44,10 @@ store through the real public `Client` with an owned managed channel; `Phase3Grp
 `Phase3CapabilityScenarios` (user artifacts disabled). Client-only matrices: `Phase3ClientGenerationTest` (grpc, 10, controlled peer,
 incl. owned-channel close cancelling a held observation) and `Phase3GrpcPublicClientTest` (client/base, 21).
 
+## Third-review follow-up (D12/D13)
+
+See `decisions-T19.md` D12/D13 and `handoffs/P3-T19.md` (evidence table after HEAD `1d3be6c7e`: req1f, req2f, fullA 3467/0F/42S, fullB 4763/0F/120S, extrasf 3045/0F/5S, five mutation probes, preserved failed attempts). Deadline 14:06Z (extension 11:33Z).
+
 ## Not covered / limits (see handoff)
 
 - Message-role validation (N9) is T20; the Android SSE intermittent failure is deferred (both retained from T17).

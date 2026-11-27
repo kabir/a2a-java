@@ -90,3 +90,58 @@ option. Each entry: options, decision, rationale. Please review these first.
   when `observe` drops the metadata-attaching stub).
 - F6 (finite demand not applied on the wire, `observeUnderFiniteDemand` subscribes at core level): same recorded T17 limit.
 - I3 (bounded `Thread.sleep` polls in the new public-client test): left as is; one 300 ms negative wait is deliberate.
+
+## D12. Third review (fresh full review, F1/F3): subscription cancel did not release the server child queue — SHARED-CORE prerequisite
+
+**Provenance.** The final review (`reviews/P3-T19-final-review.md`, F1/F3) saw a server-side child queue stay at 1 after a public
+`subscribeToTask` was closed, and found no gRPC test for observer-cancel/queue cleanup (a T19 acceptance item). The new e2e test
+`Phase3GrpcMutationTest.closingAPublicSubscriptionReleasesTheServerChildQueue` reproduced it on **unmodified production code**
+(`f1e2e2-RED-preserved.log`, count stays 1 for 20 s). The code is pre-existing (identical at base `827102e1f`; established statically,
+no base-commit build with a minimal test was run). It is therefore not a T19 regression, but the plan requires real cleanup, so T19 cannot be accepted with the test skipped.
+
+**Attempt ledger (no substantive progress after three; focused fresh Bob diagnosis was then obtained, as required).**
+1. `f1fix`: capture `Context.current()` on the calling thread before `CompletableFuture.runAsync` -> same failure.
+2. `fix2`: `BlockingOffloadInterceptor` publishes the original call `Context` under a new `GrpcContextKeys.CALL_CONTEXT_KEY` -> same failure
+   (the key was absent in the handler: the handler's `Context.current()` is the interceptor's *start* context, not its fork).
+3. `fix3`: `ServerCallStreamObserver.setOnCancelHandler` registered synchronously in `convertToStreamResponse` -> same failure.
+Probes (not attempts): `diag1` (listener never fires), `diag2`/`diag3` (interceptor `onCancel()` fires, the call `Context` stays uncancelled 500 ms later).
+Attempts 1 and 2 were reverted; attempt 3 is kept. All failed logs are preserved in `/tmp/p3-t19-logs/*-preserved.log`.
+
+**Diagnosis** (`reviews/P3-T19-cancel-diagnosis.md`, fresh-context Bob, 11:48-12:03Z, model not observable): two independent defects, **both required**:
+1. *gRPC layer (in scope, attempt 3):* on the Quarkus reference server the gRPC `Context` is never cancelled on a client disconnect, so the
+   pre-existing `Context.addListener` path never fires. The call-observer cancel handler is installed (`ServerCalls$ServerCallStreamObserverImpl`)
+   and fires. On its own it changes nothing observable, because:
+2. *Shared core (`server-common`):* (a) `DefaultRequestHandler.onSubscribeToTask` (and so `onObserveTask`) never registered the
+   `EventConsumer` cancel callback (only `onMessageSendStream` did), so `invokeEventConsumerCancelCallback()` was a no-op for every
+   subscribe call; (b) even when `EventConsumer.cancel()` ran, the polling loop only completed the tube and returned without closing its
+   `ChildQueue`, which stayed registered in `MainQueue.children` until the task ended.
+Ablations (diagnostician's worktree): attempt 3 alone FAIL; callback wiring alone FAIL; attempt 3 + wiring, no `queue.close(true)` FAIL
+(loop exits, child still held); attempt 3 + wiring + close PASS (23/23 `Phase3GrpcMutationTest`, 226 server-common unit tests).
+
+**Decision (user-authorized as the required T19 prerequisite; explicitly a shared-core change, NOT a gRPC-only fix).** Options considered:
+(A) skip/weaken the new test — rejected (acceptance names cleanup); (B) gRPC-only workarounds — impossible, `GrpcHandler` has no reference to
+the queue/consumer; (C) minimal `server-common` change at its owning boundary — chosen:
+- `EventConsumer` polling loop, `cancelled` branch: after `tube.complete()`, `queue.close(true)` guarded like the existing interrupt branch
+  (a `RuntimeException` from the close is logged, not propagated).
+- `DefaultRequestHandler.onSubscribeToTask`: `context.setEventConsumerCancelCallback(consumer::cancel)`, mirroring `onMessageSendStream`.
+- gRPC: `GrpcHandler.convertToStreamResponse` registers a `ServerCallStreamObserver` cancel handler synchronously (the upstream
+  subscription is bound lazily; a cancel arriving before subscription cancels it at `onSubscribe`). The pre-existing `Context` listener is kept
+  for servers that do cancel the Context.
+
+**Blast radius (documented, to be reviewed at the server-common boundary).** Every transport that calls
+`ServerCallContext.invokeEventConsumerCancelCallback()` on disconnect now releases its child queue: gRPC send-stream and subscribe/observe,
+and the JSON-RPC/REST SSE writers (`reference/common` `SseResponseWriter` already calls it; subscribe previously had no callback). It also changes the
+cancelled `onMessageSendStream` path (child now released instead of lingering until the task ends). `close(true)` on a childless-reader queue is
+the same operation the interrupt branch performs; `MainQueue.childClosing` keeps the main queue open while the task is not finalized.
+Not tested: the effect of `close()` vs `close(true)`; a finalized task / task-less Message queue on cancel; JSON-RPC/REST e2e cancel (analogues inferred).
+
+**Pins.** `EventConsumerTest.cancelledConsumerClosesItsChildQueue` (killed by removing the close), `DefaultRequestHandlerTest.cancellingASubscribeToTaskStreamReleasesItsChildQueue`
+(killed by removing the close and by removing the callback), `GrpcHandlerTest.clientCancelHandlerCancelsTheUpstreamWhetherItRunsAfterOrBeforeTheSubscription`
+(killed by disabling the observer handler), and the e2e test above.
+
+## D13. Other third-review items
+
+- F2 (`currentGeneration` gate unpinned): `GrpcHandlerTest.getTaskCurrentGenerationIsRejectedBeforeTheCoreAndNegativeIsInvalid` (0 and 7 -> `FAILED_PRECONDITION`/`UNSUPPORTED_OPERATION`
+  on selected 1.1, -1 -> `INVALID_ARGUMENT`/`INVALID_PARAMS`, core never reached); killed by removing the gate (`f2mut`: got `NOT_FOUND`).
+- F4 (streaming raw malformed-final test): not added; matches the accepted T17 JSON-RPC parity (unary only). Recorded limit.
+- F5 (finite demand not on the wire) and F6 (style): unchanged, recorded T17 limits.
