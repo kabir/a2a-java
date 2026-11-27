@@ -145,3 +145,23 @@ Not tested: the effect of `close()` vs `close(true)`; a finalized task / task-le
   on selected 1.1, -1 -> `INVALID_ARGUMENT`/`INVALID_PARAMS`, core never reached); killed by removing the gate (`f2mut`: got `NOT_FOUND`).
 - F4 (streaming raw malformed-final test): not added; matches the accepted T17 JSON-RPC parity (unary only). Recorded limit.
 - F5 (finite demand not on the wire) and F6 (style): unchanged, recorded T17 limits.
+
+## D14. Targeted review of the D12 corrections (`reviews/P3-T19-cancel-review.md`, checkpoint 12:42Z)
+
+The shared-core change (`EventConsumer` close on cancel, `onSubscribeToTask` callback) was **accepted within scope** by the targeted reviewer
+(correct, minimal, fire-and-forget and two-level protection preserved; no caller invokes the callback outside a client disconnect; mutations A-D independently killed).
+
+- **F1 (Medium, PROVEN, blocking) — a client cancel that arrives before `setOnCancelHandler` is registered is lost.** gRPC does not replay a past cancel to a
+  later handler, and `BlockingOffloadInterceptor` offloads the service method so `onCancel` can run while it is still executing (reviewer's standalone repro:
+  handler not run, `isCancelled()` true). Fixed in `GrpcHandler.convertToStreamResponse`: after registering the handler, `if (callObserver.isCancelled())` runs the same
+  cancel body. Pinned by `GrpcHandlerTest.aClientCancelThatArrivedBeforeTheCancelHandlerWasRegisteredStillCancelsTheUpstream` (killed by disabling the replay:
+  `f1mut`, expected true but was false; passes with the fix, `f1fixA`, 77/77). Not reproduced end to end on Quarkus (the window is not deterministic), so the
+  unit test with a pre-cancelled observer is the discriminator.
+- F2 (Low) `tube.complete()` runs before `queue.close(true)`, so a throwing downstream `onComplete` would skip the close; both transports cancel the subscription right after the
+  callback, so it is unlikely. **Recorded limit**, not changed (the interrupt branch has the same order).
+- F3 (Low) no test pins `close(true)` against graceful `close()` (reviewer mutation E survives). **Recorded limit.** Behaviour kept: `close(true)` matches the interrupt branch and the
+  existing `onMessageSendStream` wrapper cancel.
+- F4 (Low, hypothesis) the new observer cancel handler cancels the upstream inline on the gRPC callback thread (the old Context listener used `getExecutor()`); on Quarkus this may be an
+  event-loop thread and `childClosing` can read the task store. **Recorded limit**; not measured.
+- F5/F6 (Info): behaviour change on gRPC `sendStreamingMessage` disconnect (child released immediately, like SSE); pre-existing never-subscribed-publisher leak and non-closing error exits of the polling loop.
+- F7 (Info): one `DefaultRequestHandlerTest.interruptedTerminalEnqueueStillReportsAgentFailure` failure under heavy parallel load in the reviewer's first reference run, not reproduced in later runs; non-streaming path, unrelated to the callback.
