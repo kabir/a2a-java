@@ -10,11 +10,15 @@ import java.net.http.HttpResponse;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Flow;
 
 import jakarta.inject.Inject;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.protobuf.util.JsonFormat;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
 import io.vertx.core.Vertx;
@@ -22,30 +26,33 @@ import org.a2aproject.sdk.client.ClientBuilder;
 import org.a2aproject.sdk.client.http.vertx.VertxA2AHttpClient;
 import org.a2aproject.sdk.client.transport.rest.RestTransport;
 import org.a2aproject.sdk.client.transport.rest.RestTransportConfigBuilder;
-import org.a2aproject.sdk.compat03.conversion.Convert_v0_3_To10RequestHandler;
+import org.a2aproject.sdk.compat03.grpc.utils.ProtoUtils_v0_3;
 import org.a2aproject.sdk.compat03.spec.Artifact_v0_3;
 import org.a2aproject.sdk.compat03.spec.Message_v0_3;
 import org.a2aproject.sdk.compat03.spec.StreamingEventKind_v0_3;
 import org.a2aproject.sdk.compat03.spec.TaskArtifactUpdateEvent_v0_3;
-import org.a2aproject.sdk.compat03.spec.TaskIdParams_v0_3;
 import org.a2aproject.sdk.compat03.spec.TaskStatusUpdateEvent_v0_3;
 import org.a2aproject.sdk.compat03.spec.Task_v0_3;
+import org.a2aproject.sdk.compat03.transport.rest.handler.RestHandler_v0_3;
+import org.a2aproject.sdk.grpc.utils.StreamDecodeResult;
+import org.a2aproject.sdk.grpc.utils.StreamDecoder;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.apps.common.Phase3MutationScenarios;
 import org.a2aproject.sdk.server.apps.common.Phase3OldObserver;
 import org.a2aproject.sdk.server.apps.common.TestUtilsBean;
 import org.a2aproject.sdk.server.auth.UnauthenticatedUser;
-import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
-import org.a2aproject.sdk.server.version.VersionedOutputProjector;
 import org.a2aproject.sdk.spec.Artifact;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
-import org.a2aproject.sdk.spec.TaskIdParams;
 import org.a2aproject.sdk.spec.TaskMessageUpdateEvent;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
 import org.a2aproject.sdk.spec.TransportProtocol;
+import org.a2aproject.sdk.transport.rest.handler.RestHandler;
+import org.a2aproject.sdk.transport.rest.handler.RestHandler.HTTPRestResponse;
+import org.a2aproject.sdk.transport.rest.handler.RestHandler.HTTPRestStreamingResponse;
 import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.AfterEach;
 
 /** P3-T18 REST production slice: the shared scenarios against the real reference server. */
 @QuarkusTest
@@ -62,10 +69,12 @@ public class Phase3RestMutationTest extends Phase3MutationScenarios {
     Vertx vertx;
 
     @Inject
-    RequestHandler requestHandler;
+    RestHandler restHandler;
 
     @Inject
-    Convert_v0_3_To10RequestHandler convert03;
+    RestHandler_v0_3 restHandler03;
+
+    private final List<String> undecodableOldFrames = new CopyOnWriteArrayList<>();
 
     @Override
     protected String transportProtocol() {
@@ -119,23 +128,76 @@ public class Phase3RestMutationTest extends Phase3MutationScenarios {
     }
 
     /**
-     * The reference HTTP edge subscribes with unbounded demand, so a finite demand is applied to the very publisher
-     * the edge subscribes to: the request handler's subscription stream through the same version projection the
-     * REST handler applies for 1.0 ({@code RestHandler.subscribeToTask}), and the 0.3 conversion handler the 0.3
-     * REST handler delegates to ({@code RestHandler_v0_3.resubscribeTask}).
+     * Finite demand is applied to the publisher of the real {@code HTTPRestStreamingResponse} that the reference
+     * routes hand to the SSE writer: {@code RestHandler.subscribeToTask} for 1.0 and
+     * {@code RestHandler_v0_3.resubscribeTask} for 0.3, both obtained from the injected production beans. The
+     * observer requests one JSON frame at a time, exercising the handlers' projection, their own one-at-a-time
+     * subscription to the event stream and the tube buffering. Every frame is decoded as the older client decodes
+     * the REST wire payload: the strict 1.0 stream decoder (which rejects generations, user-artifact provenance and
+     * message updates) and the strict 0.3 protobuf-JSON parser. Only the SSE text framing and the socket are left
+     * out, because the SSE writer subscribes with unbounded demand.
      */
     @Override
     protected Phase3OldObserver<?> observeUnderFiniteDemand(String version, String taskId) throws Exception {
         if (version.equals("1.0")) {
-            Phase3OldObserver<StreamingEventKind> observer = new Phase3OldObserver<>(Phase3RestMutationTest::frame10);
-            ServerCallContext context = context("1.0");
-            VersionedOutputProjector.projectStream(requestHandler.onSubscribeToTask(new TaskIdParams(taskId), context),
-                    context.getVersionPolicy()).subscribe(observer);
+            HTTPRestResponse response = restHandler.subscribeToTask(context("1.0"), "", taskId, null);
+            Phase3OldObserver<String> observer = new Phase3OldObserver<>(this::frame10Wire);
+            streamingPublisher(response).subscribe(observer);
             return observer;
         }
-        Phase3OldObserver<StreamingEventKind_v0_3> observer = new Phase3OldObserver<>(Phase3RestMutationTest::frame03);
-        convert03.onResubscribeToTask(new TaskIdParams_v0_3(taskId), context("0.3")).subscribe(observer);
+        RestHandler_v0_3.HTTPRestResponse response = restHandler03.resubscribeTask(taskId, context("0.3"));
+        Phase3OldObserver<String> observer = new Phase3OldObserver<>(this::frame03Wire);
+        streamingPublisher(response).subscribe(observer);
         return observer;
+    }
+
+    @AfterEach
+    void noFrameWasUndecodableByTheOlderClient() {
+        assertTrue(undecodableOldFrames.isEmpty(),
+                () -> "older-version clients could not decode these REST frames: " + undecodableOldFrames);
+    }
+
+    private static Flow.Publisher<String> streamingPublisher(HTTPRestResponse response) {
+        if (response instanceof HTTPRestStreamingResponse streaming && response.getStatusCode() == 200) {
+            return streaming.getPublisher();
+        }
+        throw new AssertionError("expected a streaming REST response but got " + response);
+    }
+
+    private static Flow.Publisher<String> streamingPublisher(RestHandler_v0_3.HTTPRestResponse response) {
+        if (response instanceof RestHandler_v0_3.HTTPRestStreamingResponse streaming
+                && response.getStatusCode() == 200) {
+            return streaming.getPublisher();
+        }
+        throw new AssertionError("expected a streaming 0.3 REST response but got " + response);
+    }
+
+    private Phase3OldObserver.Frame frame10Wire(String json) {
+        StreamDecodeResult decoded = StreamDecoder.decodeJson(json, "1.0");
+        if (decoded instanceof StreamDecodeResult.Known known) {
+            return frame10(known.event());
+        }
+        undecodableOldFrames.add("1.0 " + decoded + " <- " + json);
+        return new Phase3OldObserver.Frame("undecodable", 0, null, null, List.of());
+    }
+
+    private Phase3OldObserver.Frame frame03Wire(String json) {
+        try {
+            org.a2aproject.sdk.compat03.grpc.StreamResponse.Builder builder =
+                    org.a2aproject.sdk.compat03.grpc.StreamResponse.newBuilder();
+            JsonFormat.parser().merge(json, builder);
+            StreamingEventKind_v0_3 event = switch (builder.getPayloadCase()) {
+                case MSG -> ProtoUtils_v0_3.FromProto.message(builder.getMsg());
+                case TASK -> ProtoUtils_v0_3.FromProto.task(builder.getTask());
+                case STATUS_UPDATE -> ProtoUtils_v0_3.FromProto.taskStatusUpdateEvent(builder.getStatusUpdate());
+                case ARTIFACT_UPDATE -> ProtoUtils_v0_3.FromProto.taskArtifactUpdateEvent(builder.getArtifactUpdate());
+                default -> throw new IllegalArgumentException("no 0.3 stream payload: " + builder.getPayloadCase());
+            };
+            return frame03(event);
+        } catch (InvalidProtocolBufferException | RuntimeException e) {
+            undecodableOldFrames.add("0.3 " + e + " <- " + json);
+            return new Phase3OldObserver.Frame("undecodable", 0, null, null, List.of());
+        }
     }
 
     private static ServerCallContext context(String version) {
