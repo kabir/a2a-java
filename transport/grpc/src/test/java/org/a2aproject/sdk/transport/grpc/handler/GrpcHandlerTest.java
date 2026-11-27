@@ -574,6 +574,43 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
         }
     }
 
+    @Test
+    void aClientCancelThatArrivedBeforeTheCancelHandlerWasRegisteredStillCancelsTheUpstream() throws Exception {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        CountDownLatch subscribed = new CountDownLatch(1);
+        AtomicBoolean upstreamCancelled = new AtomicBoolean();
+        Flow.Publisher<StreamingEventKind> publisher = subscriber -> {
+            subscriber.onSubscribe(new Flow.Subscription() {
+                @Override
+                public void request(long n) {
+                }
+
+                @Override
+                public void cancel() {
+                    upstreamCancelled.set(true);
+                }
+            });
+            subscribed.countDown();
+        };
+        Mockito.when(customHandler.onObserveTask(Mockito.any(), Mockito.any())).thenReturn(publisher);
+        GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
+        @SuppressWarnings("unchecked")
+        ServerCallStreamObserver<StreamResponse> observer = Mockito.mock(ServerCallStreamObserver.class);
+        // The call was cancelled while the service method was still running: gRPC does not replay that to a handler
+        // registered afterwards, so only isCancelled() reveals it.
+        Mockito.when(observer.isCancelled()).thenReturn(true);
+
+        withVersion("1.1", () -> handler.subscribeToTask(
+                SubscribeToTaskRequest.newBuilder().setId(MINIMAL_TASK.id()).build(), observer));
+
+        assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!upstreamCancelled.get() && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertTrue(upstreamCancelled.get(), "an already-cancelled call must cancel the upstream without any handler run");
+    }
+
     private static void assertLegacyProtoTask(org.a2aproject.sdk.grpc.Task task) {
         assertEquals(0, task.getGeneration());
         assertEquals(0, task.getTimelineCount());

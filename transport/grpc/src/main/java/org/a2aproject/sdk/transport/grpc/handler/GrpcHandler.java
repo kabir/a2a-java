@@ -581,14 +581,20 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
         AtomicBoolean clientCancelled = new AtomicBoolean();
         AtomicReference<Flow.Subscription> upstream = new AtomicReference<>();
         if (responseObserver instanceof ServerCallStreamObserver<?> callObserver) {
-            callObserver.setOnCancelHandler(() -> {
+            Runnable onClientCancel = () -> {
                 clientCancelled.set(true);
                 context.invokeEventConsumerCancelCallback();
                 Flow.Subscription current = upstream.get();
                 if (current != null) {
                     current.cancel();
                 }
-            });
+            };
+            callObserver.setOnCancelHandler(onClientCancel);
+            // A cancel that arrived while the service method was still running (the reference server offloads it to
+            // a worker) is never replayed to a handler registered afterwards.
+            if (callObserver.isCancelled()) {
+                onClientCancel.run();
+            }
         }
         CompletableFuture.runAsync(() -> {
             publisher.subscribe(new Flow.Subscriber<StreamingEventKind>() {
