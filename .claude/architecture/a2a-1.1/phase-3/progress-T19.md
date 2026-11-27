@@ -35,7 +35,7 @@ evidence (all `-B -ntp -Dmaven.repo.local=/tmp/p3-t19-m2`):
 | **req1c (plan check 1, on `191a300a5`)** | exact plan command 1 | exit 0: GrpcHandlerTest 74, GrpcErrorMapperTest 10, grpc Phase2PublicClientTest 5, grpc Phase3ClientGenerationTest 10 (+19+7 JSON-RPC namesakes via `-am`), 0 failures/skips |
 | **req2c (plan check 2, on `191a300a5`)** | exact plan command 2 | exit 0: `Phase3GrpcMutationTest` 22/22, 0 skips |
 
-Backstop: second extension granted by the user at 2026-11-27T10:06Z (deadline 12:06Z).
+Backstop: user extensions 08:53, 10:06 and 11:33Z (final deadline 14:06Z); final full review accepted 14:06Z.
 
 ## Scenario coverage (gRPC)
 
@@ -51,5 +51,5 @@ See `decisions-T19.md` D12/D13 and `handoffs/P3-T19.md` (evidence table after HE
 ## Not covered / limits (see handoff)
 
 - Message-role validation (N9) is T20; the Android SSE intermittent failure is deferred (both retained from T17).
-- No mutation probes on the new production lines beyond the RED run at base production (RED e2e 11/26 failing tests).
+- Mutation probes: the RED run at base production (RED e2e 11/26 failing tests) plus the probes listed in `handoffs/P3-T19.md` (evidence after D12) and the 21 mutants of the final full review (`reviews/P3-T19-final4-review.md`); two survive as recorded limits (handler unit test does not pin the cancel-callback call, `close(true)` vs `close()`).
 - REST and JSON-RPC modules were not changed; the full run above exercises JSON-RPC only as regression.
