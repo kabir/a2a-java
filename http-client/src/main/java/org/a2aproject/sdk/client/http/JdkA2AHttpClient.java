@@ -301,7 +301,19 @@ public class JdkA2AHttpClient implements A2AHttpClient {
             ServerSentEventParser sseParser = new ServerSentEventParser(messageConsumer, errorConsumer, sseParserConfig);
             AtomicBoolean useSseParser = new AtomicBoolean(false);
             AtomicBoolean errorNotified = new AtomicBoolean(false);
+            // Set when the response body has reached its end (or failed), before any terminal consumer runs.
+            // The JDK returns an HTTP/1.1 connection to its pool when the last body byte is parsed, before it
+            // completes the body subscriber, so from this point the connection may already carry another
+            // request and cancelling the finished exchange would close it under that request.
+            AtomicBoolean responseBodyTerminated = new AtomicBoolean(false);
             StringBuilder nonSseBodyBuffer = new StringBuilder();
+            Consumer<Throwable> notifyError = throwable -> {
+                if (errorNotified.compareAndSet(false, true)) {
+                    if (!isCancellation(throwable)) {
+                        errorConsumer.accept(throwable);
+                    }
+                }
+            };
 
             Flow.Subscriber<String> subscriber = new Flow.Subscriber<String>() {
                 private Flow.@Nullable Subscription subscription;
@@ -332,15 +344,13 @@ public class JdkA2AHttpClient implements A2AHttpClient {
 
                 @Override
                 public void onError(Throwable throwable) {
-                    if (errorNotified.compareAndSet(false, true)) {
-                        if (!isCancellation(throwable)) {
-                            errorConsumer.accept(throwable);
-                        }
-                    }
+                    responseBodyTerminated.set(true);
+                    notifyError.accept(throwable);
                 }
 
                 @Override
                 public void onComplete() {
+                    responseBodyTerminated.set(true);
                     if (errorNotified.compareAndSet(false, true)) {
                         if (useSseParser.get()) {
                             sseParser.flush();
@@ -370,7 +380,8 @@ public class JdkA2AHttpClient implements A2AHttpClient {
                     return BodySubscribers.fromSubscriber(new Flow.Subscriber<List<ByteBuffer>>() {
                         @Override
                         public void onSubscribe(Flow.Subscription subscription) {
-                            subscriber.onError(new IOException(errorMessage, httpError));
+                            // The body is never read, so the exchange stays open until the call is cancelled.
+                            notifyError.accept(new IOException(errorMessage, httpError));
                         }
 
                         @Override
@@ -393,7 +404,8 @@ public class JdkA2AHttpClient implements A2AHttpClient {
                     int statusCode = responseInfo.statusCode();
                     String errorMessage = "HTTP request failed with status " + statusCode;
                     return boundedStatusErrorBodySubscriber(
-                            statusCode, errorMessage, responseInfo.headers().map(), errorConsumer, errorNotified);
+                            statusCode, errorMessage, responseInfo.headers().map(), errorConsumer, errorNotified,
+                            () -> responseBodyTerminated.set(true));
                 }
                 // Use SSE parser only for actual SSE responses; plain body lines are forwarded directly
                 String contentType = responseInfo.headers().firstValue("Content-Type").orElse("");
@@ -431,7 +443,11 @@ public class JdkA2AHttpClient implements A2AHttpClient {
                 @Override
                 public void cancel() {
                     completion.cancel(true);
-                    source.cancel(true);
+                    // Once the body has terminated, cancelling the JDK exchange would only close the
+                    // connection it already returned to the pool, possibly under a follow-up request.
+                    if (!responseBodyTerminated.get()) {
+                        source.cancel(true);
+                    }
                 }
             };
         }
@@ -783,7 +799,8 @@ public class JdkA2AHttpClient implements A2AHttpClient {
             String errorMessage,
             Map<String, List<String>> responseHeaders,
             Consumer<Throwable> errorConsumer,
-            AtomicBoolean errorNotified) {
+            AtomicBoolean errorNotified,
+            Runnable markBodyTerminated) {
         CompletableFuture<Void> body = new CompletableFuture<>();
         ByteArrayOutputStream bodyBuffer = new ByteArrayOutputStream();
         byte[] copyBuffer = new byte[8192];
@@ -837,6 +854,7 @@ public class JdkA2AHttpClient implements A2AHttpClient {
             @Override
             public void onError(Throwable failure) {
                 finished = true;
+                markBodyTerminated.run();
                 try {
                     if (errorNotified.compareAndSet(false, true)) {
                         errorConsumer.accept(failure);
@@ -849,6 +867,7 @@ public class JdkA2AHttpClient implements A2AHttpClient {
             @Override
             public void onComplete() {
                 finished = true;
+                markBodyTerminated.run();
                 try {
                     if (errorNotified.compareAndSet(false, true)) {
                         errorConsumer.accept(new IOException(errorMessage, new A2AClientHTTPError(

@@ -228,29 +228,30 @@ class Phase3ClientGenerationTest {
 
     @Test
     void httpErrorBodiesFailTheObservationWithTheirTypedErrorAndStatusAloneIsNeverTyped() throws Exception {
-        // One transport (one HTTP connection pool) per case: reusing a connection after the client cancelled the previous
-        // error response raced with the peer closing it (observed once as "fixed content-length: 188, bytes received: 0").
-
+        // One shared transport (one HTTP client and connection pool) for every case: each observation ends with the
+        // client cancelling its finished error response, and the next request must not be hurt by it (D6).
+        RestTransport selected = transport("1.1");
         reply = Reply.json(404, "{\"error\":{\"code\":404,\"message\":\"Task not found\",\"details\":["
                 + "{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"TASK_NOT_FOUND\"}]}}");
-        TransportEnd notFound = observeToEnd(transport("1.1"), "missing");
+        TransportEnd notFound = observeToEnd(selected, "missing");
         assertEquals(TransportEnd.Kind.FAILED, notFound.kind());
         assertTrue(hasCause(notFound.cause(), TaskNotFoundError.class), () -> "typed error expected: " + notFound.cause());
 
         reply = Reply.json(409, MISMATCH_BODY);
-        TransportEnd mismatch = observeToEnd(transport("1.1"), "task-409");
+        TransportEnd mismatch = observeToEnd(selected, "task-409");
         assertEquals(TransportEnd.Kind.FAILED, mismatch.kind());
         assertTrue(hasCause(mismatch.cause(), TaskGenerationMismatchError.class),
                 () -> "protocol details give the typed mismatch: " + mismatch.cause());
 
         reply = Reply.json(409, "{\"error\":{\"code\":409,\"message\":\"conflict without protocol details\"}}");
-        TransportEnd statusOnly = observeToEnd(transport("1.1"), "task-409");
+        TransportEnd statusOnly = observeToEnd(selected, "task-409");
         assertEquals(TransportEnd.Kind.FAILED, statusOnly.kind());
         assertFalse(hasCause(statusOnly.cause(), TaskGenerationMismatchError.class),
                 "the HTTP status alone must not invent a typed mismatch");
         A2AClientHTTPError http = findCause(statusOnly.cause(), A2AClientHTTPError.class);
         assertEquals(409, http.getCode());
         assertEquals(3, requests.size(), "each observation is one request; no retry after an HTTP error");
+        selected.close();
     }
 
     @Test
@@ -380,11 +381,7 @@ class Phase3ClientGenerationTest {
         TransportObservation observation = selected.observe(new ObserveTaskParams(taskId, null, null),
                 SpiCallOptions.defaults(), null);
         collect(observation, new CopyOnWriteArrayList<>());
-        try {
-            return observation.completion().toCompletableFuture().get(5, TimeUnit.SECONDS);
-        } finally {
-            selected.close();
-        }
+        return observation.completion().toCompletableFuture().get(5, TimeUnit.SECONDS);
     }
 
     private static boolean hasCause(Throwable failure, Class<? extends Throwable> type) {
