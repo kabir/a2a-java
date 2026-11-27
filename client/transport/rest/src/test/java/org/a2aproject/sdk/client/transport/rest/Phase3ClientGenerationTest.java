@@ -34,7 +34,6 @@ import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallIntercepto
 import org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders;
 import org.a2aproject.sdk.grpc.mapper.TaskMessageUpdateEventMapper;
 import org.a2aproject.sdk.grpc.utils.ProtoUtils;
-import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.A2AClientHTTPError;
 import org.a2aproject.sdk.spec.AgentCapabilities;
 import org.a2aproject.sdk.spec.AgentCard;
@@ -189,6 +188,24 @@ class Phase3ClientGenerationTest {
         assertEquals(TransportEnd.Kind.FAILED, end.kind());
         assertTrue(hasCause(end.cause(), TaskGenerationMismatchError.class), String.valueOf(end.cause()));
         assertEquals(1, frames.size(), "only the frame before the error is delivered");
+        selected.close();
+    }
+
+    @Test
+    void int64GenerationsBeyondDoublePrecisionSurviveTheStringEncodingExactly() throws Exception {
+        long beyondDouble = 9_007_199_254_740_993L;
+        reply = Reply.sse(stream(task("task-int64", "context-int64", beyondDouble)),
+                stream(status("task-int64", "context-int64", beyondDouble + 1)));
+
+        RestTransport selected = transport("1.1");
+        List<TransportFrame> frames = new CopyOnWriteArrayList<>();
+        TransportObservation observation = selected.observe(new ObserveTaskParams("task-int64", null, null),
+                SpiCallOptions.defaults(), null);
+        assertTrue(collect(observation, frames).await(5, TimeUnit.SECONDS));
+
+        assertEquals(2, frames.size());
+        assertEquals(beyondDouble, ((Task) frames.get(0).event()).generation());
+        assertEquals(beyondDouble + 1, assertInstanceOf(TaskStatusUpdateEvent.class, frames.get(1).event()).generation());
         selected.close();
     }
 

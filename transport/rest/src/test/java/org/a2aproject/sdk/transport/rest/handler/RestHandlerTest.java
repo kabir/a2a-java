@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
@@ -39,6 +40,7 @@ import org.a2aproject.sdk.spec.Artifact;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
+import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskQueryParams;
 import org.a2aproject.sdk.spec.TimelineEntry;
@@ -87,7 +89,7 @@ public class RestHandlerTest extends AbstractA2ARequestHandlerTest {
 
     private static List<String> drain(RestHandler.HTTPRestResponse response) throws InterruptedException {
         Assertions.assertInstanceOf(RestHandler.HTTPRestStreamingResponse.class, response);
-        List<String> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+        List<String> events = new CopyOnWriteArrayList<>();
         CountDownLatch complete = new CountDownLatch(1);
         ((RestHandler.HTTPRestStreamingResponse) response).getPublisher().subscribe(new Flow.Subscriber<>() {
             @Override
@@ -126,14 +128,14 @@ public class RestHandlerTest extends AbstractA2ARequestHandlerTest {
 
         Assertions.assertEquals(200, artifactOnly.getStatusCode(), artifactOnly.getBody());
         Assertions.assertEquals(200, guarded.getStatusCode(), guarded.getBody());
-        ArgumentCaptor<org.a2aproject.sdk.spec.SendInputParams> captor =
-                ArgumentCaptor.forClass(org.a2aproject.sdk.spec.SendInputParams.class);
+        ArgumentCaptor<SendInputParams> captor =
+                ArgumentCaptor.forClass(SendInputParams.class);
         Mockito.verify(customHandler, Mockito.times(2)).onSendInput(captor.capture(), Mockito.any());
-        org.a2aproject.sdk.spec.SendInputParams first = captor.getAllValues().get(0);
+        SendInputParams first = captor.getAllValues().get(0);
         Assertions.assertNull(first.message());
         Assertions.assertEquals(1, first.artifactUpdates().size());
         Assertions.assertEquals("input-1", first.artifactUpdates().get(0).artifact().artifactId());
-        org.a2aproject.sdk.spec.SendInputParams second = captor.getAllValues().get(1);
+        SendInputParams second = captor.getAllValues().get(1);
         Assertions.assertEquals(0L, second.configuration().ifGenerationMatch());
         Assertions.assertEquals(5, second.configuration().timelineLength());
         Mockito.verify(customHandler, Mockito.never()).onMessageSend(Mockito.any(), Mockito.any());

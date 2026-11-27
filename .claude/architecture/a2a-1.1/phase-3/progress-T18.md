@@ -39,3 +39,14 @@
   A first full run (`green-full-rest.log`) failed once on the D6 intermittent; recorded, not hidden.
 - Consumers `-pl tests/multiversion/jsonrpc,tests/multiversion/grpc -am test-compile`: BUILD SUCCESS.
 - Android SSE intermittent failure remains deferred (not touched); N9 message-role validation remains T20.
+
+## Independent review (fresh-context Bob, tmux session `p3t18-review`, 2026-11-27 ~09:30-09:50 UTC)
+- Brief: `reviews/P3-T18-brief-1.md`; result: `reviews/P3-T18-review.md` — verdict **ACCEPT WITH NON-BLOCKING**, 0 blocking, 7 non-blocking.
+  The reviewer re-ran plan check 1, plan check 2 (+NoUserArtifacts) and the client/base REST matrix: all green.
+- Disposition of non-blocking findings: N6 (unused import, FQN imports) and N5 (int64 beyond 2^53) fixed test-only
+  (new `int64GenerationsBeyondDoublePrecisionSurviveTheStringEncodingExactly`; REST client Phase3ClientGenerationTest now 13;
+  `green-check1-final.log` BUILD SUCCESS, RestHandlerTest 104/0/0). N2 (envelope code) not changed: consistent with the legacy
+  reader, typed reasons win, status-only never types. N1, N3, N4, N7 recorded as accepted limits (see handoff).
+- No blocking finding existed, so no targeted re-review or fresh full review was triggered; the post-review change is test-only.
+  The developer may still order a further review.
+- Deadline: resumed backstop 2026-11-27 10:49:51 UTC; work completed before it.
