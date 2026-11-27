@@ -74,6 +74,7 @@ import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.MessageSendParams;
+import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
@@ -267,6 +268,34 @@ public class RestTransport implements VersionedClientTransport {
             observation.fail(new A2AClientException("Failed to start streaming input: " + failure, failure));
         }
         return observation;
+    }
+
+    /**
+     * Starts the no-cursor ordinary subscription as a decoded observation. A cursor is rejected before any request
+     * because cursor replay is not implemented; a selected 1.0 transport keeps its callback-only subscription.
+     */
+    @Override
+    public TransportObservation observe(ObserveTaskParams request, SpiCallOptions options,
+            @Nullable ClientCallContext context) {
+        checkNotNullParam("request", request);
+        checkNotNullParam("options", options);
+        if (!"1.1".equals(protocolVersion)) {
+            throw new UnsupportedOperationException("Task observation requires protocol version 1.1");
+        }
+        if (request.lastSeenGeneration() != null) {
+            throw new UnsupportedOperationException("Cursor observation is not supported");
+        }
+        TaskIdParams subscription = new TaskIdParams(request.id(), request.tenant());
+        PayloadAndHeaders payloadAndHeaders;
+        try {
+            payloadAndHeaders = applyInterceptors(SUBSCRIBE_TO_TASK_METHOD,
+                    ProtoUtils.ToProto.subscribeToTaskRequest(subscription), agentCard, context);
+        } catch (RuntimeException failure) {
+            TransportObservation failed = TransportObservation.create(options, () -> { });
+            failed.fail(new A2AClientException("Failed to start task observation: " + failure, failure));
+            return failed;
+        }
+        return startSubscription(subscription, payloadAndHeaders, options);
     }
 
     private static CompletableFuture<Void> cancellableSseFuture(
@@ -769,11 +798,57 @@ public class RestTransport implements VersionedClientTransport {
             Consumer<Throwable> errorConsumer, @Nullable ClientCallContext context) throws A2AClientException {
         PayloadAndHeaders payloadAndHeaders = applyInterceptors(SUBSCRIBE_TO_TASK_METHOD,
                 ProtoUtils.ToProto.subscribeToTaskRequest(request), agentCard, context);
+        TransportObservation observation = startSubscription(request, payloadAndHeaders, SpiCallOptions.defaults());
+        observation.frames().subscribe(new Flow.Subscriber<>() {
+            private Flow.@Nullable Subscription subscription;
+            private final AtomicBoolean terminalCallbackDelivered = new AtomicBoolean();
+
+            @Override
+            public void onSubscribe(Flow.Subscription subscription) {
+                this.subscription = subscription;
+                subscription.request(Long.MAX_VALUE);
+            }
+
+            @Override
+            public void onNext(TransportFrame frame) {
+                if (frame.event() != null) {
+                    eventConsumer.accept(frame.event());
+                } else if (frame.streamError() != null
+                        && terminalCallbackDelivered.compareAndSet(false, true)) {
+                    String message = frame.streamError().message() == null
+                            ? "Task subscription rejected" : frame.streamError().message();
+                    errorConsumer.accept(new A2AClientException(message));
+                    if (subscription != null) {
+                        subscription.cancel();
+                    }
+                }
+            }
+
+            @Override
+            public void onError(Throwable failure) {
+                if (terminalCallbackDelivered.compareAndSet(false, true)) {
+                    errorConsumer.accept(failure);
+                }
+            }
+
+            @Override
+            public void onComplete() {
+                if (observation.completion().toCompletableFuture().join().kind() == TransportEnd.Kind.COMPLETED
+                        && terminalCallbackDelivered.compareAndSet(false, true)) {
+                    errorConsumer.accept(null);
+                }
+            }
+        });
+    }
+
+    /** Opens the 1.1 GET subscription stream shared by the callback API and the decoded observation. */
+    private TransportObservation startSubscription(TaskIdParams request, PayloadAndHeaders payloadAndHeaders,
+            SpiCallOptions options) {
         String url = Utils.buildBaseUrl(agentInterface, request.tenant()) + "/tasks/" + request.id() + ":subscribe";
         AtomicReference<A2AHttpClient.AsyncSSECall> requestCall = new AtomicReference<>();
         AtomicReference<TransportObservation> observationReference = new AtomicReference<>();
         AtomicBoolean cancellationRequested = new AtomicBoolean();
-        TransportObservation observation = TransportObservation.create(SpiCallOptions.defaults(), () -> {
+        TransportObservation observation = TransportObservation.create(options, () -> {
             cancellationRequested.set(true);
             A2AHttpClient.AsyncSSECall current = requestCall.get();
             if (current != null) {
@@ -799,46 +874,6 @@ public class RestTransport implements VersionedClientTransport {
             if (cancellationRequested.get() || observation.completion().toCompletableFuture().isDone()) {
                 call.cancel();
             }
-            observation.frames().subscribe(new Flow.Subscriber<>() {
-                private Flow.@Nullable Subscription subscription;
-                private final AtomicBoolean terminalCallbackDelivered = new AtomicBoolean();
-
-                @Override
-                public void onSubscribe(Flow.Subscription subscription) {
-                    this.subscription = subscription;
-                    subscription.request(Long.MAX_VALUE);
-                }
-
-                @Override
-                public void onNext(TransportFrame frame) {
-                    if (frame.event() != null) {
-                        eventConsumer.accept(frame.event());
-                    } else if (frame.streamError() != null
-                            && terminalCallbackDelivered.compareAndSet(false, true)) {
-                        String message = frame.streamError().message() == null
-                                ? "Task subscription rejected" : frame.streamError().message();
-                        errorConsumer.accept(new A2AClientException(message));
-                        if (subscription != null) {
-                            subscription.cancel();
-                        }
-                    }
-                }
-
-                @Override
-                public void onError(Throwable failure) {
-                    if (terminalCallbackDelivered.compareAndSet(false, true)) {
-                        errorConsumer.accept(failure);
-                    }
-                }
-
-                @Override
-                public void onComplete() {
-                    if (observation.completion().toCompletableFuture().join().kind() == TransportEnd.Kind.COMPLETED
-                            && terminalCallbackDelivered.compareAndSet(false, true)) {
-                        errorConsumer.accept(null);
-                    }
-                }
-            });
             call.completion().whenComplete((ignored, failure) -> {
                 activeObservations.remove(observation);
                 if (failure != null) {
@@ -851,6 +886,7 @@ public class RestTransport implements VersionedClientTransport {
             activeObservations.remove(observation);
             observation.fail(new A2AClientException("Failed to subscribe to task: " + failure, failure));
         }
+        return observation;
     }
 
     @Override

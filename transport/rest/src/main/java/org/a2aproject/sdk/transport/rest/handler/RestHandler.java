@@ -71,6 +71,7 @@ import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.Message;
+import org.a2aproject.sdk.spec.MessageSendConfiguration;
 import org.a2aproject.sdk.spec.MessageSendParams;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
@@ -253,7 +254,7 @@ public class RestHandler {
             EventKind result;
             if (context.getVersionPolicy().supportsPhase2Output()) {
                 SendInputParams params = ProtoUtils.FromProto.sendInputParams(request);
-                rejectUnsupportedInputOptions(params);
+                rejectDeliveryVersion(params.configuration());
                 Message message = params.message();
                 if (message != null) {
                     InputModeValidator.validate(message, effectiveCard.card());
@@ -341,7 +342,7 @@ public class RestHandler {
             Flow.Publisher<StreamingEventKind> publisher;
             if (context.getVersionPolicy().supportsPhase2Output()) {
                 SendInputParams params = ProtoUtils.FromProto.sendInputParams(request);
-                rejectUnsupportedStreamingInput(params);
+                rejectDeliveryVersion(params.configuration());
                 Message message = params.message();
                 if (message != null) {
                     InputModeValidator.validate(message, effectiveCard.card());
@@ -588,7 +589,7 @@ public class RestHandler {
             EffectiveAgentCard effectiveCard = preflight(tenant, context, AgentCardOperation.none());
             TaskQueryParams params = new TaskQueryParams(requiredTaskId, parsedHistoryLength, effectiveCard.tenant(),
                     parsedCurrentGeneration, parsedTimelineLength);
-            rejectUnsupportedQuery(params);
+            rejectUnsupportedQuery(params, context);
             Task task = requestHandler.onGetTask(params, context);
             if (task != null) {
                 return createSuccessResponse(200, org.a2aproject.sdk.grpc.Task.newBuilder(ProtoUtils.ToProto.task(
@@ -734,7 +735,7 @@ public class RestHandler {
                 paramsBuilder.timelineLength(parsedTimelineLength);
             }
             ListTasksParams params = paramsBuilder.build();
-            rejectUnsupportedListOptions(params);
+            rejectUnsupportedTimeline(params.timelineLength(), context);
 
             ListTasksResult result = requestHandler.onListTasks(params, context);
             ListTasksResult projected = new ListTasksResult(result.tasks().stream()
@@ -955,28 +956,11 @@ public class RestHandler {
         return new HTTPRestResponse(statusCode, APPLICATION_A2A_JSON, jsonBody);
     }
 
-    /**
-     * Builds a client-safe {@link InternalError} for an unexpected exception.
-     * <p>
-     * The original exception (class, message, stack trace) is logged server-side but the
-     * client receives only a generic message: leaking internal exception messages can
-     * expose file paths, library names, and other implementation details that aid server
-     * fingerprinting (CWE-209).
-     *
-     * @param t the unexpected exception
-     * @return a sanitized internal error with a generic message
-     */
-    private static void rejectUnsupportedInputOptions(SendInputParams params) throws UnsupportedOperationError {
-        if (params.configuration() != null
-                && (params.configuration().timelineLength() != null
-                        || params.configuration().taskPushNotificationConfig() != null
-                                && params.configuration().taskPushNotificationConfig().protocolVersion() != null)) {
-            throw new UnsupportedOperationError();
-        }
-    }
-
-    private static void rejectUnsupportedStreamingInput(SendInputParams params) throws UnsupportedOperationError {
-        if (!params.artifactUpdates().isEmpty() || hasAdvancedConfiguration(params)) {
+    /** Selected 1.1 ordinary input implements guards, artifacts and the timeline; only the delivery version stays gated. */
+    private static void rejectDeliveryVersion(@Nullable MessageSendConfiguration configuration)
+            throws UnsupportedOperationError {
+        if (configuration != null && configuration.taskPushNotificationConfig() != null
+                && configuration.taskPushNotificationConfig().protocolVersion() != null) {
             throw new UnsupportedOperationError();
         }
     }
@@ -995,17 +979,20 @@ public class RestHandler {
                                 && params.configuration().taskPushNotificationConfig().protocolVersion() != null);
     }
 
-    private static void rejectUnsupportedQuery(TaskQueryParams params) throws A2AError {
-        if (params.currentGeneration() != null && params.currentGeneration() < 0) {
-            throw new InvalidParamsError("currentGeneration must be non-negative");
-        }
-        if (params.currentGeneration() != null || params.timelineLength() != null) {
+    /** The timeline projection is a selected 1.1 read option; every other selected version keeps rejecting it. */
+    private static void rejectUnsupportedTimeline(@Nullable Integer timelineLength, ServerCallContext context)
+            throws UnsupportedOperationError {
+        if (timelineLength != null && !context.getVersionPolicy().supportsPhase2Output()) {
             throw new UnsupportedOperationError();
         }
     }
 
-    private static void rejectUnsupportedListOptions(ListTasksParams params) throws UnsupportedOperationError {
-        if (params.timelineLength() != null) {
+    private static void rejectUnsupportedQuery(TaskQueryParams params, ServerCallContext context) throws A2AError {
+        rejectUnsupportedTimeline(params.timelineLength(), context);
+        if (params.currentGeneration() != null && params.currentGeneration() < 0) {
+            throw new InvalidParamsError("currentGeneration must be non-negative");
+        }
+        if (params.currentGeneration() != null) {
             throw new UnsupportedOperationError();
         }
     }
@@ -1016,6 +1003,17 @@ public class RestHandler {
         }
     }
 
+    /**
+     * Builds a client-safe {@link InternalError} for an unexpected exception.
+     * <p>
+     * The original exception (class, message, stack trace) is logged server-side but the
+     * client receives only a generic message: leaking internal exception messages can
+     * expose file paths, library names, and other implementation details that aid server
+     * fingerprinting (CWE-209).
+     *
+     * @param t the unexpected exception
+     * @return a sanitized internal error with a generic message
+     */
     private static InternalError internalError(Throwable t) {
         LOGGER.log(Level.SEVERE, "Internal error while processing request", t);
         return new InternalError("Internal error");

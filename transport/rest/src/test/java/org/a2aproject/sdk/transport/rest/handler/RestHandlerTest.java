@@ -69,81 +69,185 @@ public class RestHandlerTest extends AbstractA2ARequestHandlerTest {
         return new AgentCardCacheMetadata(card, new DefaultValuesConfigProvider());
     }
 
+    private static final String ARTIFACT_ONLY_BODY = """
+            {"artifactUpdates":[{"taskId":"task-1","contextId":"context-1","artifact":{"artifactId":"input-1","parts":[{"text":"payload"}]}}]}
+            """;
+
+    private static final String GUARDED_TIMELINE_BODY = """
+            {"message":{"taskId":"task-1","contextId":"context-1","messageId":"message-1","role":"ROLE_USER","parts":[{"text":"input"}]},"configuration":{"ifGenerationMatch":"0","timelineLength":5}}
+            """;
+
+    private static final String DELIVERY_VERSION_BODY = """
+            {"message":{"taskId":"task-1","contextId":"context-1","messageId":"message-1","role":"ROLE_USER","parts":[{"text":"input"}]},"configuration":{"taskPushNotificationConfig":{"url":"https://example.com","protocolVersion":"1.0"}}}
+            """;
+
+    private static ServerCallContext selected11Context() {
+        return new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.1");
+    }
+
+    private static List<String> drain(RestHandler.HTTPRestResponse response) throws InterruptedException {
+        Assertions.assertInstanceOf(RestHandler.HTTPRestStreamingResponse.class, response);
+        List<String> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+        CountDownLatch complete = new CountDownLatch(1);
+        ((RestHandler.HTTPRestStreamingResponse) response).getPublisher().subscribe(new Flow.Subscriber<>() {
+            @Override
+            public void onSubscribe(Flow.Subscription subscription) {
+                subscription.request(Long.MAX_VALUE);
+            }
+
+            @Override
+            public void onNext(String event) {
+                events.add(event);
+            }
+
+            @Override
+            public void onError(Throwable error) {
+                complete.countDown();
+            }
+
+            @Override
+            public void onComplete() {
+                complete.countDown();
+            }
+        });
+        Assertions.assertTrue(complete.await(5, TimeUnit.SECONDS));
+        return events;
+    }
+
     @Test
-    void selected11ArtifactOnlyInputIsRejectedBeforeLegacyHandler() {
+    void selected11ArtifactOnlyAndGuardedUnaryInputsReachTheCompanionBoundaryUnchanged() {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
         AgentCard card11 = selected11Card();
         RestHandler handler = new RestHandler(card11, createCacheMetadata(card11), customHandler, internalExecutor);
-        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.1");
-        String body = """
-                {"artifactUpdates":[{"taskId":"task-1","contextId":"context-1","artifact":{"artifactId":"input-1","parts":[{"text":"payload"}]}}]}
-                """;
+        Mockito.doReturn(MINIMAL_TASK).when(customHandler).onSendInput(Mockito.any(), Mockito.any());
 
-        RestHandler.HTTPRestResponse response = handler.sendMessage(context, "", body);
+        RestHandler.HTTPRestResponse artifactOnly = handler.sendMessage(selected11Context(), "", ARTIFACT_ONLY_BODY);
+        RestHandler.HTTPRestResponse guarded = handler.sendMessage(selected11Context(), "", GUARDED_TIMELINE_BODY);
 
-        Assertions.assertTrue(response.getBody().contains("UNSUPPORTED_OPERATION"));
+        Assertions.assertEquals(200, artifactOnly.getStatusCode(), artifactOnly.getBody());
+        Assertions.assertEquals(200, guarded.getStatusCode(), guarded.getBody());
+        ArgumentCaptor<org.a2aproject.sdk.spec.SendInputParams> captor =
+                ArgumentCaptor.forClass(org.a2aproject.sdk.spec.SendInputParams.class);
+        Mockito.verify(customHandler, Mockito.times(2)).onSendInput(captor.capture(), Mockito.any());
+        org.a2aproject.sdk.spec.SendInputParams first = captor.getAllValues().get(0);
+        Assertions.assertNull(first.message());
+        Assertions.assertEquals(1, first.artifactUpdates().size());
+        Assertions.assertEquals("input-1", first.artifactUpdates().get(0).artifact().artifactId());
+        org.a2aproject.sdk.spec.SendInputParams second = captor.getAllValues().get(1);
+        Assertions.assertEquals(0L, second.configuration().ifGenerationMatch());
+        Assertions.assertEquals(5, second.configuration().timelineLength());
         Mockito.verify(customHandler, Mockito.never()).onMessageSend(Mockito.any(), Mockito.any());
     }
 
     @Test
-    void selected11StreamingArtifactsAndGuardsStopBeforeAuthorization() throws InterruptedException {
+    void selected11LegacyOnlyHandlerStillRejectsAdvancedUnaryInputAtItsOwnBoundary() {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
         AgentCard card11 = selected11Card();
         RestHandler handler = new RestHandler(card11, createCacheMetadata(card11), customHandler, internalExecutor);
-        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.1");
-        List<String> bodies = List.of(
-                """
-                {"artifactUpdates":[{"taskId":"task-1","contextId":"context-1","artifact":{"artifactId":"input-1","parts":[{"text":"payload"}]}}]}
-                """,
-                """
-                {"message":{"taskId":"task-1","contextId":"context-1","messageId":"message-1","role":"ROLE_USER","parts":[{"text":"input"}]},"configuration":{"ifGenerationMatch":"0"}}
-                """);
 
-        for (String body : bodies) {
-            RestHandler.HTTPRestResponse response = handler.sendStreamingMessage(context, "", body);
-            Assertions.assertInstanceOf(RestHandler.HTTPRestStreamingResponse.class, response);
-            AtomicBoolean unsupported = new AtomicBoolean();
-            CountDownLatch complete = new CountDownLatch(1);
-            ((RestHandler.HTTPRestStreamingResponse) response).getPublisher().subscribe(new Flow.Subscriber<>() {
-                @Override
-                public void onSubscribe(Flow.Subscription subscription) {
-                    subscription.request(Long.MAX_VALUE);
-                }
-
-                @Override
-                public void onNext(String event) {
-                    unsupported.set(event.contains("UNSUPPORTED_OPERATION"));
-                }
-
-                @Override
-                public void onError(Throwable error) {
-                    complete.countDown();
-                }
-
-                @Override
-                public void onComplete() {
-                    complete.countDown();
-                }
-            });
-            Assertions.assertTrue(complete.await(5, TimeUnit.SECONDS));
-            Assertions.assertTrue(unsupported.get());
+        for (String body : List.of(ARTIFACT_ONLY_BODY, GUARDED_TIMELINE_BODY)) {
+            RestHandler.HTTPRestResponse response = handler.sendMessage(selected11Context(), "", body);
+            Assertions.assertTrue(response.getBody().contains("UNSUPPORTED_OPERATION"), response.getBody());
         }
+        Mockito.verify(customHandler, Mockito.never()).onMessageSend(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    void selected11StreamingArtifactsGuardsAndTimelineReachTheCompanionBoundaryUnchanged() throws InterruptedException {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        AgentCard card11 = selected11Card();
+        RestHandler handler = new RestHandler(card11, createCacheMetadata(card11), customHandler, internalExecutor);
+        Mockito.doReturn(ZeroPublisher.fromItems(MINIMAL_TASK)).when(customHandler)
+                .onSendInputStream(Mockito.any(), Mockito.any());
+
+        for (String body : List.of(ARTIFACT_ONLY_BODY, GUARDED_TIMELINE_BODY)) {
+            List<String> events = drain(handler.sendStreamingMessage(selected11Context(), "", body));
+            Assertions.assertEquals(1, events.size(), events.toString());
+            Assertions.assertFalse(events.get(0).contains("UNSUPPORTED_OPERATION"), events.get(0));
+            Assertions.assertTrue(events.get(0).contains(MINIMAL_TASK.id()), events.get(0));
+        }
+        Mockito.verify(customHandler, Mockito.times(2)).onSendInputStream(Mockito.any(), Mockito.any());
+        Mockito.verify(customHandler, Mockito.never()).onMessageSendStream(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    void selected11LegacyOnlyHandlerStillRejectsAdvancedStreamingInputAtItsOwnBoundary() throws InterruptedException {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        AgentCard card11 = selected11Card();
+        RestHandler handler = new RestHandler(card11, createCacheMetadata(card11), customHandler, internalExecutor);
+
+        for (String body : List.of(ARTIFACT_ONLY_BODY, GUARDED_TIMELINE_BODY)) {
+            List<String> events = drain(handler.sendStreamingMessage(selected11Context(), "", body));
+            Assertions.assertEquals(1, events.size(), events.toString());
+            Assertions.assertTrue(events.get(0).contains("UNSUPPORTED_OPERATION"), events.get(0));
+        }
+        Mockito.verify(customHandler, Mockito.never()).onMessageSendStream(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    void selected11TimelineLengthReachesCoreForGetAndList() {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        AgentCard card11 = selected11Card();
+        RestHandler handler = new RestHandler(card11, createCacheMetadata(card11), customHandler, internalExecutor);
+        Mockito.doReturn(MINIMAL_TASK).when(customHandler).onGetTask(Mockito.any(), Mockito.any());
+        Mockito.doReturn(new ListTasksResult(List.of())).when(customHandler).onListTasks(Mockito.any(), Mockito.any());
+
+        RestHandler.HTTPRestResponse get = handler.getTask(selected11Context(), "", MINIMAL_TASK.id(), null, "3", null);
+        RestHandler.HTTPRestResponse list = handler.listTasks(selected11Context(), "", null, null, null, null, null,
+                null, null, "2");
+
+        Assertions.assertEquals(200, get.getStatusCode(), get.getBody());
+        Assertions.assertEquals(200, list.getStatusCode(), list.getBody());
+        ArgumentCaptor<TaskQueryParams> getParams = ArgumentCaptor.forClass(TaskQueryParams.class);
+        Mockito.verify(customHandler).onGetTask(getParams.capture(), Mockito.any());
+        Assertions.assertEquals(3, getParams.getValue().timelineLength());
+        Assertions.assertNull(getParams.getValue().currentGeneration());
+        ArgumentCaptor<ListTasksParams> listParams = ArgumentCaptor.forClass(ListTasksParams.class);
+        Mockito.verify(customHandler).onListTasks(listParams.capture(), Mockito.any());
+        Assertions.assertEquals(2, listParams.getValue().timelineLength());
+    }
+
+    @Test
+    void selected11DeliveryVersionLongPollAndCursorStayRejectedBeforeCustomHandler() throws InterruptedException {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        AgentCard card11 = selected11Card();
+        RestHandler handler = new RestHandler(card11, createCacheMetadata(card11), customHandler, internalExecutor);
+
+        RestHandler.HTTPRestResponse unary = handler.sendMessage(selected11Context(), "", DELIVERY_VERSION_BODY);
+        List<String> streamed = drain(handler.sendStreamingMessage(selected11Context(), "", DELIVERY_VERSION_BODY));
+        RestHandler.HTTPRestResponse longPoll = handler.getTask(selected11Context(), "", "task-1", null, null, "4");
+        RestHandler.HTTPRestResponse cursor = handler.subscribeToTask(selected11Context(), "", "task-1", "3");
+
+        Assertions.assertTrue(unary.getBody().contains("UNSUPPORTED_OPERATION"), unary.getBody());
+        Assertions.assertEquals(1, streamed.size(), streamed.toString());
+        Assertions.assertTrue(streamed.get(0).contains("UNSUPPORTED_OPERATION"), streamed.get(0));
+        Assertions.assertTrue(longPoll.getBody().contains("UNSUPPORTED_OPERATION"), longPoll.getBody());
+        Assertions.assertTrue(cursor.getBody().contains("UNSUPPORTED_OPERATION"), cursor.getBody());
         Mockito.verifyNoInteractions(customHandler);
     }
 
     @Test
-    void selected11TimelineOptionIsRejectedBeforeCustomHandler() {
+    void selected10AdvancedInputAndTimelineLengthStayRejectedBeforeCustomHandler() throws InterruptedException {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
-        AgentCard card11 = selected11Card();
-        RestHandler handler = new RestHandler(card11, createCacheMetadata(card11), customHandler, internalExecutor);
-        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.1");
-        String body = """
-                {"message":{"taskId":"task-1","contextId":"context-1","messageId":"message-1","role":"ROLE_USER","parts":[{"text":"input"}]},"configuration":{"timelineLength":5}}
-                """;
+        RestHandler handler = new RestHandler(CARD, createCacheMetadata(), customHandler, internalExecutor);
+        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.0");
 
-        RestHandler.HTTPRestResponse response = handler.sendMessage(context, "", body);
-
-        Assertions.assertTrue(response.getBody().contains("UNSUPPORTED_OPERATION"));
+        for (String body : List.of(ARTIFACT_ONLY_BODY, GUARDED_TIMELINE_BODY)) {
+            RestHandler.HTTPRestResponse unary = handler.sendMessage(context, "", body);
+            Assertions.assertTrue(unary.getBody().contains("UNSUPPORTED_OPERATION")
+                    || unary.getBody().contains("Unsupported"), unary.getBody());
+            List<String> streamed = drain(handler.sendStreamingMessage(context, "", body));
+            Assertions.assertEquals(1, streamed.size(), streamed.toString());
+            Assertions.assertTrue(streamed.get(0).contains("UNSUPPORTED_OPERATION")
+                    || streamed.get(0).contains("Unsupported"), streamed.get(0));
+        }
+        RestHandler.HTTPRestResponse get = handler.getTask(context, "", "task-1", null, "3", null);
+        RestHandler.HTTPRestResponse list = handler.listTasks(context, "", null, null, null, null, null, null,
+                null, "2");
+        Assertions.assertEquals(400, get.getStatusCode(), get.getBody());
+        Assertions.assertTrue(get.getBody().contains("UNSUPPORTED_OPERATION"), get.getBody());
+        Assertions.assertEquals(400, list.getStatusCode(), list.getBody());
+        Assertions.assertTrue(list.getBody().contains("UNSUPPORTED_OPERATION"), list.getBody());
         Mockito.verifyNoInteractions(customHandler);
     }
 

@@ -82,6 +82,11 @@ public class SSEEventListener extends AbstractSSEEventListener {
                     future);
             return;
         }
+        if (isHttpErrorEnvelope(payload)) {
+            // The REST server reports an in-stream failure with the HTTP error envelope, not a StreamError frame.
+            failObservation(RestErrorMapper.mapRestError(payload, 500), future);
+            return;
+        }
         StreamDecodeResult decoded = StreamDecoder.decodeJson(payload, selectedVersion);
         long encodedSize = payload.getBytes(StandardCharsets.UTF_8).length;
         if (decoded instanceof StreamDecodeResult.Known known) {
@@ -94,6 +99,25 @@ public class SSEEventListener extends AbstractSSEEventListener {
             handleFrame(new TransportFrame(null, false, java.util.List.of(), rejection.error(), encodedSize), future);
         } else if (decoded instanceof StreamDecodeResult.Malformed malformed) {
             failObservation(malformed.cause(), future);
+        }
+    }
+
+    /**
+     * An in-stream HTTP error envelope carries a numeric {@code code} or protocol {@code details}; a {@code StreamError}
+     * frame carries a string {@code code} and neither of those, so the two never overlap.
+     */
+    private static boolean isHttpErrorEnvelope(String data) {
+        try {
+            JsonElement json = JsonParser.parseString(data);
+            if (!json.isJsonObject() || !json.getAsJsonObject().has("error")
+                    || !json.getAsJsonObject().get("error").isJsonObject()) {
+                return false;
+            }
+            var error = json.getAsJsonObject().getAsJsonObject("error");
+            return error.has("details")
+                    || (error.has("code") && error.get("code").isJsonPrimitive() && error.get("code").getAsJsonPrimitive().isNumber());
+        } catch (JsonParseException e) {
+            return false;
         }
     }
 
