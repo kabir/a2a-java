@@ -69,6 +69,7 @@ import org.a2aproject.sdk.server.tasks.TaskMutationPlanner;
 import org.a2aproject.sdk.server.tasks.TaskSnapshot;
 import org.a2aproject.sdk.server.tasks.TaskStore;
 import org.a2aproject.sdk.server.tasks.TaskStoreException;
+import org.a2aproject.sdk.server.tasks.WebhookDeliveryVersion;
 import org.a2aproject.sdk.server.util.CdiUtils;
 import org.a2aproject.sdk.server.util.async.EventConsumerExecutorProducer.EventConsumerExecutor;
 import org.a2aproject.sdk.server.util.async.Internal;
@@ -882,6 +883,14 @@ public class DefaultRequestHandler implements RequestHandler {
         }
     }
 
+    /**
+     * The version of the request that creates a webhook: a missing or blank {@code A2A-Version} defaults to 0.3 like
+     * everywhere else; a call without any {@link ServerCallContext} has no request metadata and stays absent.
+     */
+    private static @Nullable String deliveryRequestVersion(@Nullable ServerCallContext context) {
+        return context == null ? null : ServerVersionPolicy.resolveVersion(context.getRequestedProtocolVersion());
+    }
+
     private void recordOwnershipIfNeeded(ServerCallContext context, @Nullable String taskId,
             TaskOperation operation) throws A2AError {
         if (authorizationProvider != null && taskId != null && !authorizationProvider.isTaskRecorded(taskId)) {
@@ -1203,7 +1212,7 @@ public class DefaultRequestHandler implements RequestHandler {
             // legacy stores have no opening input, so enrollment keeps its original post-creation timing.
             if (mss.task() == null && mss.opening() == null && kind instanceof Task createdTask
                     && shouldAddPushInfo(params)) {
-                String version = context != null ? context.getRequestedProtocolVersion() : null;
+                String version = deliveryRequestVersion(context);
                 pushConfigStore.setInfo(TaskPushNotificationConfig.builder(params.configuration().taskPushNotificationConfig())
                         .taskId(createdTask.id()).build(), version);
             }
@@ -1426,7 +1435,7 @@ public class DefaultRequestHandler implements RequestHandler {
                 Objects.requireNonNull(taskId.get(), "taskId was null");
                 LOGGER.debug("Storing push notification config for new streaming task {} EARLY (original taskId from params: {})",
                         taskId.get(), params.message().taskId());
-                String version = context != null ? context.getRequestedProtocolVersion() : null;
+                String version = deliveryRequestVersion(context);
                 pushConfigStore.setInfo(TaskPushNotificationConfig.builder(params.configuration().taskPushNotificationConfig())
                         .taskId(taskId.get()).build(), version);
             }
@@ -1654,7 +1663,8 @@ public class DefaultRequestHandler implements RequestHandler {
             throw new TaskNotFoundError();
         }
 
-        String version = context != null ? context.getRequestedProtocolVersion() : null;
+        WebhookDeliveryVersion.validateExplicit(params.protocolVersion());
+        String version = deliveryRequestVersion(context);
         TaskPushNotificationConfig result = pushConfigStore.setInfo(params, version);
         return result;
     }
@@ -2171,6 +2181,11 @@ public class DefaultRequestHandler implements RequestHandler {
         if (taskSnapshot != null) {
             task = taskSnapshot.task();
         }
+        if (shouldAddPushInfo(params)) {
+            // Reject an invalid delivery version (explicit, else the request's) before any task, input or agent work.
+            String version = params.configuration().taskPushNotificationConfig().protocolVersion();
+            WebhookDeliveryVersion.validateExplicit(version != null ? version : deliveryRequestVersion(context));
+        }
         MessageSendParams requestParams = task == null ? params : normalizeRequestParamsForTask(params, task);
 
         RequestContext requestContext = requestContextBuilder.get()
@@ -2209,13 +2224,14 @@ public class DefaultRequestHandler implements RequestHandler {
                     .build();
         } else if (task != null) {
             LOGGER.debug("Found task updating with message {}", params.message());
-            task = taskManager.updateWithMessage(params.message(), task);
             if (shouldAddPushInfo(params)) {
+                // Enroll first so a rejected delivery version (e.g. conflicting with the stored one) leaves the task untouched.
                 LOGGER.debug("Adding push info");
-                String version = context != null ? context.getRequestedProtocolVersion() : null;
+                String version = deliveryRequestVersion(context);
                 pushConfigStore.setInfo(TaskPushNotificationConfig.builder(params.configuration().taskPushNotificationConfig())
                         .taskId(task.id()).build(), version);
             }
+            task = taskManager.updateWithMessage(params.message(), task);
             requestContext = requestContextBuilder.get()
                     .setParams(requestParams)
                     .setTask(task)
@@ -2232,7 +2248,7 @@ public class DefaultRequestHandler implements RequestHandler {
                     requestParams.configuration(), requestParams.metadata(),
                     new PendingTaskInput.Admission(taskId, requestContext.getContextId(), requestParams.tenant(),
                             true, userArtifactsEnabled(context)));
-            String version = context != null ? context.getRequestedProtocolVersion() : null;
+            String version = deliveryRequestVersion(context);
             opening = new OpeningTaskInput(pending, shouldAddPushInfo(requestParams)
                     ? () -> taskEnrollment().enrollNewTask(
                             requestParams.configuration().taskPushNotificationConfig(), taskId, version)
@@ -2353,7 +2369,7 @@ public class DefaultRequestHandler implements RequestHandler {
             List<TaskArtifactUpdateEvent> artifactUpdates, Task task, ServerCallContext context) throws A2AError {
         TaskEnrollmentCoordinator.Enrollment enrollment = null;
         if (shouldAddPushInfo(params)) {
-            String version = context != null ? context.getRequestedProtocolVersion() : null;
+            String version = deliveryRequestVersion(context);
             enrollment = taskEnrollment().enrollExistingTask(
                     params.configuration().taskPushNotificationConfig(), task.id(), version);
         }

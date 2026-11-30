@@ -46,11 +46,12 @@ public class InMemoryPushNotificationConfigStore implements PushNotificationConf
 
     @Override
     public TaskPushNotificationConfig setInfo(TaskPushNotificationConfig notificationConfig) {
-        return setInfo(notificationConfig, false);
+        return setInfo(notificationConfig, null, false);
     }
 
     private TaskPushNotificationConfig setInfo(
             TaskPushNotificationConfig notificationConfig,
+            @Nullable String requestVersion,
             boolean allowDefaultConfigUpdate) {
         String taskId = Assert.checkNotNullParam("taskId", notificationConfig.taskId());
         TaskPushNotificationConfig.Builder builder = TaskPushNotificationConfig.builder(notificationConfig);
@@ -60,8 +61,8 @@ public class InMemoryPushNotificationConfigStore implements PushNotificationConf
         if (configIdIsMissing) {
             builder.id(taskId);
         }
-        TaskPushNotificationConfig config = builder.build();
         int maxPerTask = PushNotificationConfigStore.maxPushConfigsPerTask(configProvider);
+        TaskPushNotificationConfig[] written = new TaskPushNotificationConfig[1];
 
         pushNotificationInfos.compute(taskId, (key, list) -> {
             List<TaskPushNotificationConfig> mutable = list == null ? new ArrayList<>() : new ArrayList<>(list);
@@ -73,23 +74,26 @@ public class InMemoryPushNotificationConfigStore implements PushNotificationConf
             }
             boolean isExistingConfig = mutable.removeIf(
                     existing -> existing.id() != null && existing.id().equals(configId));
+            String versionKey = taskId + ":" + configId;
+            // Resolve (and reject) before anything is changed; the version is visible before the config is.
+            String resolvedVersion = WebhookDeliveryVersion.resolve(
+                    notificationConfig.protocolVersion(), requestVersion, isExistingConfig,
+                    protocolVersions.get(versionKey));
             if (!isExistingConfig && mutable.size() >= maxPerTask) {
                 throw new InvalidParamsError("Too many push notification configs for task " + taskId
                         + " (max " + maxPerTask + ")");
             }
-            mutable.add(config);
+            written[0] = builder.protocolVersion(resolvedVersion).build();
+            mutable.add(written[0]);
+            protocolVersions.put(versionKey, resolvedVersion);
             return List.copyOf(mutable);
         });
-        return config;
+        return written[0];
     }
 
     @Override
     public TaskPushNotificationConfig setInfo(TaskPushNotificationConfig config, @Nullable String protocolVersion) {
-        TaskPushNotificationConfig result = setInfo(config, "0.3".equals(protocolVersion));
-        protocolVersions.put(
-                result.taskId() + ":" + result.id(),
-                PushNotificationConfigStore.resolveProtocolVersion(protocolVersion));
-        return result;
+        return setInfo(config, protocolVersion, "0.3".equals(protocolVersion));
     }
 
     @Override
@@ -131,10 +135,12 @@ public class InMemoryPushNotificationConfigStore implements PushNotificationConf
         String deleteId = configId;
         pushNotificationInfos.computeIfPresent(taskId, (key, list) -> {
             List<TaskPushNotificationConfig> mutable = new ArrayList<>(list);
-            mutable.removeIf(config -> deleteId.equals(config.id()));
+            if (mutable.removeIf(config -> deleteId.equals(config.id()))) {
+                // Inside the per-task atomic region, so a concurrent re-create cannot lose its version.
+                protocolVersions.remove(taskId + ":" + deleteId);
+            }
             return mutable.isEmpty() ? null : List.copyOf(mutable);
         });
-        protocolVersions.remove(taskId + ":" + deleteId);
     }
 
     @Override

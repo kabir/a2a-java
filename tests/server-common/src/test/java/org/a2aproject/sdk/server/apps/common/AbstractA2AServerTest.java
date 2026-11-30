@@ -1710,6 +1710,14 @@ public abstract class AbstractA2AServerTest {
         return false;
     }
 
+    /**
+     * The stored delivery version is returned to 1.1 clients only; these tests compare the rest of the config, and the
+     * version itself is covered by the delivery-version tests.
+     */
+    private static TaskPushNotificationConfig withoutDeliveryVersion(TaskPushNotificationConfig config) {
+        return TaskPushNotificationConfig.builder(config).protocolVersion(null).build();
+    }
+
     @Test
     public void testListPushNotificationConfigsWithConfigId() throws Exception {
         saveTaskInTaskStore(MINIMAL_TASK);
@@ -1730,8 +1738,8 @@ public abstract class AbstractA2AServerTest {
             ListTaskPushNotificationConfigsResult result = getClient().listTaskPushNotificationConfigurations(
                     new ListTaskPushNotificationConfigsParams(MINIMAL_TASK.id()));
             assertEquals(2, result.size());
-            assertEquals(TaskPushNotificationConfig.builder(notificationConfig1).taskId(MINIMAL_TASK.id()).build(), result.configs().get(0));
-            assertEquals(TaskPushNotificationConfig.builder(notificationConfig2).taskId(MINIMAL_TASK.id()).build(), result.configs().get(1));
+            assertEquals(TaskPushNotificationConfig.builder(notificationConfig1).taskId(MINIMAL_TASK.id()).build(), withoutDeliveryVersion(result.configs().get(0)));
+            assertEquals(TaskPushNotificationConfig.builder(notificationConfig2).taskId(MINIMAL_TASK.id()).build(), withoutDeliveryVersion(result.configs().get(1)));
         } catch (Exception e) {
             fail();
         } finally {
@@ -1768,7 +1776,7 @@ public abstract class AbstractA2AServerTest {
                     .id(MINIMAL_TASK.id())
                     .taskId(MINIMAL_TASK.id())
                     .build();
-            assertEquals(expectedNotificationConfig, result.configs().get(0));
+            assertEquals(expectedNotificationConfig, withoutDeliveryVersion(result.configs().get(0)));
         } catch (Exception e) {
             fail();
         } finally {

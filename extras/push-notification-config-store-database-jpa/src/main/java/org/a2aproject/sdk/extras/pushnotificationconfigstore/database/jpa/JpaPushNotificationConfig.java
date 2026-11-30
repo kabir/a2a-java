@@ -9,7 +9,7 @@ import jakarta.persistence.Transient;
 
 import org.a2aproject.sdk.jsonrpc.common.json.JsonProcessingException;
 import org.a2aproject.sdk.jsonrpc.common.json.JsonUtil;
-import org.a2aproject.sdk.server.tasks.PushNotificationConfigStore;
+import org.a2aproject.sdk.server.tasks.WebhookDeliveryVersion;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.jspecify.annotations.Nullable;
 
@@ -86,7 +86,12 @@ public class JpaPushNotificationConfig {
     }
 
     public String getProtocolVersion() {
-        return PushNotificationConfigStore.resolveProtocolVersion(protocolVersion);
+        return WebhookDeliveryVersion.canonicalStored(protocolVersion);
+    }
+
+    /** The persisted version metadata, absent for rows written before delivery versions were stored. */
+    @Nullable String getStoredProtocolVersion() {
+        return protocolVersion;
     }
 
     public void setProtocolVersion(String protocolVersion) {

@@ -108,20 +108,27 @@ public interface PushNotificationConfigStore {
      * This merged method ensures the protocol version is stored using the normalized
      * config ID (after {@link #setInfo(TaskPushNotificationConfig)} applies defaults).
      * </p>
+     * <p>
+     * The stored delivery version is resolved by {@link WebhookDeliveryVersion#resolve}: an explicit
+     * {@code notificationConfig.protocolVersion()}, else {@code protocolVersion}, else {@code 1.0} for a new
+     * configuration; an existing configuration keeps its stored version and rejects a conflicting explicit one
+     * with {@link org.a2aproject.sdk.spec.InvalidParamsError}. The returned configuration carries the canonical
+     * version.
+     * </p>
      *
      * @param notificationConfig the task push notification configuration
-     * @param protocolVersion the protocol version string, or null to use {@link org.a2aproject.sdk.spec.AgentInterface#CURRENT_PROTOCOL_VERSION}
-     * @return the potentially updated configuration (with ID set if it was null)
+     * @param protocolVersion the creating request's protocol version string, or null when unavailable
+     * @return the potentially updated configuration (with ID and canonical delivery version set)
      */
     default TaskPushNotificationConfig setInfo(TaskPushNotificationConfig notificationConfig, @Nullable String protocolVersion) {
         return setInfo(notificationConfig);
     }
 
     /**
-     * Resolves the protocol version, defaulting null to the current protocol version.
+     * Resolves the protocol version, defaulting null to the fixed {@link WebhookDeliveryVersion#FALLBACK}.
      */
     static String resolveProtocolVersion(@Nullable String protocolVersion) {
-        return protocolVersion != null ? protocolVersion : org.a2aproject.sdk.spec.AgentInterface.CURRENT_PROTOCOL_VERSION;
+        return protocolVersion != null ? protocolVersion : WebhookDeliveryVersion.FALLBACK;
     }
 
     /**
@@ -210,7 +217,7 @@ public interface PushNotificationConfigStore {
      *
      * @param taskId the task ID
      * @param configId the push notification configuration ID
-     * @return the protocol version string, defaults to the current protocol version if not set
+     * @return the protocol version string, defaults to {@link WebhookDeliveryVersion#FALLBACK} if not set
      */
     default String getProtocolVersion(String taskId, String configId) {
         return resolveProtocolVersion(null);

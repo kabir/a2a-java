@@ -15,6 +15,7 @@ import jakarta.transaction.Transactional;
 import org.a2aproject.sdk.jsonrpc.common.json.JsonProcessingException;
 import org.a2aproject.sdk.server.config.A2AConfigProvider;
 import org.a2aproject.sdk.server.tasks.PushNotificationConfigStore;
+import org.a2aproject.sdk.server.tasks.WebhookDeliveryVersion;
 import org.a2aproject.sdk.spec.InvalidParamsError;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
@@ -56,7 +57,6 @@ public class JpaDatabasePushNotificationConfigStore implements PushNotificationC
             notificationConfig = TaskPushNotificationConfig.builder(notificationConfig).id(taskId).build();
         }
 
-        String resolvedVersion = PushNotificationConfigStore.resolveProtocolVersion(protocolVersion);
         LOGGER.debug("Saving PushNotificationConfig for Task '{}' with ID: {}", taskId, notificationConfig.id());
         try {
             TaskConfigId configId = new TaskConfigId(taskId, notificationConfig.id());
@@ -64,10 +64,17 @@ public class JpaDatabasePushNotificationConfigStore implements PushNotificationC
             // Check if entity already exists
             JpaPushNotificationConfig existingJpaConfig = em.find(JpaPushNotificationConfig.class, configId);
 
-            if (configIdIsMissing && existingJpaConfig != null && !"0.3".equals(resolvedVersion)) {
+            if (configIdIsMissing && existingJpaConfig != null && !"0.3".equals(protocolVersion)) {
                 throw new InvalidParamsError("A push notification config with the default ID already exists for task "
                         + taskId + "; specify the config ID explicitly to update it");
             }
+
+            // Resolve (and reject) before anything is written; the DTO carries the canonical version.
+            String resolvedVersion = WebhookDeliveryVersion.resolve(notificationConfig.protocolVersion(),
+                    protocolVersion, existingJpaConfig != null,
+                    existingJpaConfig != null ? existingJpaConfig.getStoredProtocolVersion() : null);
+            notificationConfig = TaskPushNotificationConfig.builder(notificationConfig)
+                    .protocolVersion(resolvedVersion).build();
 
             if (existingJpaConfig != null) {
                 // Update existing entity
@@ -150,10 +157,11 @@ public class JpaDatabasePushNotificationConfigStore implements PushNotificationC
                     .map(jpaConfig -> {
                         try {
                             TaskPushNotificationConfig config = jpaConfig.getConfig();
-                            // Set taskId and tenant from the params
+                            // Set taskId and tenant from the params; the version column is authoritative
                             return TaskPushNotificationConfig.builder(config)
                                     .taskId(params.id())
                                     .tenant(params.tenant())
+                                    .protocolVersion(jpaConfig.getProtocolVersion())
                                     .build();
                         } catch (JsonProcessingException e) {
                             LOGGER.error("Failed to deserialize PushNotificationConfig for Task '{}' with ID: {}",
@@ -212,7 +220,7 @@ public class JpaDatabasePushNotificationConfigStore implements PushNotificationC
                 .getResultList();
         java.util.Map<String, String> versions = new java.util.HashMap<>();
         for (Object[] row : results) {
-            versions.put((String) row[0], (String) row[1]);
+            versions.put((String) row[0], WebhookDeliveryVersion.canonicalStored((String) row[1]));
         }
         return versions;
     }

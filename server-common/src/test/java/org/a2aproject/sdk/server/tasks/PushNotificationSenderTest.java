@@ -18,6 +18,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -352,6 +353,62 @@ public class PushNotificationSenderTest {
         assertTrue(sender.sendNotification(messageUpdate, null));
         assertTrue(sender.sendNotification(artifactUpdate, null));
         assertTrue(testHttpClient.rawBodies.isEmpty());
+    }
+
+    @Test
+    void mixedVersionConfigsOnOneTaskSuppressUnsupportedEventsBeforeAnyFormatterRuns() {
+        String taskId = "task-mixed";
+        configStore.setInfo(createSamplePushConfig(taskId, "http://notify.me/v03", "v03", null), "0.3");
+        configStore.setInfo(createSamplePushConfig(taskId, "http://notify.me/v10", "v10", null), "1.0");
+        configStore.setInfo(createSamplePushConfig(taskId, "http://notify.me/v11", "v11", null), "1.1");
+        List<StreamingEventKind> formatted = new CopyOnWriteArrayList<>();
+        PushNotificationPayloadFormatter formatter = new PushNotificationPayloadFormatter() {
+            @Override
+            public String targetVersion() {
+                return "0.3";
+            }
+
+            @Override
+            public @Nullable String formatPayload(StreamingEventKind event, @Nullable Task snapshot) {
+                formatted.add(event);
+                try {
+                    return JsonUtil.toJsonStreamingEvent(event, "1.0");
+                } catch (JsonProcessingException e) {
+                    throw new AssertionError(e);
+                }
+            }
+        };
+        BasePushNotificationSender mixedSender = new BasePushNotificationSender(
+                configStore, testHttpClient, List.of(formatter), PushNotificationUrlValidator.ALLOW_ALL);
+        Task snapshot = new Task(taskId, "context", new TaskStatus(TaskState.TASK_STATE_WORKING), List.of(),
+                List.of(), null, 4, List.of());
+        Message updateMessage = Message.builder().role(Message.Role.ROLE_AGENT)
+                .parts(new TextPart("update")).messageId("m").build();
+        TaskMessageUpdateEvent messageUpdate = new TaskMessageUpdateEvent(taskId, "context", updateMessage, null, 4);
+        Artifact userArtifact = new Artifact("user", null, null, List.of(new TextPart("private")), null, null,
+                1, 4, Message.Role.ROLE_USER);
+        TaskArtifactUpdateEvent artifactUpdate = new TaskArtifactUpdateEvent(taskId, userArtifact, "context",
+                false, true, null, 4);
+
+        assertTrue(mixedSender.sendNotification(messageUpdate, snapshot));
+        assertTrue(mixedSender.sendNotification(artifactUpdate, snapshot));
+
+        assertTrue(formatted.isEmpty(), "the 0.3 formatter must not see new events: " + formatted);
+        assertEquals(2, testHttpClient.rawBodies.size());
+        assertEquals(List.of("http://notify.me/v11", "http://notify.me/v11"), testHttpClient.urls);
+
+        // Positive control: an event the 0.3 policy supports does reach the 0.3 formatter and its webhook.
+        String controlTaskId = "task-mixed-control";
+        configStore.setInfo(createSamplePushConfig(controlTaskId, "http://notify.me/control", "control", null), "0.3");
+        formatted.clear();
+        testHttpClient.urls.clear();
+        TaskStatusUpdateEvent statusUpdate = new TaskStatusUpdateEvent(controlTaskId,
+                new TaskStatus(TaskState.TASK_STATE_WORKING), "context", null, 4);
+        assertTrue(mixedSender.sendNotification(statusUpdate, new Task(controlTaskId, "context",
+                new TaskStatus(TaskState.TASK_STATE_WORKING), List.of(), List.of(), null, 4, List.of())));
+        assertEquals(1, formatted.size());
+        assertEquals(controlTaskId, assertInstanceOf(TaskStatusUpdateEvent.class, formatted.get(0)).taskId());
+        assertEquals(List.of("http://notify.me/control"), testHttpClient.urls);
     }
 
     @Test
