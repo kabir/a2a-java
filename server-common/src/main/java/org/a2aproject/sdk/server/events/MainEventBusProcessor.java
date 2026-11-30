@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -47,6 +48,7 @@ import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskState;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
+import org.a2aproject.sdk.util.Assert;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -126,6 +128,8 @@ public class MainEventBusProcessor implements Runnable {
             new LinkedHashMap<>();
     private final LinkedHashMap<CommittedTaskBatch.Identity, Boolean> completedPushAdmissions =
             new LinkedHashMap<>(256, 0.75f, true);
+    private final CopyOnWriteArrayList<CommittedBatchListener> committedBatchListeners =
+            new CopyOnWriteArrayList<>();
     private final AtomicLong lastOrderedWebhookReportNanos = new AtomicLong(Long.MIN_VALUE);
     private final AtomicBoolean orderedWebhookReportInFlight = new AtomicBoolean();
 
@@ -217,6 +221,31 @@ public class MainEventBusProcessor implements Runnable {
      */
     public void registerInitialTask(String taskId, Task initialTask) {
         initialTasks.put(taskId, initialTask);
+    }
+
+    /**
+     * Registers a read-only tap on every task batch this node sees committed, local or replicated. See
+     * {@link CommittedBatchListener} for its contract. Registering the same listener twice reports each batch twice.
+     */
+    public void addCommittedBatchListener(CommittedBatchListener listener) {
+        committedBatchListeners.add(Assert.checkNotNullParam("listener", listener));
+    }
+
+    /** Removes a listener registered with {@link #addCommittedBatchListener}; unknown listeners are ignored. */
+    public void removeCommittedBatchListener(CommittedBatchListener listener) {
+        committedBatchListeners.remove(listener);
+    }
+
+    /** Reports a committed batch to every listener; a failing listener never affects delivery or the others. */
+    private void tapCommittedBatch(CommittedTaskBatch batch) {
+        for (CommittedBatchListener listener : committedBatchListeners) {
+            try {
+                listener.onCommittedBatch(batch);
+            } catch (RuntimeException | Error failure) {
+                LOGGER.warn("Committed batch listener failed for task {} generations {}",
+                        batch.taskId(), batch.generationPositions(), failure);
+            }
+        }
     }
 
     /** Remove a registration after all events already submitted by the agent are processed. */
@@ -741,6 +770,7 @@ public class MainEventBusProcessor implements Runnable {
                             .toCompletableFuture().join();
                     published = true;
                 } else {
+                    tapCommittedBatch(batch);
                     admitCommittedPushBatch(batch, false, committed.writerEpoch());
                 }
             }
@@ -830,6 +860,8 @@ public class MainEventBusProcessor implements Runnable {
             @Nullable EventQueue.ChildQueue origin, boolean legacyTaskSummary, @Nullable Long writerEpoch) {
         String taskId = batch.taskId();
         int childCount = mainQueue.getChildCount();
+        // The one tap for local and replicated commits: it precedes every distribution to this node's observers.
+        tapCommittedBatch(batch);
         if (!isReplicated) {
             // This is also the finalization observer's admission seam. Remote copies never dispatch.
             admitCommittedPushBatch(batch, legacyTaskSummary, writerEpoch);

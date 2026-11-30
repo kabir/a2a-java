@@ -57,6 +57,7 @@ import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.MessageSendParams;
+import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskIdParams;
@@ -686,6 +687,45 @@ class OpenTelemetryRequestHandlerDecoratorTest {
             verify(span).setAttribute(ERROR_TYPE, error.getMessage());
             verify(span).setStatus(StatusCode.ERROR, error.getMessage());
             verify(span).end();
+        }
+    }
+
+    @Nested
+    class ObserveTaskTests {
+        @Test
+        @SuppressWarnings("unchecked")
+        void onObserveTask_withCursor_reachesTheDelegateAndWrapsThePublisher() throws A2AError {
+            ObserveTaskParams params = new ObserveTaskParams("task-123", 7L, null);
+            Flow.Publisher<StreamingEventKind> publisher = mock(Flow.Publisher.class);
+            when(delegate.onObserveTask(params, context)).thenReturn(publisher);
+
+            Flow.Publisher<StreamingEventKind> actualResult = decorator.onObserveTask(params, context);
+
+            assertNotNull(actualResult);
+            verify(delegate).onObserveTask(params, context);
+            verify(delegate, never()).onSubscribeToTask(any(), any());
+            verify(tracer).spanBuilder(A2AMethods.SUBSCRIBE_TO_TASK_METHOD);
+            verify(spanBuilder).setAttribute(GENAI_REQUEST, params.toString());
+            verify(span).setStatus(StatusCode.OK);
+            verify(span).end();
+
+            Flow.Subscriber<StreamingEventKind> subscriber = mock(Flow.Subscriber.class);
+            actualResult.subscribe(subscriber);
+            verify(publisher).subscribe(any());
+        }
+
+        @Test
+        void onObserveTask_withError_setsErrorStatus() throws A2AError {
+            ObserveTaskParams params = new ObserveTaskParams("task-123", 7L, null);
+            A2AError error = new TaskNotFoundError();
+            when(delegate.onObserveTask(params, context)).thenThrow(error);
+
+            assertThrows(TaskNotFoundError.class, () -> decorator.onObserveTask(params, context));
+
+            verify(span).setAttribute(ERROR_TYPE, error.getMessage());
+            verify(span).setStatus(StatusCode.ERROR, error.getMessage());
+            verify(span).end();
+            verify(streamingHistogram).record(anyDouble(), any(Attributes.class));
         }
     }
 

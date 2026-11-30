@@ -39,6 +39,7 @@ import org.a2aproject.sdk.server.agentexecution.SimpleRequestContextBuilder;
 import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
 import org.a2aproject.sdk.server.auth.TaskOperation;
 import org.a2aproject.sdk.server.config.A2AConfigProvider;
+import org.a2aproject.sdk.server.events.CommittedEventLog;
 import org.a2aproject.sdk.server.events.EnhancedRunnable;
 import org.a2aproject.sdk.server.events.EventConsumer;
 import org.a2aproject.sdk.server.events.EventQueue;
@@ -88,6 +89,7 @@ import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.MessageSendConfiguration;
 import org.a2aproject.sdk.spec.MessageSendParams;
+import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.PushNotificationNotSupportedError;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
@@ -241,6 +243,7 @@ public class DefaultRequestHandler implements RequestHandler {
     private static final String A2A_REQUEST_CONTEXT_POPULATE_REFERRED_TASKS = "a2a.request-context.populate-referred-tasks";
     private static final String A2A_AUTHORIZATION_REQUIRED = "a2a.authorization.required";
     private static final String A2A_PUSH_NOTIFICATIONS_ENABLED = "a2a.push-notification.enabled";
+    private static final String A2A_COMMITTED_EVENT_LOG_ENABLED = "a2a.committed-event-log.enabled";
     private static final String A2A_PUBLICATION_RECOVERY_ENABLED = "a2a.publication-recovery.enabled";
     private static final String A2A_PUBLICATION_RECOVERY_INTERVAL_MILLIS = "a2a.publication-recovery.interval.millis";
     private static final String A2A_PUBLICATION_RECOVERY_READ_DEADLINE_MILLIS =
@@ -276,6 +279,15 @@ public class DefaultRequestHandler implements RequestHandler {
      * original attach order. It is installed only by the builder or by {@code a2a.publication-recovery.enabled=true}.
      */
     private @Nullable PublicationReconciler publicationReconciler;
+
+    /**
+     * Bounded node-local replay of committed events, fed by the processor's committed-batch tap. {@code null} disables
+     * replay, so a cursor observation starts from the current snapshot.
+     */
+    private volatile @Nullable CommittedEventLog replayLog;
+
+    /** Gap detection for cursor observations when no {@link #publicationReconciler} was configured; created on first use. */
+    private volatile @Nullable PublicationReconciler cursorReconciler;
 
     /**
      * Timeout in seconds to wait for agent execution to complete in blocking calls.
@@ -451,6 +463,7 @@ public class DefaultRequestHandler implements RequestHandler {
         this.authorizationRequired = Boolean.parseBoolean(
                 configProvider.getValue(A2A_AUTHORIZATION_REQUIRED));
         this.requestContextBuilder = () -> new SimpleRequestContextBuilder(taskStore, populateReferredTasks, authorizationProvider);
+        installReplayLog(committedEventLogEnabled() ? new CommittedEventLog() : null);
         if (publicationReconciler == null && publicationRecoveryEnabled()) {
             if (taskStore instanceof AtomicTaskStore) {
                 publicationReconciler = PublicationReconciler.forTaskStore(taskStore, publicationRecoveryLimits());
@@ -482,6 +495,23 @@ public class DefaultRequestHandler implements RequestHandler {
                 + value.get() + "'");
     }
 
+    /** Replay is on unless {@code a2a.committed-event-log.enabled} is {@code false}; any other value is rejected. */
+    private boolean committedEventLogEnabled() {
+        Optional<String> value = configProvider.getOptionalValue(A2A_COMMITTED_EVENT_LOG_ENABLED);
+        if (value == null || value.isEmpty()) {
+            return true;
+        }
+        String text = value.get().trim();
+        if (text.equalsIgnoreCase("true")) {
+            return true;
+        }
+        if (text.equalsIgnoreCase("false")) {
+            return false;
+        }
+        throw new IllegalArgumentException(A2A_COMMITTED_EVENT_LOG_ENABLED + " must be true or false, not '"
+                + value.get() + "'");
+    }
+
     @Nullable PublicationReconciler publicationReconciler() {
         return publicationReconciler;
     }
@@ -507,6 +537,72 @@ public class DefaultRequestHandler implements RequestHandler {
         if (reconciler != null) {
             reconciler.close();
         }
+        // Replay goes off first, under the lock that creates the private reconciler, so a cursor subscription racing
+        // this shutdown cannot create a reconciler that nothing would close.
+        CommittedEventLog log;
+        synchronized (this) {
+            log = replayLog;
+            replayLog = null;
+            PublicationReconciler own = cursorReconciler;
+            cursorReconciler = null;
+            if (own != null) {
+                own.close();
+            }
+        }
+        if (log != null) {
+            mainEventBusProcessor.removeCommittedBatchListener(log);
+            log.clear();
+        }
+    }
+
+    /**
+     * Feeds {@code log} from the committed-batch tap of this handler's event bus; {@code null}, or a handler
+     * without an event bus processor, leaves replay off. A log installed earlier is detached first.
+     */
+    private synchronized void installReplayLog(@Nullable CommittedEventLog log) {
+        CommittedEventLog previous = replayLog;
+        if (previous != null && mainEventBusProcessor != null) {
+            mainEventBusProcessor.removeCommittedBatchListener(previous);
+        }
+        if (log == null || mainEventBusProcessor == null) {
+            replayLog = null;
+            return;
+        }
+        replayLog = log;
+        mainEventBusProcessor.addCommittedBatchListener(log);
+    }
+
+    /**
+     * The reconciler whose gate a cursor observation attaches through: the configured one, else a private one created
+     * on first use with the {@code a2a.publication-recovery.*} bounds when this handler is CDI-configured, and the
+     * reconciler defaults otherwise. It is idle, holding no thread, until an observation attaches. Note that it applies
+     * gap and stranded-watermark detection to cursor observations only, even where recovery is not enabled for plain
+     * subscriptions. A store without an authoritative generation has none, so its cursors start from the current
+     * snapshot.
+     */
+    private @Nullable PublicationReconciler observationReconciler() {
+        PublicationReconciler configured = publicationReconciler;
+        if (configured != null) {
+            return configured;
+        }
+        if (replayLog == null || !(taskStore instanceof AtomicTaskStore)) {
+            return null;
+        }
+        PublicationReconciler own = cursorReconciler;
+        if (own == null) {
+            synchronized (this) {
+                own = cursorReconciler;
+                if (own == null) {
+                    if (replayLog == null) {
+                        return null;
+                    }
+                    own = PublicationReconciler.forTaskStore(taskStore,
+                            configProvider != null ? publicationRecoveryLimits() : PublicationReconciler.Limits.DEFAULTS);
+                    cursorReconciler = own;
+                }
+            }
+        }
+        return own;
     }
 
 
@@ -529,6 +625,7 @@ public class DefaultRequestHandler implements RequestHandler {
         private boolean populateReferredTasks;
         private boolean pushNotificationsEnabled = true;
         private @Nullable PublicationReconciler publicationReconciler;
+        private @Nullable CommittedEventLog committedEventLog = new CommittedEventLog();
         private int agentCompletionTimeoutSeconds = 30;
         private int consumptionCompletionTimeoutSeconds = 5;
         private int reconciliationTimeoutSeconds = 1;
@@ -690,6 +787,20 @@ public class DefaultRequestHandler implements RequestHandler {
             return this;
         }
 
+        /**
+         * Sets the node-local log that lets a cursor observation replay the events after its cursor. The handler
+         * registers it with the processor's committed-batch tap and removes it when it is destroyed. The default log
+         * has the {@linkplain CommittedEventLog.Limits#DEFAULTS default bounds}; {@code null} disables replay, so a
+         * cursor observation starts from the current snapshot.
+         *
+         * @param committedEventLog the log, may be {@code null}
+         * @return this builder for chaining
+         */
+        public Builder committedEventLog(@Nullable CommittedEventLog committedEventLog) {
+            this.committedEventLog = committedEventLog;
+            return this;
+        }
+
         @SuppressWarnings("NullAway") // pushConfigStore is intentionally @Nullable
         public DefaultRequestHandler build() {
             Assert.checkNotNullParam("agentExecutor", agentExecutor);
@@ -711,6 +822,7 @@ public class DefaultRequestHandler implements RequestHandler {
             handler.authorizationRequired = authorizationRequired;
             handler.pushNotificationsEnabled = pushNotificationsEnabled;
             handler.publicationReconciler = publicationReconciler;
+            handler.installReplayLog(committedEventLog);
             handler.requestContextBuilder =
                     () -> new SimpleRequestContextBuilder(taskStore, populateReferredTasks, authorizationProvider);
             return handler;
@@ -1584,10 +1696,35 @@ public class DefaultRequestHandler implements RequestHandler {
 
     @Override
     public Flow.Publisher<StreamingEventKind> onSubscribeToTask(TaskIdParams params, ServerCallContext context) throws A2AError {
-        validateRequiredId(context, "id", params.id());
-        LOGGER.debug("onSubscribeToTask - taskId: {}", params.id());
-        enforceRead(context, params.id(), TaskOperation.SUBSCRIBE_TO_TASK);
-        Task task = taskStore.get(params.id());
+        return subscribe(params.id(), null, context);
+    }
+
+    /**
+     * Without a cursor this is {@link #onSubscribeToTask}. With one, the observation resumes strictly after the
+     * cursor, without an opening Task, when this node retains every event after it: they are replayed from the
+     * node-local {@link CommittedEventLog}, then the live events follow with no gap or duplicate. Otherwise (the cursor
+     * is above the head, evicted, unknown to this node or the node restarted, or no replay log or authoritative
+     * generation is available) the observation starts from the current snapshot at its stored generation, exactly as an
+     * uncursored subscription. A terminal task is rejected either way. Replay is a read: it creates no mutation,
+     * webhook, replication or generation.
+     *
+     * <p>A cursor observation always has gap and stranded-watermark detection (see {@code observationReconciler}),
+     * also where publication recovery is not enabled for plain subscriptions. The replayed and live events are
+     * canonical: the transport projects them for the requested protocol version, and a transport that serves 0.3 or
+     * 1.0 must not offer a cursor, since those contracts open with a Task.</p>
+     */
+    @Override
+    public Flow.Publisher<StreamingEventKind> onObserveTask(ObserveTaskParams params, ServerCallContext context)
+            throws A2AError {
+        return subscribe(params.id(), params.lastSeenGeneration(), context);
+    }
+
+    private Flow.Publisher<StreamingEventKind> subscribe(String taskId, @Nullable Long cursor,
+            ServerCallContext context) throws A2AError {
+        validateRequiredId(context, "id", taskId);
+        LOGGER.debug("subscribe - taskId: {}, cursor: {}", taskId, cursor);
+        enforceRead(context, taskId, TaskOperation.SUBSCRIBE_TO_TASK);
+        Task task = taskStore.get(taskId);
         if (task == null) {
             throw new TaskNotFoundError();
         }
@@ -1610,7 +1747,9 @@ public class DefaultRequestHandler implements RequestHandler {
             queue = queueManager.createOrTap(task.id());
         }
 
-        PublicationReconciler reconciler = publicationReconciler;
+        PublicationReconciler reconciler = cursor == null ? publicationReconciler : observationReconciler();
+        CommittedEventLog log = replayLog;
+        boolean resumedAfterCursor = false;
         if (reconciler != null) {
             // The sink is registered above; only now is the authoritative snapshot read at its generation G.
             // Events at or below G are discarded and later ones delivered, so a commit racing this attach is
@@ -1629,7 +1768,11 @@ public class DefaultRequestHandler implements RequestHandler {
                     throw new TaskNotFoundError();
                 }
                 rejectTerminalSubscription(snapshot);
-                attachment.complete(snapshot.generation());
+                if (cursor != null && log != null) {
+                    resumedAfterCursor = log.completeAttach(attachment, cursor, snapshot.generation());
+                } else {
+                    attachment.complete(snapshot.generation());
+                }
                 task = snapshot;
             } catch (RuntimeException | Error failure) {
                 attachment.detach();
@@ -1645,12 +1788,14 @@ public class DefaultRequestHandler implements RequestHandler {
         EventConsumer consumer = new EventConsumer(queue, eventConsumerExecutor);
         context.setEventConsumerCancelCallback(consumer::cancel);
         Flow.Publisher<EventQueueItem> results = resultAggregator.consumeAndEmit(consumer);
-        LOGGER.debug("onSubscribeToTask - prepending initial task snapshot to stream, taskId: {}", params.id());
-        return insertingProcessor(
-            convertingProcessor(suppressCoveredProposalEvents(results, context),
-                    item -> proposalSummaryOrEvent(item, context)),
-            task
-        );
+        Flow.Publisher<StreamingEventKind> events = convertingProcessor(
+                suppressCoveredProposalEvents(results, context), item -> proposalSummaryOrEvent(item, context));
+        if (resumedAfterCursor) {
+            // The cursor is retained: the client already holds everything up to it, so no opening Task is sent.
+            return events;
+        }
+        LOGGER.debug("subscribe - prepending initial task snapshot to stream, taskId: {}", taskId);
+        return insertingProcessor(events, task);
     }
 
     private static void rejectTerminalSubscription(Task task) {

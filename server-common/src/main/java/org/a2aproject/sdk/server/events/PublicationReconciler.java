@@ -3,6 +3,7 @@ package org.a2aproject.sdk.server.events;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -629,27 +630,49 @@ public final class PublicationReconciler implements AutoCloseable {
 
         @Override
         public void complete(long snapshotGeneration) {
-            complete(snapshotGeneration, true);
+            complete(snapshotGeneration, true, null);
         }
 
         @Override
         public void completeWithoutSnapshot(long snapshotGeneration) {
-            complete(snapshotGeneration, false);
+            complete(snapshotGeneration, false, null);
         }
 
-        private void complete(long snapshotGeneration, boolean snapshotReplacesCovered) {
+        /**
+         * Completes the attach from retained events instead of a snapshot: {@code replay} holds exactly the
+         * generations {@code cursor + 1 .. snapshotGeneration} in order, and the observer is delivered them first and
+         * the live events above {@code snapshotGeneration} after, with nothing at or below the cursor. When the
+         * replay does not fit this observation's buffer the attach is completed from the snapshot instead.
+         *
+         * @return {@code true} if the observation resumes from the replay, {@code false} if it was completed as
+         *         {@link #complete(long)} and the observer must be given the snapshot
+         */
+        boolean completeWithReplay(long snapshotGeneration, List<EventQueueItem> replay) {
+            return complete(snapshotGeneration, true, replay);
+        }
+
+        String taskId() {
+            return taskId;
+        }
+
+        private boolean complete(long snapshotGeneration, boolean snapshotReplacesCovered,
+                @Nullable List<EventQueueItem> replay) {
             if (snapshotGeneration < 0) {
                 throw new IllegalArgumentException("A snapshot generation must not be negative");
             }
             List<EventQueueItem> beforeInstall = child.takeQueuedCommittedItems();
             @Nullable FailureReason overflow = null;
             boolean terminal = false;
+            boolean replayed = false;
             synchronized (lock) {
                 if (ended) {
-                    return;
+                    return false;
                 }
                 if (attached) {
                     throw new IllegalStateException("The observation is already attached");
+                }
+                if (replay != null && !replay.isEmpty()) {
+                    replayed = holdReplayLocked(replay);
                 }
                 if (!snapshotReplacesCovered && (!held.isEmpty() && held.firstKey() <= snapshotGeneration
                         || beforeInstall.stream().anyMatch(item -> committedGeneration(item) <= snapshotGeneration))) {
@@ -671,12 +694,16 @@ public final class PublicationReconciler implements AutoCloseable {
                 }
                 if (overflow == null) {
                     attached = true;
-                    watermark = snapshotGeneration;
+                    // A replay starts after the cursor, so its first generation is cursor + 1 and the watermark is the
+                    // cursor; otherwise everything at or below the snapshot is covered.
+                    long covered = replayed && replay != null
+                            ? committedGeneration(replay.get(0)) - 1 : snapshotGeneration;
+                    watermark = covered;
                     if (!snapshotReplacesCovered) {
                         unseenThrough = snapshotGeneration;
                     }
-                    suspectWatermark = snapshotGeneration;
-                    while (!held.isEmpty() && held.firstKey() <= snapshotGeneration) {
+                    suspectWatermark = covered;
+                    while (!held.isEmpty() && held.firstKey() <= covered) {
                         uncharge(held.pollFirstEntry().getValue().bytes);
                     }
                     gapSince = NONE;
@@ -688,6 +715,32 @@ public final class PublicationReconciler implements AutoCloseable {
             } else if (terminal) {
                 owner.unregister(this);
             }
+            return replayed;
+        }
+
+        /**
+         * Holds the replay for delivery, charging each event to this observation's buffer. A generation that a live
+         * delivery already holds is not charged twice. Returns {@code false}, holding nothing more than before, when
+         * the replay does not fit. Must hold {@code lock}.
+         */
+        private boolean holdReplayLocked(List<EventQueueItem> replay) {
+            List<Long> added = new ArrayList<>();
+            for (EventQueueItem item : replay) {
+                long generation = committedGeneration(item);
+                if (held.containsKey(generation)) {
+                    continue;
+                }
+                long bytes = owner.sizer.applyAsLong(item.getEvent());
+                if (!tryChargeLocked(bytes)) {
+                    for (long generationAdded : added) {
+                        uncharge(held.remove(generationAdded).bytes);
+                    }
+                    return false;
+                }
+                held.put(generation, new Held(item, bytes));
+                added.add(generation);
+            }
+            return true;
         }
 
         @Override

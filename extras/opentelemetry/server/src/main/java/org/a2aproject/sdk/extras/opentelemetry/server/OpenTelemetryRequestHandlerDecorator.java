@@ -38,6 +38,7 @@ import jakarta.inject.Inject;
 import java.util.Map;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import java.util.logging.Logger;
 import org.a2aproject.sdk.extras.opentelemetry.StreamingEventAttributes;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
@@ -54,6 +55,7 @@ import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.MessageSendParams;
+import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskIdParams;
@@ -433,15 +435,33 @@ public abstract class OpenTelemetryRequestHandlerDecorator implements RequestHan
 
     @Override
     public Flow.Publisher<StreamingEventKind> onSubscribeToTask(TaskIdParams params, ServerCallContext context) throws A2AError {
+        return traceSubscription(params.id(), params::toString, context,
+                () -> delegate.onSubscribeToTask(params, context));
+    }
+
+    /** Without this override the cursor would bypass the decorator and reach the interface default, which rejects it. */
+    @Override
+    public Flow.Publisher<StreamingEventKind> onObserveTask(ObserveTaskParams params, ServerCallContext context) throws A2AError {
+        return traceSubscription(params.id(), params::toString, context,
+                () -> delegate.onObserveTask(params, context));
+    }
+
+    @FunctionalInterface
+    private interface SubscriptionCall {
+        Flow.Publisher<StreamingEventKind> call() throws A2AError;
+    }
+
+    private Flow.Publisher<StreamingEventKind> traceSubscription(@Nullable String taskId, Supplier<String> request,
+            ServerCallContext context, SubscriptionCall call) throws A2AError {
         var spanBuilder = tracer.spanBuilder(A2AMethods.SUBSCRIBE_TO_TASK_METHOD)
                 .setSpanKind(SpanKind.SERVER)
                 .setAttribute(GENAI_OPERATION_NAME, A2AMethods.SUBSCRIBE_TO_TASK_METHOD);
 
-        if (params.id() != null) {
-            spanBuilder.setAttribute(GENAI_TASK_ID, params.id());
+        if (taskId != null) {
+            spanBuilder.setAttribute(GENAI_TASK_ID, taskId);
         }
         if (extractRequest()) {
-            spanBuilder.setAttribute(GENAI_REQUEST, params.toString());
+            spanBuilder.setAttribute(GENAI_REQUEST, request.get());
         }
 
         applyTransportAttributes(spanBuilder, context);
@@ -449,7 +469,7 @@ public abstract class OpenTelemetryRequestHandlerDecorator implements RequestHan
         long startNanos = System.nanoTime();
 
         try (Scope scope = span.makeCurrent()) {
-            Flow.Publisher<StreamingEventKind> result = delegate.onSubscribeToTask(params, context);
+            Flow.Publisher<StreamingEventKind> result = call.call();
 
             if (extractResponse()) {
                 span.setAttribute(GENAI_RESPONSE, "Stream publisher created");
