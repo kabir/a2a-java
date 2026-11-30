@@ -1,0 +1,4 @@
+BASELINE FAILURE 0.3/rest-send-params: {"exception":"com.google.gson.JsonSyntaxException","message":"StreamingEventKind must have a 'kind' field"}
+BASELINE FAILURE 0.3/rest-task: {"exception":"com.google.gson.JsonSyntaxException","message":"StreamingEventKind must have a 'kind' field"}
+0.3: wrote 26 historical wire outputs to /tmp/a2a-wire-probe-b3dqp16j/actual
+PASS: 24 wire comparisons; 2 known-failure fingerprints

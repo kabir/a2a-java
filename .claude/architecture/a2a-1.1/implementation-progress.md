@@ -1,3 +1,31 @@
+# Current checkpoint — Phase 3 T20 gate accepted by developer (subagent review), 2026-11-30
+
+The developer accepted the Phase 3 gate on 2026-11-30 as long as the independent subagent
+review passed. Its verdict was ACCEPT WITH NOTES; its one finding is fixed. See the
+[completion checkpoint](phase-3/checkpoints/phase3-complete.md) and
+[review](phase-3/reviews/P3-T20-subagent-review.md). This is not the Sol audit that AGENTS.md
+requires; Sol is unavailable and the subagent's model is unverified. The Sol audit remains
+outstanding. No commit was made.
+
+Earlier status for the same T20 evidence set follows.
+
+Branch `support/a2a-1.1.0` was rebased onto `origin/support/a2a-1.1.0` (HEAD
+`22226270a`). P3-T18 and P3-T19 are accepted and imported. The P3-T20 evidence set
+is staged, not committed: [API migration](phase-3/api-migration.md),
+[verification](phase-3/verification.md), [compatibility evidence](phase-3/evidence/compat-evidence.md),
+[probe results](phase-3/api-probes/p4-p7-results.md) and [handoff](phase-3/next-session.md).
+The full Java 17 clean install recorded 83 successful modules, 5,274 tests, zero failures
+and zero errors. The developer approved the `InMemoryTaskStore` constructor, the
+`PayloadAndHeaders` non-null contract and the `EventTypeAndInterrupt` shape on 2026-11-30.
+
+Requested reviewer model/role: Sol, medium/normal, independent phase audit. This session could
+not select that model, so the audit has not run and `checkpoints/phase3-complete.md` is not
+written. N9 remains deferred to the end of the whole A2A 1.1 work. No commit, push or PR
+was created; a commit needs developer approval and an issue-association answer.
+
+---
+
+
 # Current checkpoint — Phase 2 complete, 2026-11-16
 
 The user requested the Phase 2 commit after accepted T6c/T7 and deterministic

@@ -106,6 +106,26 @@ client.subscribeToTask(taskIdParams, customConsumers, customErrorHandler);
 AgentCard serverCard = client.getExtendedAgentCard();
 ```
 
+## A2A 1.1 Input and Observation (Optional)
+
+With a selected 1.1 transport that supports the decoded input companions, a client can send input and observe its result. The observation is a local, single-subscriber view. It is not a task subscription and never cancels the remote task:
+
+```java
+TaskObservation observation = client.sendInputObserved(
+        new SendInputParams(message, List.of(), null, null, null), null);
+observation.completion().thenAccept(end -> System.out.println("ended: " + end));
+TaskView view = observation.currentView();
+```
+
+Cancelling or closing the observation only detaches the local read. The client never resends or rebases a request after a mismatch, timeout or uncertain outcome. A typed mismatch is returned to the caller.
+
+Selected 1.1 also accepts `timelineLength` on task queries. A selected 1.0 server rejects it:
+
+```java
+Task task = client.getTask(new TaskQueryParams("task-1234", null, null, null, 50));
+```
+
+
 ## Push Notifications
 
 ```java

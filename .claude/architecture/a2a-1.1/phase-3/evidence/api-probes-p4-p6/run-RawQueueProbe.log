@@ -1,0 +1,62 @@
+10:16:22.174 [MainEventBusProcessor] INFO  o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor processing loop started
+10:16:22.174 [main] INFO  o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor started
+10:16:22.175 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Waiting for event from MainEventBus...
+10:16:22.175 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.MainEventBus -- MainEventBus: Waiting to take event (current queue size: 0)...
+10:16:22.175 [main] DEBUG o.a.s.s.events.InMemoryQueueManager -- createOrTap called for task raw-task, current map size: 0
+10:16:22.176 [main] DEBUG o.a.sdk.server.events.EventQueue -- Created MainQueue for task raw-task with 1 onClose callbacks, TaskStateProvider: true, MainEventBus configured
+10:16:22.176 [main] DEBUG o.a.s.s.events.InMemoryQueueManager -- Created new MainQueue 1405747618 for task raw-task, returning ChildQueue 898406901 (map size: 1)
+10:16:22.177 [main] DEBUG o.a.sdk.server.events.EventQueue -- Enqueued event TaskStatusUpdateEvent[taskId=raw-task, status=TaskStatus[state=TASK_STATE_SUBMITTED, message=null, timestamp=2026-11-30T10:16:22.177068125Z], contextId=raw-context, metadata=null, generation=0] org.a2aproject.sdk.server.events.EventQueue$MainQueue@53ca01a2
+10:16:22.183 [main] DEBUG o.a.sdk.server.events.MainEventBus -- Submitted event for task raw-task to MainEventBus (queue size: 1)
+10:16:22.183 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.MainEventBus -- MainEventBus: Took item (remaining queue size: 0)
+10:16:22.183 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Processing event for task raw-task: TaskStatusUpdateEvent
+10:16:22.183 [main] DEBUG o.a.sdk.server.events.EventQueue -- Enqueued event TaskStatusUpdateEvent[taskId=raw-task, status=TaskStatus[state=TASK_STATE_WORKING, message=null, timestamp=2026-11-30T10:16:22.183689290Z], contextId=raw-context, metadata=null, generation=0] org.a2aproject.sdk.server.events.EventQueue$MainQueue@53ca01a2
+10:16:22.183 [main] DEBUG o.a.sdk.server.events.MainEventBus -- Submitted event for task raw-task to MainEventBus (queue size: 1)
+10:16:22.186 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- TaskStore committed canonical result for task raw-task: TaskStatusUpdateEvent (final: false)
+10:16:22.188 [ForkJoinPool.commonPool-worker-1] DEBUG o.a.s.s.events.MainEventBusProcessor -- Sending push notification for task raw-task
+10:16:22.188 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Distributing TaskStatusUpdateEvent to 1 children for task raw-task
+10:16:22.188 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Distributing event TaskStatusUpdateEvent to 1 children
+10:16:22.188 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Enqueueing event TaskStatusUpdateEvent to child queue
+10:16:22.188 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- Enqueued event TaskStatusUpdateEvent[taskId=raw-task, status=TaskStatus[state=TASK_STATE_SUBMITTED, message=null, timestamp=2026-11-30T10:16:22.177068125Z], contextId=raw-context, metadata=null, generation=0] org.a2aproject.sdk.server.events.EventQueue$ChildQueue@358c99f5
+10:16:22.188 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Completed distribution of TaskStatusUpdateEvent to 1 children
+10:16:22.188 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Distributed TaskStatusUpdateEvent to 1 children for task raw-task
+10:16:22.189 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Completed processing event for task raw-task
+10:16:22.191 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Waiting for event from MainEventBus...
+10:16:22.191 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.MainEventBus -- MainEventBus: Waiting to take event (current queue size: 1)...
+10:16:22.191 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.MainEventBus -- MainEventBus: Took item (remaining queue size: 0)
+10:16:22.191 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Processing event for task raw-task: TaskStatusUpdateEvent
+10:16:22.184 [main] DEBUG o.a.sdk.server.events.EventQueue -- Enqueued event TaskArtifactUpdateEvent[taskId=raw-task, artifact=Artifact[artifactId=raw-artifact, name=raw, description=null, parts=[TextPart[text=raw body, metadata=null, mediaType=null]], metadata={}, extensions=null, startGeneration=0, endGeneration=0, role=null], contextId=raw-context, append=null, lastChunk=null, metadata=null, generation=0] org.a2aproject.sdk.server.events.EventQueue$MainQueue@53ca01a2
+10:16:22.191 [main] DEBUG o.a.sdk.server.events.MainEventBus -- Submitted event for task raw-task to MainEventBus (queue size: 1)
+10:16:22.191 [main] DEBUG o.a.sdk.server.events.EventQueue -- ChildQueue 898406901 now awaiting final event
+10:16:22.192 [main] DEBUG o.a.sdk.server.events.EventQueue -- Enqueued event TaskStatusUpdateEvent[taskId=raw-task, status=TaskStatus[state=TASK_STATE_COMPLETED, message=null, timestamp=2026-11-30T10:16:22.191828162Z], contextId=raw-context, metadata=null, generation=0] org.a2aproject.sdk.server.events.EventQueue$MainQueue@53ca01a2
+10:16:22.192 [main] DEBUG o.a.sdk.server.events.MainEventBus -- Submitted event for task raw-task to MainEventBus (queue size: 2)
+10:16:22.192 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- TaskStore committed canonical result for task raw-task: TaskStatusUpdateEvent (final: false)
+10:16:22.198 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Distributing event TaskStatusUpdateEvent to 1 children
+10:16:22.198 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Enqueueing event TaskStatusUpdateEvent to child queue
+10:16:22.198 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- Enqueued event TaskStatusUpdateEvent[taskId=raw-task, status=TaskStatus[state=TASK_STATE_WORKING, message=null, timestamp=2026-11-30T10:16:22.183689290Z], contextId=raw-context, metadata=null, generation=1] org.a2aproject.sdk.server.events.EventQueue$ChildQueue@358c99f5
+10:16:22.198 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Completed distribution of TaskStatusUpdateEvent to 1 children
+10:16:22.198 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Completed processing event for task raw-task
+10:16:22.198 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Waiting for event from MainEventBus...
+10:16:22.198 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.MainEventBus -- MainEventBus: Waiting to take event (current queue size: 2)...
+10:16:22.198 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.MainEventBus -- MainEventBus: Took item (remaining queue size: 1)
+10:16:22.198 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Processing event for task raw-task: TaskArtifactUpdateEvent
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- TaskStore committed canonical result for task raw-task: TaskArtifactUpdateEvent (final: false)
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Distributing event TaskArtifactUpdateEvent to 1 children
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Enqueueing event TaskArtifactUpdateEvent to child queue
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- Enqueued event TaskArtifactUpdateEvent[taskId=raw-task, artifact=Artifact[artifactId=raw-artifact, name=raw, description=null, parts=[TextPart[text=raw body, metadata=null, mediaType=null]], metadata={}, extensions=null, startGeneration=2, endGeneration=2, role=ROLE_AGENT], contextId=raw-context, append=null, lastChunk=null, metadata=null, generation=2] org.a2aproject.sdk.server.events.EventQueue$ChildQueue@358c99f5
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Completed distribution of TaskArtifactUpdateEvent to 1 children
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Completed processing event for task raw-task
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Waiting for event from MainEventBus...
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.MainEventBus -- MainEventBus: Waiting to take event (current queue size: 1)...
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.MainEventBus -- MainEventBus: Took item (remaining queue size: 0)
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Processing event for task raw-task: TaskStatusUpdateEvent
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- TaskStore committed canonical result for task raw-task: TaskStatusUpdateEvent (final: true)
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Distributing event TaskStatusUpdateEvent to 1 children
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Enqueueing event TaskStatusUpdateEvent to child queue
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- Enqueued event TaskStatusUpdateEvent[taskId=raw-task, status=TaskStatus[state=TASK_STATE_COMPLETED, message=null, timestamp=2026-11-30T10:16:22.191828162Z], contextId=raw-context, metadata=null, generation=3] org.a2aproject.sdk.server.events.EventQueue$ChildQueue@358c99f5
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- ChildQueue 898406901 received awaited final event
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.EventQueue -- MainQueue[raw-task]: Completed distribution of TaskStatusUpdateEvent to 1 children
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Completed processing event for task raw-task
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.s.s.events.MainEventBusProcessor -- MainEventBusProcessor: Waiting for event from MainEventBus...
+10:16:22.201 [MainEventBusProcessor] DEBUG o.a.sdk.server.events.MainEventBus -- MainEventBus: Waiting to take event (current queue size: 0)...
+P6 boundary: raw-queue addTask rejected: full Task emission requires execution-local proposal provenance and completion handling
+P6 PASS raw-queue status+artifact+complete: state=TASK_STATE_COMPLETED artifacts=1

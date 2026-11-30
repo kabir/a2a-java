@@ -1,0 +1,7 @@
+frozen LegacyCaller.java compile exit=0
+frozen run phase2probe.LegacyCaller exit=0
+frozen LegacySwitch.java compile exit=0
+candidate LegacyCaller.java compile exit=0
+candidate run phase2probe.LegacyCaller exit=0
+candidate LegacySwitch.java compile exit=1
+P2 legacy jar LegacyCaller on candidate exit=0

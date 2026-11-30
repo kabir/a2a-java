@@ -1,0 +1,16 @@
+[INFO] Scanning for projects...
+[INFO] Loaded 24655 auto-discovered prefixes for remote repository central (prefixes-central.txt)
+[INFO] 
+[INFO] -----------------< phase2probe:a2a-phase2-api-probes >------------------
+[INFO] Building a2a-phase2-api-probes 1.0-SNAPSHOT
+[INFO]   from pom.xml
+[INFO] --------------------------------[ jar ]---------------------------------
+[INFO] 
+[INFO] --- dependency:3.11.0:build-classpath (default-cli) @ a2a-phase2-api-probes ---
+[INFO] Wrote classpath file '/home/agentuser/a2a-java/.claude/architecture/a2a-1.1/phase-3/evidence/processor.cp'.
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD SUCCESS
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  0.830 s
+[INFO] Finished at: 2026-11-30T09:53:34Z
+[INFO] ------------------------------------------------------------------------

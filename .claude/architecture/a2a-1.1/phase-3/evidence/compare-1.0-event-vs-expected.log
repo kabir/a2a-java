@@ -1,0 +1,5 @@
+FAIL event-artifact_update.json candidate-sha256 17466b2f85688852d09b05b3b271a877797d3c5ab8f94d5545ded4833c0f3652
+FAIL event-status_update.json candidate-sha256 d94c722dd92a1c35c6b998c336de6ed742f48dd569ac63a735aa0a52fd9228b1
+FAIL event-status_update_event_final.json candidate-sha256 8709a45c7f5ddbcf600c8afc2ce6c8164bde7b1f00ceee81854025826ce14d09
+FAIL event-task.json candidate-sha256 f6663298c8047754c2e83bf0111fabc52d834a80bfee465a85c2e8109db4f703
+JSON body comparisons: 0/4 passed

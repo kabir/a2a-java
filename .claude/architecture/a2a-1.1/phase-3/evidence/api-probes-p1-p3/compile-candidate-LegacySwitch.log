@@ -1,0 +1,9 @@
+/home/agentuser/a2a-java/.claude/architecture/a2a-1.1/phase-3/api-probes/src/main/java/phase2probe/LegacySwitch.java:14: error: the switch expression does not cover all possible input values
+        return switch (event) {
+               ^
+/home/agentuser/a2a-java/.claude/architecture/a2a-1.1/phase-3/api-probes/src/main/java/phase2probe/LegacySwitch.java:21: error: the switch expression does not cover all possible input values
+        return switch (event) {
+               ^
+Note: /home/agentuser/a2a-java/.claude/architecture/a2a-1.1/phase-3/api-probes/src/main/java/phase2probe/LegacySwitch.java uses preview features of Java SE 17.
+Note: Recompile with -Xlint:preview for details.
+2 errors

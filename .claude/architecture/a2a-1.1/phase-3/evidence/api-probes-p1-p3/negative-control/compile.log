@@ -1,0 +1,5 @@
+.claude/architecture/a2a-1.1/phase-3/evidence/api-probes-p1-p3/negative-control/src/phase2probe/NullControl.java:11: error: [NullAway] dereferenced expression value() is @Nullable
+        return value().length();
+                      ^
+    (see http://t.uber.com/nullaway )
+1 error

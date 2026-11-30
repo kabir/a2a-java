@@ -248,6 +248,51 @@ configuration validation, not proof that a cluster profile was verified. See
 `DefaultRequestHandler.taskAuthorityConfiguration()` once, keep that object, and call `requireVersion11()` on it (a new
 object re-reads the store each time) or wrap your registration resolver with `validating(...)`.
 
+## Custom Task Stores and Emitter Patterns (Optional)
+
+An existing legacy `TaskStore` keeps serving 0.3 and 1.0 without changes. To serve A2A 1.1, a store must also implement `AtomicTaskStore` and declare its authority with `authorityCapabilities()`. A store without that companion is rejected for 1.1 only. The shipped `InMemoryTaskStore` implements `AtomicTaskStore` with process-local authority, so it suits a single process. For multiple server instances, use a shared store as described in [Storage](extra/storage.md).
+
+The examples below use only public classes. They are checked by the Phase 3 API probes.
+
+**Status and artifact streaming.** The emitter writes each update to the queue, and the store persists it:
+
+```java
+public void execute(RequestContext context, AgentEmitter emitter) {
+    emitter.submit();
+    emitter.updateStatus(TaskState.TASK_STATE_WORKING, null);
+    emitter.addArtifact(List.of(new TextPart("partial result")));
+    emitter.complete();
+}
+```
+
+**Raw queue.** Code that already holds an `EventQueue` can build an emitter over it. Use the same `MainEventBus`, `TaskStore` and `MainEventBusProcessor` as the request handler:
+
+```java
+InMemoryQueueManager queues = new InMemoryQueueManager(taskStore, mainEventBus);
+EventQueue queue = queues.createOrTap(context.getTaskId());
+AgentEmitter emitter = new AgentEmitter(context, queue);
+emitter.updateStatus(TaskState.TASK_STATE_WORKING, null);
+```
+
+A raw-queue emitter has no proposal provenance. `addTask`, `submitTask` and `refreshTask` throw `IllegalStateException` on it. Full-Task changes must run on the executor path, where the handler supplies that provenance.
+
+**Refresh and propose a full Task.** Create the Task with a proposal that has no base. Then read the authoritative base and propose a change against it:
+
+```java
+Task created = emitter.taskBuilder().status(new TaskStatus(TaskState.TASK_STATE_SUBMITTED)).build();
+emitter.submitTask(new TaskProposal("create", null, created)).toCompletableFuture().join();
+
+TaskSnapshot base = emitter.refreshTask();
+Task working = Task.builder(base.task()).status(new TaskStatus(TaskState.TASK_STATE_WORKING)).build();
+ProposalResult result = emitter.submitTask(new TaskProposal("working", base, working))
+        .toCompletableFuture().join();
+```
+
+If another writer committed first, the base is stale. The proposal then returns a `Rejected` result as a local conflict, and the task does not fail. Call `refreshTask()` again and propose on the new base.
+
+The default `authorizationRequired(true)` refuses task creation when no `TaskAuthorizationProvider` is configured. The probes set `authorizationRequired(false)` so that they test only the store and emitter.
+
+
 ## Backward Compatibility with v0.3
 
 See [Backward Compatibility](compatibility) for multi-version modules, version routing, and v0.3 client support.

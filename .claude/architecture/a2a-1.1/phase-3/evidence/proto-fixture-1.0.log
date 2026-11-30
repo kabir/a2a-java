@@ -1,0 +1,5 @@
+PASS jsonrpc-task.proto.json SHA256 c7b19c0bd24f70e1d9f08d53807f3bbc8c24dd7829c7591b280c53db5d661a04
+PASS jsonrpc-task.pb SHA256 6359256b0587a59dd8d5075edd68d976b2501689d7cc2b9a0e2fca9ce3d6fe0c
+PASS rest-task.proto.json SHA256 c7b19c0bd24f70e1d9f08d53807f3bbc8c24dd7829c7591b280c53db5d661a04
+PASS rest-task.pb SHA256 6359256b0587a59dd8d5075edd68d976b2501689d7cc2b9a0e2fca9ce3d6fe0c
+Protobuf fixture comparisons: 4/4 passed (JSON and binary checked separately)

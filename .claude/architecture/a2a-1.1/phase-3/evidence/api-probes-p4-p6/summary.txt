@@ -1,0 +1,6 @@
+compile exit=0
+LegacyStoreProbe exit=0 :: 10:16:21.166 [pool-1-thread-1] DEBUG o.a.sdk.server.events.EventConsumer -- EventConsumer: Agent done callback invoked (hasError=false, queue=1556995360)
+AtomicStoreProbe exit=0 :: 10:16:21.503 [pool-1-thread-1] DEBUG o.a.sdk.server.events.EventConsumer -- EventConsumer: Agent done callback invoked (hasError=false, queue=988800485)
+EmitterProbe exit=0 :: 10:16:21.859 [pool-1-thread-1] DEBUG o.a.sdk.server.events.EventConsumer -- EventConsumer: Agent done callback invoked (hasError=false, queue=796667727)
+RawQueueProbe exit=0 :: P6 PASS raw-queue status+artifact+complete: state=TASK_STATE_COMPLETED artifacts=1
+RefreshProbe exit=0 :: 10:16:22.394 [pool-1-thread-1] DEBUG o.a.sdk.server.events.EventConsumer -- EventConsumer: Agent done callback invoked (hasError=false, queue=988800485)
