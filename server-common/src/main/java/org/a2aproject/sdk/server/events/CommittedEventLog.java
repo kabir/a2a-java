@@ -188,7 +188,17 @@ public final class CommittedEventLog implements CommittedBatchListener {
         return observation.completeWithReplay(head, replay);
     }
 
-    private @Nullable List<EventQueueItem> retained(String taskId, long cursor, long head) {
+    /**
+     * Returns the contiguous retained items for {@code taskId} strictly after {@code cursor} through {@code head},
+     * or {@code null} if the task is not tracked, has expired, or does not retain the complete contiguous range.
+     */
+    @Nullable List<EventQueueItem> retained(String taskId, long cursor, long head) {
+        if (cursor < 0 || cursor > head) {
+            return null;
+        }
+        if (cursor == head) {
+            return List.of();
+        }
         synchronized (lock) {
             TaskLog log = tasks.get(taskId);
             if (log == null) {

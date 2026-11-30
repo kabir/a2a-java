@@ -65,7 +65,8 @@ import org.slf4j.LoggerFactory;
  *
  * <p>An affected observation is closed through the existing child-queue failure path: its consumer receives an
  * {@link InternalError} and the child closes. This means "retry or resynchronize with GetTask is needed"; it adds no
- * protocol error code, retryability guarantee, replay range, cursor or snapshot replacement. Recovery never mutates the
+ * protocol error code, retryability guarantee, cursor or snapshot replacement. A gap that {@link CommittedEventLog}
+ * can fill is replayed instead (see Bound). Recovery never mutates the
  * task, fails the task, sends a webhook or replicates anything, and other observers of the task are unaffected.</p>
  *
  * <h2>Bound</h2>
@@ -75,7 +76,9 @@ import org.slf4j.LoggerFactory;
  * another {@code interval + read deadline}. The worst case is therefore about {@code 2 x (interval + read deadline) +
  * gap deadline} (30s) plus scheduler delay; a read that never returns is abandoned at the next tick after its
  * deadline. This is an operational bound for a healthy scheduler, not an instantaneous repair and not a delivery
- * guarantee.</p>
+ * guarantee. At the reorder-gap or stranded deadline (about 10s) the retained range is replayed when
+ * {@link CommittedEventLog} holds the whole range; otherwise the bounded close at about 30s applies. Replayed events
+ * are delivered as canonical events, so a 0.3/1.0 observer receives them without the legacy Task-summary shaping.</p>
  *
  * <p>The reconciler is opt-in and idle until an observation is attached. It starts its scheduler with the first
  * observation and releases it with the last one, so it holds no thread or timer for finished tasks.</p>
@@ -170,27 +173,40 @@ public final class PublicationReconciler implements AutoCloseable {
     private final ToLongFunction<Event> sizer;
     private final Object registryLock = new Object();
     private final Map<String, TaskWatch> watches = new HashMap<>();
+    private volatile @Nullable CommittedEventLog replayLog;
     private @Nullable ScheduledFuture<?> schedule;
     private @Nullable ScheduledThreadPoolExecutor ownedScheduler;
     private boolean closed;
 
     /** Creates a reconciler that reads heads through {@code authorityHead} on its own scheduler thread. */
     public PublicationReconciler(Limits limits, AuthorityHead authorityHead) {
-        this(limits, authorityHead, System::nanoTime, null, PublicationReconciler::encodedSize);
+        this(limits, authorityHead, null);
+    }
+
+    /** Creates a reconciler that reads heads through {@code authorityHead} with a replay log for gap recovery. */
+    public PublicationReconciler(Limits limits, AuthorityHead authorityHead, @Nullable CommittedEventLog replayLog) {
+        this(limits, authorityHead, System::nanoTime, null, PublicationReconciler::encodedSize, replayLog);
     }
 
     PublicationReconciler(Limits limits, AuthorityHead authorityHead, LongSupplier nanoClock,
             @Nullable ScheduledExecutorService scheduler, ToLongFunction<Event> sizer) {
+        this(limits, authorityHead, nanoClock, scheduler, sizer, null);
+    }
+
+    PublicationReconciler(Limits limits, AuthorityHead authorityHead, LongSupplier nanoClock,
+            @Nullable ScheduledExecutorService scheduler, ToLongFunction<Event> sizer,
+            @Nullable CommittedEventLog replayLog) {
         this.limits = Assert.checkNotNullParam("limits", limits);
         this.authorityHead = Assert.checkNotNullParam("authorityHead", authorityHead);
         this.nanoClock = Assert.checkNotNullParam("nanoClock", nanoClock);
         this.externalScheduler = scheduler;
         this.sizer = Assert.checkNotNullParam("sizer", sizer);
+        this.replayLog = replayLog;
     }
 
     /** Creates a reconciler with the default bounds that reads the head from {@code store}. */
     public static PublicationReconciler forTaskStore(TaskStore store) {
-        return forTaskStore(store, Limits.DEFAULTS);
+        return forTaskStore(store, Limits.DEFAULTS, null);
     }
 
     /**
@@ -198,7 +214,31 @@ public final class PublicationReconciler implements AutoCloseable {
      * store has no canonical generation, so its observers are never judged stranded.
      */
     public static PublicationReconciler forTaskStore(TaskStore store, Limits limits) {
-        return new PublicationReconciler(limits, new StoreAuthorityHead(Assert.checkNotNullParam("store", store)));
+        return forTaskStore(store, limits, null);
+    }
+
+    /** Creates a reconciler that reads the head from {@code store} with {@code replayLog} for gap recovery. */
+    public static PublicationReconciler forTaskStore(TaskStore store, @Nullable CommittedEventLog replayLog) {
+        return forTaskStore(store, Limits.DEFAULTS, replayLog);
+    }
+
+    /**
+     * Creates a reconciler that reads the head from {@code store} with the given {@code limits} and {@code replayLog}.
+     */
+    public static PublicationReconciler forTaskStore(TaskStore store, Limits limits,
+            @Nullable CommittedEventLog replayLog) {
+        return new PublicationReconciler(limits, new StoreAuthorityHead(Assert.checkNotNullParam("store", store)),
+                replayLog);
+    }
+
+    /** Returns the committed event log used for gap recovery, or {@code null} when none is configured. */
+    public @Nullable CommittedEventLog committedEventLog() {
+        return replayLog;
+    }
+
+    /** Sets the committed event log used for gap recovery. */
+    public void committedEventLog(@Nullable CommittedEventLog replayLog) {
+        this.replayLog = replayLog;
     }
 
     /**
@@ -715,7 +755,7 @@ public final class PublicationReconciler implements AutoCloseable {
             } else if (terminal) {
                 owner.unregister(this);
             }
-            return replayed;
+            return overflow == null && replayed;
         }
 
         /**
@@ -762,27 +802,74 @@ public final class PublicationReconciler implements AutoCloseable {
          */
         @Nullable FailureReason check(long now, OptionalLong head) {
             long gapDeadline = owner.limits.reorderGapDeadline().toNanos();
+            boolean terminal = false;
             synchronized (lock) {
                 if (ended || childClosed.get() || !attached || terminalSeen) {
                     return null;
                 }
                 if (!held.isEmpty() && gapSince != NONE && now - gapSince >= gapDeadline) {
-                    return FailureReason.REORDER_GAP_DEADLINE;
+                    long from = watermark;
+                    long to = held.firstKey() - 1;
+                    CommittedEventLog log = owner.replayLog;
+                    if (to > from && log != null) {
+                        List<EventQueueItem> replay = log.retained(taskId, from, to);
+                        if (replay != null && !replay.isEmpty()) {
+                            if (holdReplayLocked(replay)) {
+                                terminal = drainLocked();
+                            } else {
+                                return FailureReason.BUFFER_OVERFLOW;
+                            }
+                        } else {
+                            return FailureReason.REORDER_GAP_DEADLINE;
+                        }
+                    } else {
+                        return FailureReason.REORDER_GAP_DEADLINE;
+                    }
                 }
-                if (head.isEmpty()) {
-                    return null;
+                if (!terminal && head.isPresent()) {
+                    FailureReason headFailure = judgeHeadLocked(now, head.getAsLong(), gapDeadline);
+                    if (headFailure != null) {
+                        return headFailure;
+                    }
+                    if (terminalSeen) {
+                        terminal = true;
+                    }
                 }
-                if (head.getAsLong() <= watermark || !held.isEmpty()) {
-                    suspectSince = NONE;
-                    return null;
-                }
-                if (suspectSince == NONE || suspectWatermark != watermark) {
-                    suspectSince = now;
-                    suspectWatermark = watermark;
-                    return null;
-                }
-                return now - suspectSince >= gapDeadline ? FailureReason.STRANDED_WATERMARK : null;
             }
+            if (terminal) {
+                owner.unregister(this);
+            }
+            return null;
+        }
+
+        private @Nullable FailureReason judgeHeadLocked(long now, long headGeneration, long gapDeadline) {
+            if (headGeneration <= watermark || !held.isEmpty()) {
+                suspectSince = NONE;
+                return null;
+            }
+            if (suspectSince == NONE || suspectWatermark != watermark) {
+                suspectSince = now;
+                suspectWatermark = watermark;
+                return null;
+            }
+            if (now - suspectSince >= gapDeadline) {
+                long from = watermark;
+                long to = headGeneration;
+                CommittedEventLog log = owner.replayLog;
+                if (to > from && log != null) {
+                    List<EventQueueItem> replay = log.retained(taskId, from, to);
+                    if (replay != null && !replay.isEmpty()) {
+                        if (holdReplayLocked(replay)) {
+                            drainLocked();
+                            suspectSince = NONE;
+                            return null;
+                        }
+                        return FailureReason.BUFFER_OVERFLOW;
+                    }
+                }
+                return FailureReason.STRANDED_WATERMARK;
+            }
+            return null;
         }
 
         /** Closes only this observation through the child's failure path; the task and other observers are untouched. */

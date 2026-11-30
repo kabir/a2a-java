@@ -467,7 +467,8 @@ public class DefaultRequestHandler implements RequestHandler {
         installReplayLog(committedEventLogEnabled() ? new CommittedEventLog() : null);
         if (publicationReconciler == null && publicationRecoveryEnabled()) {
             if (taskStore instanceof AtomicTaskStore) {
-                publicationReconciler = PublicationReconciler.forTaskStore(taskStore, publicationRecoveryLimits());
+                publicationReconciler = PublicationReconciler.forTaskStore(taskStore, publicationRecoveryLimits(),
+                        replayLog);
             } else {
                 LOGGER.warn("{}=true has no effect: the task store {} is not an AtomicTaskStore, so it has no "
                         + "authoritative generation to compare. Lost publications are NOT detected on this handler.",
@@ -567,10 +568,26 @@ public class DefaultRequestHandler implements RequestHandler {
         }
         if (log == null || mainEventBusProcessor == null) {
             replayLog = null;
+            bindReplayLog(publicationReconciler, previous, null);
+            bindReplayLog(cursorReconciler, previous, null);
             return;
         }
         replayLog = log;
         mainEventBusProcessor.addCommittedBatchListener(log);
+        bindReplayLog(publicationReconciler, previous, log);
+        bindReplayLog(cursorReconciler, previous, log);
+    }
+
+    /** Sets the reconciler's log unless the caller gave it one of its own, which this handler never overwrites. */
+    private static void bindReplayLog(@Nullable PublicationReconciler reconciler, @Nullable CommittedEventLog previous,
+            @Nullable CommittedEventLog log) {
+        if (reconciler == null) {
+            return;
+        }
+        CommittedEventLog current = reconciler.committedEventLog();
+        if (current == null || current == previous) {
+            reconciler.committedEventLog(log);
+        }
     }
 
     /**
@@ -598,7 +615,8 @@ public class DefaultRequestHandler implements RequestHandler {
                         return null;
                     }
                     own = PublicationReconciler.forTaskStore(taskStore,
-                            configProvider != null ? publicationRecoveryLimits() : PublicationReconciler.Limits.DEFAULTS);
+                            configProvider != null ? publicationRecoveryLimits() : PublicationReconciler.Limits.DEFAULTS,
+                            replayLog);
                     cursorReconciler = own;
                 }
             }

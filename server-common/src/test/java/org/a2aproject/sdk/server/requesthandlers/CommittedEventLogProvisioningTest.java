@@ -5,6 +5,7 @@ import static org.a2aproject.sdk.spec.TaskState.TASK_STATE_WORKING;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.IOException;
@@ -30,6 +31,7 @@ import org.a2aproject.sdk.server.events.CommittedEventLog;
 import org.a2aproject.sdk.server.events.InMemoryQueueManager;
 import org.a2aproject.sdk.server.events.MainEventBus;
 import org.a2aproject.sdk.server.events.MainEventBusProcessor;
+import org.a2aproject.sdk.server.events.PublicationReconciler;
 import org.a2aproject.sdk.server.tasks.AgentEmitter;
 import org.a2aproject.sdk.server.tasks.InMemoryPushNotificationConfigStore;
 import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
@@ -118,6 +120,29 @@ class CommittedEventLogProvisioningTest {
         commit(TASK_STATE_WORKING);                                          // 6
 
         assertEquals(1, builderLog.retainedEvents(TASK_ID), "the replaced log no longer receives batches");
+    }
+
+    @Test
+    void aReconcilerSuppliedWithItsOwnLogKeepsItAfterBuild() {
+        CommittedEventLog own = new CommittedEventLog();
+        PublicationReconciler reconciler = PublicationReconciler.forTaskStore(store, own);
+        try {
+            handler = DefaultRequestHandler.builder()
+                    .agentExecutor(new NoopExecutor())
+                    .taskStore(store)
+                    .queueManager(queueManager)
+                    .pushConfigStore(new InMemoryPushNotificationConfigStore())
+                    .mainEventBusProcessor(processor)
+                    .executor(executor)
+                    .eventConsumerExecutor(executor)
+                    .authorizationRequired(false)
+                    .publicationReconciler(reconciler)
+                    .build();
+
+            assertSame(own, reconciler.committedEventLog(), "the handler must not overwrite a caller-supplied log");
+        } finally {
+            reconciler.close();
+        }
     }
 
     @Test

@@ -18,6 +18,10 @@ import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -164,6 +168,67 @@ class CommittedEventLogTest {
             rig.publish(8);
             assertEquals(List.of(8L), generations(drain(observer.child)));
         }
+    }
+
+    @Test
+    void anAttachThatFailsAfterTheReplayWasHeldTellsTheObserverToSendTheSnapshot() {
+        PublicationReconciler.Limits oneEvent = new PublicationReconciler.Limits(Duration.ofSeconds(5),
+                Duration.ofSeconds(5), Duration.ofSeconds(10), 1, 4L * 1024 * 1024);
+        try (Rig rig = new Rig(limits(10, 10_000, 4), oneEvent)) {
+            rig.commit(5);
+            EventQueue.ChildQueue child = (EventQueue.ChildQueue) rig.mainQueue.tap();
+            rig.publish(6);                                   // queued on the child before its observation exists
+            PublicationReconciler.Attachment attachment = rig.reconciler.attach(child);
+
+            assertFalse(rig.log.completeAttach(attachment, 4, 5),
+                    "the replay was held, but the later queued event overflowed the one-event buffer");
+
+            assertEquals(PublicationReconciler.FailureReason.BUFFER_OVERFLOW,
+                    ((PublicationReconciler.Observation) attachment).failureReason());
+        }
+    }
+
+    @Test
+    void concurrentCommitsAndReadsKeepEveryBound() throws Exception {
+        int threads = 8;
+        int tasks = 5;
+        int rounds = 200;
+        CommittedEventLog.Limits bounds = new CommittedEventLog.Limits(10, 600, 1_500, 3, RETENTION);
+        CommittedEventLog log = new CommittedEventLog(bounds, () -> START_NANOS, event -> 100L);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            List<Future<?>> done = new ArrayList<>();
+            for (int thread = 0; thread < threads; thread++) {
+                int offset = thread;
+                done.add(pool.submit(() -> {
+                    assertTrue(start.await(30, TimeUnit.SECONDS));
+                    for (int round = 1; round <= rounds; round++) {
+                        String task = "task-" + ((round + offset) % tasks);
+                        long generation = round;   // shared by all threads, so generations are replaced concurrently
+                        log.onCommittedBatch(batch(task, generation));
+                        log.retained(task, generation - 3, generation);
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (Future<?> future : done) {
+                future.get(60, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertTrue(log.retainedBytes() <= bounds.maxTotalBytes(), "bytes: " + log.retainedBytes());
+        assertTrue(log.retainedTasks() <= bounds.maxTasks(), "tasks: " + log.retainedTasks());
+        long events = 0;
+        for (int task = 0; task < tasks; task++) {
+            int retained = log.retainedEvents("task-" + task);
+            assertTrue(retained <= bounds.maxEventsPerTask());
+            events += retained;
+        }
+        assertEquals(events * 100, log.retainedBytes(), "no byte drift after concurrent replacements and evictions");
     }
 
     @Test

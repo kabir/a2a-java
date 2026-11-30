@@ -146,8 +146,11 @@ publication is lost (for example a process fault between the commit and the hand
 will never arrive. With `a2a.publication-recovery.enabled=true`, the server watches each task subscription
 (`SubscribeToTask`) and each ordinary streaming send (`SendStreamingMessage`, and `SendInput` with a message on a streaming
 binding) and closes an affected stream with an `InternalError` that asks the client to call `GetTask`. `GetTask` then returns the
-committed state. Recovery never changes the task, never resends events, and never invents a final event. There is no
-replay or cursor: the client resynchronizes with an explicit `GetTask`, and resubscribes if the task is not finished.
+committed state. Recovery never changes the task and never invents a final event. At the reorder-gap or stranded
+deadline (about 10 s) the retained range is replayed when the committed event log holds the whole range; otherwise the
+existing bounded close at about 30 s applies, and the client resynchronizes with an explicit `GetTask` and resubscribes if
+the task is not finished. Replayed events are delivered as canonical events, so a 0.3/1.0 observer receives them without
+the legacy Task-summary shaping; this is a documented limitation.
 
 **The property is off by default. With the default, a lost publication is not detected: a stream affected by it may stay
 open with no further events until the client or the agent ends it, and no recovery is guaranteed.** Deployments that want the bounded recovery
@@ -172,6 +175,25 @@ must set the property to `true`.
   delivered once, as usual. A covered event that was committed before the stream's attach and is distributed only
   afterwards looks the same and is handled the same way. Nothing is added to a stream that already ended with its
   final event.
+
+### Committed Event Log
+
+```properties
+# Keep a bounded, node-local log of committed task events for replay (default: true)
+a2a.committed-event-log.enabled=true
+```
+
+The committed event log retains recently committed task events so that a gap in a live stream (see above) can be repaired
+by replaying them, and so that an observation that supplies a cursor can resume after it instead of starting from a
+snapshot. It is **on by default**; `a2a.committed-event-log.enabled=false` turns it off, and any value other than `true` or
+`false` fails the request handler's initialization. With the log off, a gap is closed at the existing bounded deadline and a cursor
+observation starts from the current snapshot. No transport passes a cursor yet, so until the cursor API ships (P4-T07)
+only gap recovery uses the log.
+
+The log is node-local, in memory and bounded: it is not shared with other nodes and is empty after a restart. It keeps at
+most 128 events and 2 MiB per task, 64 MiB in total and 1024 tasks, drops events after 10 minutes, and forgets a task when
+its terminal batch commits. Whatever the log cannot prove it holds is not replayed. Replayed events are delivered as
+canonical events, so a 0.3/1.0 observer receives them without the legacy Task-summary shaping; this is a documented limitation.
 
 ### Tuning Guidelines
 

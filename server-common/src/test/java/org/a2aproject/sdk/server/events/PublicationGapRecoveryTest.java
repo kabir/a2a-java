@@ -73,6 +73,7 @@ import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
 import org.a2aproject.sdk.spec.TextPart;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.awaitility.Awaitility;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -181,6 +182,331 @@ class PublicationGapRecoveryTest {
             assertInstanceOf(InternalError.class, drain(observer.child()).get(0).getEvent());
             assertTrue(fixture.head.last().isCancelled(), "the unanswered authority read is abandoned");
             assertEquals(0, fixture.reconciler.activeTaskCount());
+        }
+    }
+
+    // ---- gap recovery upgrade with CommittedEventLog ----
+
+    @Test
+    void absentIntermediateEventIsRecoveredFromReplayLogWhenAvailable() {
+        CommittedEventLog log = new CommittedEventLog();
+        try (Fixture fixture = new Fixture(log)) {
+            fixture.saveTask(4, TASK_STATE_WORKING);
+            Observer observer = fixture.observe(4);
+
+            CommittedTaskBatch batch5 = fixture.commit(TASK_STATE_INPUT_REQUIRED);
+            log.onCommittedBatch(batch5);
+
+            fixture.publish(item(6, TASK_STATE_WORKING));
+            assertEquals(List.of(), generations(drain(observer.child())), "generation 6 waits for generation 5");
+            assertEquals(1, observer.observation().bufferedEvents());
+            assertEquals(4, observer.observation().watermark());
+
+            fixture.tick(5);
+            fixture.head.answer(6);
+            assertNull(observer.observation().failureReason(), "5s is below the 10s reorder-gap deadline");
+            assertEquals(4, observer.observation().watermark());
+
+            fixture.tick(5);
+            fixture.head.answer(6);
+            assertNull(observer.observation().failureReason(), "generation 5 was recovered from replay log");
+            assertEquals(List.of(5L, 6L), generations(drain(observer.child())));
+            assertEquals(6, observer.observation().watermark());
+            assertFalse(observer.child().isClosed());
+            assertEquals(1, fixture.reconciler.activeObservationCount());
+        }
+    }
+
+    @Test
+    void absentIntermediateEventReplayDeliversMultipleMissingGenerationsInOrder() {
+        CommittedEventLog log = new CommittedEventLog();
+        try (Fixture fixture = new Fixture(log)) {
+            fixture.saveTask(4, TASK_STATE_WORKING);
+            Observer observer = fixture.observe(4);
+
+            CommittedTaskBatch batch5 = fixture.commit(TASK_STATE_WORKING);
+            log.onCommittedBatch(batch5);
+            CommittedTaskBatch batch6 = fixture.commit(TASK_STATE_INPUT_REQUIRED);
+            log.onCommittedBatch(batch6);
+
+            fixture.publish(item(7, TASK_STATE_WORKING));
+            assertEquals(List.of(), generations(drain(observer.child())));
+            assertEquals(4, observer.observation().watermark());
+
+            fixture.tick(10);
+            assertNull(observer.observation().failureReason());
+            assertEquals(List.of(5L, 6L, 7L), generations(drain(observer.child())));
+            assertEquals(7, observer.observation().watermark());
+            assertFalse(observer.child().isClosed());
+        }
+    }
+
+    @Test
+    void absentIntermediateEventFollowedByLiveTerminalItemReplaysAndUnregistersObservation() {
+        CommittedEventLog log = new CommittedEventLog();
+        try (Fixture fixture = new Fixture(log)) {
+            fixture.saveTask(4, TASK_STATE_WORKING);
+            Observer observer = fixture.observe(4);
+
+            // Intermediate batch 5 commits and is logged (not terminal)
+            CommittedTaskBatch batch5 = fixture.commit(TASK_STATE_WORKING);
+            log.onCommittedBatch(batch5);
+
+            // Terminal event (gen 6) arrives live to observation and is held in held (without tapping to log)
+            fixture.publish(item(6, TASK_STATE_COMPLETED));
+            assertEquals(List.of(), generations(drain(observer.child())), "generation 6 waits for generation 5");
+            assertEquals(1, observer.observation().bufferedEvents());
+            assertEquals(4, observer.observation().watermark());
+            assertEquals(1, fixture.reconciler.activeObservationCount());
+
+            // At gap deadline, reconciler ticks: gen 5 is replayed, draining gen 5 and gen 6 (terminal)
+            fixture.tick(10);
+
+            assertNull(observer.observation().failureReason());
+            assertEquals(List.of(5L, 6L), generations(drain(observer.child())));
+            assertEquals(6, observer.observation().watermark());
+            assertEquals(0, fixture.reconciler.activeObservationCount(),
+                    "observation must be unregistered after terminal drain");
+            assertNull(observer.observation().check(fixture.clock.get() + 1_000_000_000L, OptionalLong.empty()),
+                    "subsequent check returns null");
+        }
+    }
+
+    @Test
+    void gapInFrontOfLiveTerminalBatchWhereTerminalDroppedLogClosesWithReorderGapDeadline() {
+        CommittedEventLog log = new CommittedEventLog();
+        try (Fixture fixture = new Fixture(log)) {
+            fixture.saveTask(4, TASK_STATE_WORKING);
+            Observer observer = fixture.observe(4);
+
+            CommittedTaskBatch batch5 = fixture.commit(TASK_STATE_WORKING);
+            log.onCommittedBatch(batch5);
+            assertEquals(1, log.retainedEvents(TASK_ID), "generation 5 is retained before the terminal batch");
+            CommittedTaskBatch batch6 = fixture.commit(TASK_STATE_COMPLETED);
+            log.onCommittedBatch(batch6); // drops task log for TASK_ID
+            assertEquals(0, log.retainedEvents(TASK_ID), "the terminal batch dropped the log");
+
+            fixture.publish(item(6, TASK_STATE_COMPLETED));
+            assertEquals(1, observer.observation().bufferedEvents());
+
+            fixture.tick(10);
+
+            assertEquals(PublicationReconciler.FailureReason.REORDER_GAP_DEADLINE,
+                    observer.observation().failureReason(),
+                    "gap in front of terminal item where log was dropped closes with bounded error");
+            assertTrue(observer.child().isClosed());
+        }
+    }
+
+    @Test
+    void strandedWatermarkIsRecoveredFromReplayLogWhenAvailable() {
+        CommittedEventLog log = new CommittedEventLog();
+        try (Fixture fixture = new Fixture(log)) {
+            fixture.saveTask(4, TASK_STATE_WORKING);
+            Observer observer = fixture.observe(4);
+
+            CommittedTaskBatch batch5 = fixture.commit(TASK_STATE_WORKING);
+            log.onCommittedBatch(batch5);
+
+            fixture.tick(0);
+            fixture.head.answer(5);
+            assertNull(observer.observation().failureReason());
+
+            fixture.tick(5);
+            fixture.head.answer(5);
+            assertNull(observer.observation().failureReason());
+
+            fixture.tick(5);
+            fixture.head.answer(5);
+            assertNull(observer.observation().failureReason(), "stranded generation 5 was recovered from log");
+            assertEquals(List.of(5L), generations(drain(observer.child())));
+            assertEquals(5, observer.observation().watermark());
+            assertFalse(observer.child().isClosed());
+
+            // Next live event arrives normally
+            fixture.publish(item(6, TASK_STATE_WORKING));
+            assertEquals(List.of(6L), generations(drain(observer.child())));
+            assertEquals(6, observer.observation().watermark());
+        }
+    }
+
+    @Test
+    void lostTerminalPublicationCannotBeReplayedAndClosesTheObservationWithGetTaskGuidance() {
+        CommittedEventLog log = new CommittedEventLog();
+        try (Fixture fixture = new Fixture(log)) {
+            fixture.saveTask(4, TASK_STATE_WORKING);
+            Observer observer = fixture.observe(4);
+
+            CommittedTaskBatch batch5 = fixture.commit(TASK_STATE_COMPLETED);
+            log.onCommittedBatch(batch5); // Terminal batch drops task log and is never stored
+
+            fixture.tick(0);
+            fixture.head.answer(5);
+            assertNull(observer.observation().failureReason());
+
+            fixture.tick(5);
+            fixture.head.answer(5);
+            assertNull(observer.observation().failureReason());
+
+            fixture.tick(5);
+            fixture.head.answer(5);
+            assertEquals(PublicationReconciler.FailureReason.STRANDED_WATERMARK,
+                    observer.observation().failureReason(), "terminal publication cannot be replayed; must close");
+            List<EventQueueItem> failed = drain(observer.child());
+            assertEquals(1, failed.size());
+            InternalError error = assertInstanceOf(InternalError.class, failed.get(0).getEvent());
+            assertTrue(error.getMessage().contains("call GetTask to resynchronize"), error.getMessage());
+            assertTrue(observer.child().isClosed());
+        }
+    }
+
+    @Test
+    void absentIntermediateEventWithEvictedLogFallsBackToBoundedClose() {
+        AtomicLong clock = new AtomicLong(START_NANOS);
+        CommittedEventLog log = new CommittedEventLog(
+                new CommittedEventLog.Limits(128, 2L * 1024 * 1024, 64L * 1024 * 1024, 1024, Duration.ofSeconds(5)),
+                clock::get, event -> 100L);
+        try (Fixture fixture = new Fixture(PublicationReconciler.Limits.DEFAULTS, event -> 100L, log)) {
+            fixture.saveTask(4, TASK_STATE_WORKING);
+            Observer observer = fixture.observe(4);
+
+            CommittedTaskBatch batch5 = fixture.commit(TASK_STATE_INPUT_REQUIRED);
+            log.onCommittedBatch(batch5);
+            assertEquals(1, log.retainedEvents(TASK_ID), "generation 5 is retained before the clock advances");
+
+            // Advance clock past 5s retention
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(10));
+
+            fixture.publish(item(6, TASK_STATE_WORKING));
+            fixture.tick(10);
+
+            assertEquals(0, log.retainedEvents(TASK_ID), "generation 5 expired from the log");
+            assertEquals(PublicationReconciler.FailureReason.REORDER_GAP_DEADLINE,
+                    observer.observation().failureReason(), "evicted event cannot be replayed; falls back to bounded close");
+            assertInstanceOf(InternalError.class, drain(observer.child()).get(0).getEvent());
+            assertTrue(observer.child().isClosed());
+        }
+    }
+
+    @Test
+    void absentIntermediateEventWithPartialLogFallsBackToBoundedClose() {
+        CommittedEventLog log = new CommittedEventLog();
+        try (Fixture fixture = new Fixture(log)) {
+            fixture.saveTask(4, TASK_STATE_WORKING);
+            Observer observer = fixture.observe(4);
+
+            // Generation 5 was NOT recorded in log, only generation 6 is
+            CommittedTaskBatch batch6 = fixture.commit(TASK_STATE_WORKING);
+            log.onCommittedBatch(batch6);
+
+            fixture.publish(item(7, TASK_STATE_WORKING));
+            fixture.tick(10);
+
+            assertEquals(PublicationReconciler.FailureReason.REORDER_GAP_DEADLINE,
+                    observer.observation().failureReason(), "non-contiguous gap cannot be replayed");
+            assertTrue(observer.child().isClosed());
+        }
+    }
+
+    @Test
+    void gapRecoveryCreatesNoMutationTaskFailureWebhookOrReplication() {
+        CommittedEventLog log = new CommittedEventLog();
+        try (Fixture fixture = new Fixture(log)) {
+            fixture.saveTask(4, TASK_STATE_WORKING);
+            Observer observer = fixture.observe(4);
+
+            CommittedTaskBatch batch5 = fixture.commit(TASK_STATE_INPUT_REQUIRED);
+            log.onCommittedBatch(batch5);
+
+            fixture.publish(item(6, TASK_STATE_WORKING));
+            TaskSnapshot beforeSnapshot = fixture.store.readSnapshot(TASK_ID);
+            int beforePushes = fixture.pushes.size();
+            int beforeReplications = fixture.replications.size();
+
+            fixture.tick(10);
+
+            assertNull(observer.observation().failureReason());
+            assertEquals(List.of(5L, 6L), generations(drain(observer.child())));
+            assertEquals(beforeSnapshot, fixture.store.readSnapshot(TASK_ID), "no store mutation");
+            assertEquals(TASK_STATE_INPUT_REQUIRED, fixture.store.get(TASK_ID).status().state());
+            assertEquals(beforePushes, fixture.pushes.size(), "no webhook");
+            assertEquals(beforeReplications, fixture.replications.size(), "no replication");
+        }
+    }
+
+    @Test
+    void gapRecoveryWhenReplayExceedsBufferClosesWithBufferOverflow() {
+        CommittedEventLog log = new CommittedEventLog();
+        PublicationReconciler.Limits smallBufferLimits = new PublicationReconciler.Limits(
+                Duration.ofSeconds(5), Duration.ofSeconds(5), Duration.ofSeconds(10), 1, 4L * 1024 * 1024);
+        try (Fixture fixture = new Fixture(smallBufferLimits, event -> 100L, log)) {
+            fixture.saveTask(4, TASK_STATE_WORKING);
+            Observer observer = fixture.observe(4);
+
+            CommittedTaskBatch batch5 = fixture.commit(TASK_STATE_INPUT_REQUIRED);
+            log.onCommittedBatch(batch5);
+
+            // Generation 6 takes the 1 allowed event in buffer
+            fixture.publish(item(6, TASK_STATE_WORKING));
+            assertEquals(1, observer.observation().bufferedEvents());
+
+            // Replay of generation 5 would exceed buffer limit of 1 event
+            fixture.tick(10);
+
+            assertEquals(PublicationReconciler.FailureReason.BUFFER_OVERFLOW,
+                    observer.observation().failureReason());
+            assertTrue(observer.child().isClosed());
+        }
+    }
+
+    @Test
+    void lateArrivalOfOriginalEventAfterReplayRecoveryIsDiscardedSilently() {
+        CommittedEventLog log = new CommittedEventLog();
+        try (Fixture fixture = new Fixture(log)) {
+            fixture.saveTask(4, TASK_STATE_WORKING);
+            Observer observer = fixture.observe(4);
+
+            CommittedTaskBatch batch5 = fixture.commit(TASK_STATE_INPUT_REQUIRED);
+            log.onCommittedBatch(batch5);
+
+            fixture.publish(item(6, TASK_STATE_WORKING));
+            fixture.tick(10);
+
+            assertEquals(List.of(5L, 6L), generations(drain(observer.child())));
+            assertEquals(6, observer.observation().watermark());
+
+            // Original generation 5 arrives late
+            fixture.publish(item(5, TASK_STATE_INPUT_REQUIRED));
+
+            assertNull(observer.observation().failureReason());
+            assertEquals(List.of(), generations(drain(observer.child())), "late arrival is discarded");
+            assertEquals(6, observer.observation().watermark());
+            assertFalse(observer.child().isClosed());
+        }
+    }
+
+    @Test
+    void handlerObservationRecoversMissingIntermediateEventThroughReplayLog() throws Exception {
+        CommittedEventLog log = new CommittedEventLog();
+        try (HandlerRig rig = new HandlerRig(log)) {
+            rig.store.save(saved(4, TASK_STATE_WORKING), false);
+            Collector collector = rig.subscribe();
+
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> !collector.events.isEmpty());
+            assertEquals(4, generationOf(collector.events.get(0)));
+
+            CommittedTaskBatch batch5 = rig.commit(TASK_STATE_INPUT_REQUIRED);
+            log.onCommittedBatch(batch5);
+
+            rig.commitAndPublish(TASK_STATE_WORKING, false); // generation 6
+
+            rig.tick(5);
+            rig.tick(5);
+
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> collector.events.size() >= 3);
+            List<Long> seen = collector.events.stream().map(PublicationGapRecoveryTest::generationOf).toList();
+            assertEquals(List.of(4L, 5L, 6L), seen, "snapshot at 4, replayed 5, live 6");
+            assertNull(collector.failure);
         }
     }
 
@@ -1004,14 +1330,26 @@ class PublicationGapRecoveryTest {
         private final EventQueue keepAlive;
         private final MainEventBusProcessor processor;
 
+        private final @Nullable CommittedEventLog log;
+
         private Fixture() {
-            this(PublicationReconciler.Limits.DEFAULTS, event -> 100L);
+            this(PublicationReconciler.Limits.DEFAULTS, event -> 100L, null);
+        }
+
+        private Fixture(CommittedEventLog log) {
+            this(PublicationReconciler.Limits.DEFAULTS, event -> 100L, log);
         }
 
         private Fixture(PublicationReconciler.Limits limits, ToLongFunction<Event> sizer) {
+            this(limits, sizer, null);
+        }
+
+        private Fixture(PublicationReconciler.Limits limits, ToLongFunction<Event> sizer,
+                @Nullable CommittedEventLog log) {
+            this.log = log;
             doReturn(scheduled).when(scheduler)
                     .scheduleWithFixedDelay(any(Runnable.class), anyLong(), anyLong(), any(TimeUnit.class));
-            reconciler = new PublicationReconciler(limits, head, clock::get, scheduler, sizer);
+            reconciler = new PublicationReconciler(limits, head, clock::get, scheduler, sizer, log);
             MainEventBus bus = new MainEventBus();
             mainQueue = (EventQueue.MainQueue) EventQueue.builder(bus)
                     .taskId(TASK_ID)
@@ -1024,6 +1362,9 @@ class PublicationGapRecoveryTest {
                 return true;
             }, new InMemoryQueueManager(store, bus));
             processor.setPushNotificationExecutor(Runnable::run);
+            if (log != null) {
+                processor.addCommittedBatchListener(log);
+            }
         }
 
         private void verifyScheduledEveryFiveSeconds() {
@@ -1142,6 +1483,10 @@ class PublicationGapRecoveryTest {
         private final AtomicBoolean closed = new AtomicBoolean();
 
         private HandlerRig() {
+            this(null);
+        }
+
+        private HandlerRig(@Nullable CommittedEventLog log) {
             ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
             ScheduledFuture<?> scheduled = mock(ScheduledFuture.class);
             doReturn(scheduled).when(scheduler)
@@ -1149,8 +1494,11 @@ class PublicationGapRecoveryTest {
             ManualHead head = new ManualHead();
             head.immediate = id -> OptionalLong.of(TaskManager.readAuthoritativeTask(store, id).generation());
             reconciler = new PublicationReconciler(PublicationReconciler.Limits.DEFAULTS, head, clock::get,
-                    scheduler, event -> 100L);
+                    scheduler, event -> 100L, log);
             processor.setPushNotificationExecutor(Runnable::run);
+            if (log != null) {
+                processor.addCommittedBatchListener(log);
+            }
             handler = DefaultRequestHandler.builder()
                     .agentExecutor(new AgentExecutor() {
                         @Override
@@ -1169,6 +1517,7 @@ class PublicationGapRecoveryTest {
                     .eventConsumerExecutor(executor)
                     .authorizationRequired(false)
                     .publicationReconciler(reconciler)
+                    .committedEventLog(log)
                     .build();
         }
 
