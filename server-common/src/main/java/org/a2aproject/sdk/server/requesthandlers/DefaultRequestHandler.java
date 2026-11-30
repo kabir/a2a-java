@@ -44,6 +44,7 @@ import org.a2aproject.sdk.server.events.EnhancedRunnable;
 import org.a2aproject.sdk.server.events.EventConsumer;
 import org.a2aproject.sdk.server.events.EventQueue;
 import org.a2aproject.sdk.server.events.EventQueueItem;
+import org.a2aproject.sdk.server.events.LongPollWaiters;
 import org.a2aproject.sdk.server.events.MainEventBusProcessor;
 import org.a2aproject.sdk.server.events.PublicationReconciler;
 import org.a2aproject.sdk.server.events.QueueManager;
@@ -251,6 +252,10 @@ public class DefaultRequestHandler implements RequestHandler {
             "a2a.publication-recovery.read-deadline.millis";
     private static final String A2A_PUBLICATION_RECOVERY_GAP_DEADLINE_MILLIS =
             "a2a.publication-recovery.gap-deadline.millis";
+    private static final String A2A_LONG_POLL_MAX_WAIT_MILLIS = "a2a.long-poll.max-wait.millis";
+    private static final String A2A_LONG_POLL_RECHECK_INTERVAL_MILLIS = "a2a.long-poll.recheck-interval.millis";
+    private static final String A2A_LONG_POLL_READ_DEADLINE_MILLIS = "a2a.long-poll.read-deadline.millis";
+    private static final String A2A_LONG_POLL_MAX_WAITERS = "a2a.long-poll.max-waiters";
 
     @Inject
     A2AConfigProvider configProvider;
@@ -289,6 +294,12 @@ public class DefaultRequestHandler implements RequestHandler {
 
     /** Gap detection for cursor observations when no {@link #publicationReconciler} was configured; created on first use. */
     private volatile @Nullable PublicationReconciler cursorReconciler;
+
+    /**
+     * Waiters of Get Task long-polls with {@code currentGeneration}, woken by the committed-batch tap and by a
+     * periodic authority recheck. {@code null}, or a store without an authoritative generation, answers at once.
+     */
+    private volatile @Nullable LongPollWaiters longPoll;
 
     /**
      * Timeout in seconds to wait for agent execution to complete in blocking calls.
@@ -465,6 +476,8 @@ public class DefaultRequestHandler implements RequestHandler {
                 configProvider.getValue(A2A_AUTHORIZATION_REQUIRED));
         this.requestContextBuilder = () -> new SimpleRequestContextBuilder(taskStore, populateReferredTasks, authorizationProvider);
         installReplayLog(committedEventLogEnabled() ? new CommittedEventLog() : null);
+        installLongPoll(taskStore instanceof AtomicTaskStore
+                ? LongPollWaiters.forTaskStore(taskStore, longPollLimits()) : null);
         if (publicationReconciler == null && publicationRecoveryEnabled()) {
             if (taskStore instanceof AtomicTaskStore) {
                 publicationReconciler = PublicationReconciler.forTaskStore(taskStore, publicationRecoveryLimits(),
@@ -518,6 +531,17 @@ public class DefaultRequestHandler implements RequestHandler {
         return publicationReconciler;
     }
 
+    /** Defaults are {@link LongPollWaiters.Limits#DEFAULTS}; the optional properties only change the SDK-policy bounds. */
+    private LongPollWaiters.Limits longPollLimits() {
+        LongPollWaiters.Limits defaults = LongPollWaiters.Limits.DEFAULTS;
+        Optional<String> maxWaiters = configProvider.getOptionalValue(A2A_LONG_POLL_MAX_WAITERS);
+        return new LongPollWaiters.Limits(
+                optionalMillis(A2A_LONG_POLL_MAX_WAIT_MILLIS, defaults.maxWait()),
+                optionalMillis(A2A_LONG_POLL_RECHECK_INTERVAL_MILLIS, defaults.recheckInterval()),
+                optionalMillis(A2A_LONG_POLL_READ_DEADLINE_MILLIS, defaults.authorityReadDeadline()),
+                maxWaiters != null && maxWaiters.isPresent() ? Integer.parseInt(maxWaiters.get()) : defaults.maxWaiters());
+    }
+
     /** Defaults are the reconciler's own; the optional properties only shorten or lengthen the SDK-policy bounds. */
     PublicationReconciler.Limits publicationRecoveryLimits() {
         PublicationReconciler.Limits defaults = PublicationReconciler.Limits.DEFAULTS;
@@ -555,6 +579,31 @@ public class DefaultRequestHandler implements RequestHandler {
             mainEventBusProcessor.removeCommittedBatchListener(log);
             log.clear();
         }
+        installLongPoll(null);
+    }
+
+    /**
+     * Feeds {@code waiters} from the committed-batch tap of this handler's event bus and takes ownership of it:
+     * a registry installed earlier is detached and closed, and this one is closed by {@link #closePublicationReconciler}.
+     * {@code null}, or a handler without an event bus processor, leaves long-poll off.
+     */
+    private synchronized void installLongPoll(@Nullable LongPollWaiters waiters) {
+        LongPollWaiters previous = longPoll;
+        if (previous != null) {
+            if (mainEventBusProcessor != null) {
+                mainEventBusProcessor.removeCommittedBatchListener(previous);
+            }
+            previous.close();
+        }
+        if (waiters == null || mainEventBusProcessor == null) {
+            longPoll = null;
+            if (waiters != null) {
+                waiters.close();
+            }
+            return;
+        }
+        longPoll = waiters;
+        mainEventBusProcessor.addCommittedBatchListener(waiters);
     }
 
     /**
@@ -645,6 +694,8 @@ public class DefaultRequestHandler implements RequestHandler {
         private boolean pushNotificationsEnabled = true;
         private @Nullable PublicationReconciler publicationReconciler;
         private @Nullable CommittedEventLog committedEventLog = new CommittedEventLog();
+        private boolean longPollConfigured;
+        private @Nullable LongPollWaiters longPoll;
         private int agentCompletionTimeoutSeconds = 30;
         private int consumptionCompletionTimeoutSeconds = 5;
         private int reconciliationTimeoutSeconds = 1;
@@ -820,6 +871,21 @@ public class DefaultRequestHandler implements RequestHandler {
             return this;
         }
 
+        /**
+         * Sets the registry that lets Get Task with {@code currentGeneration} wait for a newer generation. The handler
+         * registers it with the processor's committed-batch tap and closes it when it is destroyed. The default, used
+         * for a store with an authoritative generation, has the {@linkplain LongPollWaiters.Limits#DEFAULTS default
+         * bounds}; {@code null} disables long-poll, so the current state is returned at once.
+         *
+         * @param longPoll the registry, may be {@code null}
+         * @return this builder for chaining
+         */
+        public Builder longPoll(@Nullable LongPollWaiters longPoll) {
+            this.longPoll = longPoll;
+            this.longPollConfigured = true;
+            return this;
+        }
+
         @SuppressWarnings("NullAway") // pushConfigStore is intentionally @Nullable
         public DefaultRequestHandler build() {
             Assert.checkNotNullParam("agentExecutor", agentExecutor);
@@ -842,6 +908,8 @@ public class DefaultRequestHandler implements RequestHandler {
             handler.pushNotificationsEnabled = pushNotificationsEnabled;
             handler.publicationReconciler = publicationReconciler;
             handler.installReplayLog(committedEventLog);
+            handler.installLongPoll(longPollConfigured ? longPoll : taskStore instanceof AtomicTaskStore
+                    ? LongPollWaiters.forTaskStore(taskStore, LongPollWaiters.Limits.DEFAULTS) : null);
             handler.requestContextBuilder =
                     () -> new SimpleRequestContextBuilder(taskStore, populateReferredTasks, authorizationProvider);
             return handler;
@@ -852,14 +920,33 @@ public class DefaultRequestHandler implements RequestHandler {
     public Task onGetTask(TaskQueryParams params, ServerCallContext context) throws A2AError {
         validateRequiredId(context, "id", params.id());
         LOGGER.debug("onGetTask {}", params.id());
-        enforceRead(context, params.id(), TaskOperation.GET_TASK);
-        Task task = taskStore.get(params.id());
-        if (task == null) {
-            LOGGER.debug("No task found for {}. Throwing TaskNotFoundError", params.id());
-            throw new TaskNotFoundError();
+        Long currentGeneration = params.currentGeneration();
+        LongPollWaiters waiters = longPoll;
+        Task task;
+        if (currentGeneration == null || waiters == null || !(taskStore instanceof AtomicTaskStore)) {
+            // Unset, disabled, or a store with no authoritative generation to wait on: answer with the current state.
+            task = readTaskForGet(params.id(), context, false);
+        } else {
+            // Every leg of the long poll (check, recheck after registration, each wake) re-reads and re-authorizes.
+            task = waiters.poll(params.id(), currentGeneration, () -> readTaskForGet(params.id(), context, true),
+                    context);
         }
         task = TaskReadProjection.project(task, params.historyLength(), params.timelineLength());
         LOGGER.debug("Task found {}", task);
+        return task;
+    }
+
+    /**
+     * Authorizes and reads one task for Get Task; the long-poll legs read the authoritative snapshot so that the
+     * generation they compare is the one the periodic recheck sees.
+     */
+    private Task readTaskForGet(String taskId, ServerCallContext context, boolean authoritative) throws A2AError {
+        enforceRead(context, taskId, TaskOperation.GET_TASK);
+        Task task = authoritative ? TaskManager.readAuthoritativeTask(taskStore, taskId) : taskStore.get(taskId);
+        if (task == null) {
+            LOGGER.debug("No task found for {}. Throwing TaskNotFoundError", taskId);
+            throw new TaskNotFoundError();
+        }
         return task;
     }
 

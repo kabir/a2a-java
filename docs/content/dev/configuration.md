@@ -195,6 +195,38 @@ most 128 events and 2 MiB per task, 64 MiB in total and 1024 tasks, drops events
 its terminal batch commits. Whatever the log cannot prove it holds is not replayed. Replayed events are delivered as
 canonical events, so a 0.3/1.0 observer receives them without the legacy Task-summary shaping; this is a documented limitation.
 
+### GetTask Long-Poll
+
+```properties
+# GetTask long-poll (all optional, positive; shown with their defaults)
+a2a.long-poll.max-wait.millis=30000
+a2a.long-poll.recheck-interval.millis=5000
+a2a.long-poll.read-deadline.millis=5000
+a2a.long-poll.max-waiters=1024
+```
+
+A `GetTask` request that carries `currentGeneration` waits until the task's generation is newer than the one given, the
+task is in a final state, or the maximum wait has passed, and then returns the task. A task that is already newer or final is
+returned at once, and so is a request without `currentGeneration`. The wait emits no events, webhooks or replication,
+and sends no push notification (a read of a legacy generation-0 row can baseline it to generation 1, which is existing
+behavior shared with subscribe).
+
+- **Task store.** Long-poll needs a task store with an authoritative generation (`AtomicTaskStore`). With any other task
+  store `currentGeneration` is ignored and the call returns the current task at once.
+- **Wake-up.** A commit on the same node wakes a waiter immediately. A commit made by another node, or a generation change
+  that produces no event, is found by a periodic authority read, so with the defaults a waiter learns about it within about
+  10 seconds (`recheck-interval` plus `read-deadline` plus a 250 ms tick).
+- **Bounds.** `max-wait.millis` is the longest a call waits. `recheck-interval.millis` is the period of the authority read
+  and `read-deadline.millis` is how long one read may take. `max-waiters` caps the concurrent waiters on a node. A request
+  over the cap fails with an `InternalError` instead of waiting.
+- **Threads.** A waiting call blocks its calling thread, so a transport must run it on a worker thread. The number of
+  blocked threads is bounded by `max-waiters`.
+- **Authorization.** The caller is authorized before the wait, again after the waiter is registered, and again on every
+  wake. A caller whose access is revoked during the wait gets the authorization error, not the task.
+- **Invalid values.** A non-numeric, non-positive or overflowing bound fails the request handler's initialization.
+- **Transports.** The request handler implements the long-poll. A transport only passes `currentGeneration` through once it
+  is wired to it; until then the transport rejects the parameter with `UnsupportedOperationError`.
+
 ### Tuning Guidelines
 
 - **Streaming Performance**: The executor handles streaming subscriptions. Too few threads can cause timeouts under concurrent load.

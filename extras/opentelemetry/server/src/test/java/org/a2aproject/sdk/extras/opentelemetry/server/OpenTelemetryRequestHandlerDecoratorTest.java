@@ -189,6 +189,46 @@ class OpenTelemetryRequestHandlerDecoratorTest {
         }
 
         @Test
+        void onGetTask_longPollParametersReachTheDelegateUnchangedAndTheSpanCoversTheWait() throws A2AError {
+            TaskQueryParams params = new TaskQueryParams("task-123", 0, null, 7L, 2);
+            Task result = Task.builder()
+                    .id("task-123")
+                    .contextId("ctx-1")
+                    .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
+                    .generation(8)
+                    .history(Collections.emptyList())
+                    .artifacts(Collections.emptyList())
+                    .build();
+            when(delegate.onGetTask(params, context)).thenAnswer(invocation -> {
+                // The delegate may block for a long poll: the span must still be open while it does.
+                verify(span).makeCurrent();
+                verify(span, never()).end();
+                return result;
+            });
+
+            Task actualResult = decorator.onGetTask(params, context);
+
+            assertEquals(8, actualResult.generation());
+            verify(delegate).onGetTask(params, context);
+            verify(spanBuilder).setAttribute(GENAI_REQUEST, params.toString());
+            verify(span).setStatus(StatusCode.OK);
+            verify(span).end();
+        }
+
+        @Test
+        void onGetTask_longPollFailureIsRecordedAndRethrown() throws A2AError {
+            TaskQueryParams params = new TaskQueryParams("task-123", null, null, 7L, null);
+            A2AError error = new org.a2aproject.sdk.spec.InternalError("Too many concurrent long-poll requests");
+            when(delegate.onGetTask(params, context)).thenThrow(error);
+
+            assertThrows(org.a2aproject.sdk.spec.InternalError.class, () -> decorator.onGetTask(params, context));
+
+            verify(span).setAttribute(ERROR_TYPE, error.getMessage());
+            verify(span).setStatus(StatusCode.ERROR, error.getMessage());
+            verify(span).end();
+        }
+
+        @Test
         void onGetTask_withError_setsErrorStatusAndRethrows() throws A2AError {
             TaskQueryParams params = new TaskQueryParams("task-123", null);
             A2AError error = new TaskNotFoundError();
