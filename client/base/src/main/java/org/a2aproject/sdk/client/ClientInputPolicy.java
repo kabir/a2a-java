@@ -26,11 +26,19 @@ final class ClientInputPolicy {
         }
     }
 
-    /** Only a no-cursor observation is implemented; a cursor is rejected before any I/O. */
-    static void validateObserve(ObserveTaskParams params) throws A2AClientException {
-        if (params.lastSeenGeneration() != null) {
-            throw new A2AClientException("Cursor observation is not implemented yet");
+    /**
+     * A cursor needs selected 1.1 and a task whose generations this client still trusts; it is rejected before any
+     * I/O otherwise. A no-cursor observation has no generation reliance.
+     */
+    static void validateObserve(String version, ObserveTaskParams params, GenerationReliability reliability)
+            throws A2AClientException {
+        if (params.lastSeenGeneration() == null) {
+            return;
         }
+        if (!"1.1".equals(version)) {
+            throw new A2AClientException("Cursor observation requires protocol version 1.1");
+        }
+        reliability.requireGenerationRelianceAllowed(params.id(), "Cursor observation");
     }
 
     static void validateSend(String version, SendInputParams params, AgentCard card) throws A2AClientException {
@@ -49,13 +57,19 @@ final class ClientInputPolicy {
                     || params.configuration().timelineLength() != null)) {
                 throw new A2AClientException("Input guards and timeline limits require protocol version 1.1");
             }
-            rejectDeliveryVersion(params.configuration().taskPushNotificationConfig());
+            if (legacy) {
+                rejectDeliveryVersion(params.configuration().taskPushNotificationConfig());
+            }
         }
     }
 
-    static void validateTaskQuery(String version, TaskQueryParams params) throws A2AClientException {
+    static void validateTaskQuery(String version, TaskQueryParams params, GenerationReliability reliability)
+            throws A2AClientException {
         if (params.currentGeneration() != null) {
-            throw new A2AClientException("Current-generation task queries are not implemented yet");
+            if ("1.0".equals(version)) {
+                throw new A2AClientException("Current-generation task queries require protocol version 1.1");
+            }
+            reliability.requireGenerationRelianceAllowed(params.id(), "Current-generation task query");
         }
         if ("1.0".equals(version) && params.timelineLength() != null) {
             throw new A2AClientException("Timeline limits require protocol version 1.1");
@@ -68,13 +82,18 @@ final class ClientInputPolicy {
         }
     }
 
-    static void validatePushNotificationConfig(TaskPushNotificationConfig params) throws A2AClientException {
-        rejectDeliveryVersion(params);
+    /** An explicit delivery version needs selected 1.1; selected 1.0 keeps rejecting it before any I/O. */
+    static void validatePushNotificationConfig(String version, TaskPushNotificationConfig params)
+            throws A2AClientException {
+        if ("1.0".equals(version) && params.protocolVersion() != null) {
+            throw new A2AClientException("Push notification delivery-version selection requires protocol version 1.1");
+        }
     }
 
+    /** Selected 1.0 has no delivery-version field, for a send configuration as for a stand-alone config. */
     private static void rejectDeliveryVersion(@Nullable TaskPushNotificationConfig config) throws A2AClientException {
         if (config != null && config.protocolVersion() != null) {
-            throw new A2AClientException("Push notification delivery-version selection is not implemented yet");
+            throw new A2AClientException("Push notification delivery-version selection requires protocol version 1.1");
         }
     }
 }

@@ -190,7 +190,7 @@ class GenerationReliabilityTest {
     }
 
     @Test
-    void policyAppliesGuardRejectionOnlyToSelectedOneOneAndRejectsCursors() throws Exception {
+    void policyAppliesGuardRejectionOnlyToSelectedOneOneAndRejectsOneZeroCursors() throws Exception {
         GenerationReliability reliability = new GenerationReliability();
         reliability.reduceFrame(new ClientTaskReducer(), frame(task(0)));
         SendInputParams guard = guarded(TASK, 2L);
@@ -202,8 +202,9 @@ class GenerationReliabilityTest {
                 () -> ClientInputPolicy.validateSend("1.0", guard, card(), reliability));
         assertTrue(legacy.getMessage().contains("require protocol version 1.1"));
 
-        ClientInputPolicy.validateObserve(new ObserveTaskParams(TASK, null, null));
-        assertThrows(A2AClientException.class,
-                () -> ClientInputPolicy.validateObserve(new ObserveTaskParams(TASK, 3L, null)));
+        ClientInputPolicy.validateObserve("1.1", new ObserveTaskParams(TASK, null, null), new GenerationReliability());
+        ClientInputPolicy.validateObserve("1.1", new ObserveTaskParams(TASK, 3L, null), new GenerationReliability());
+        assertThrows(A2AClientException.class, () -> ClientInputPolicy.validateObserve("1.0",
+                new ObserveTaskParams(TASK, 3L, null), new GenerationReliability()));
     }
 }

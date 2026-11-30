@@ -26,8 +26,10 @@ import org.jspecify.annotations.Nullable;
  * use of it. The taint survives transport reconnects and snapshots (no snapshot ever resets it) and is applied to
  * the per-observation {@link ClientTaskReducer} of every later route. Because no normative interaction-reset
  * boundary is defined, a fresh client is not evidence of a reset either; the registry is simply not shared.
- * A tainted task rejects an explicit input guard locally, before any I/O. Nothing here retries, resends or
- * rebases a request.
+ * A tainted task rejects an explicit input guard, a cursor observation and a current-generation read locally,
+ * before any I/O. A long-poll or a current-generation blocking read is reduced as a snapshot: an unchanged
+ * generation after a long-poll timeout is legitimate and never taints, while generation zero does. A plain
+ * {@code getTask} does not go through this registry. Nothing here retries, resends or rebases a request.
  */
 final class GenerationReliability {
 
@@ -57,6 +59,35 @@ final class GenerationReliability {
                         + taskId + " are not reliable (zero or consecutive equal generation)");
             }
         }
+    }
+
+    /**
+     * Rejects a cursor or current-generation request against a tainted task before any request is dispatched.
+     * Both rely on generations being ordered and distinct, which this client already found false for the task.
+     */
+    void requireGenerationRelianceAllowed(String taskId, String operation) throws A2AClientException {
+        if (isTainted(taskId)) {
+            throw new A2AClientException(operation + " rejected locally: generations observed for task " + taskId
+                    + " are not reliable (zero or consecutive equal generation)");
+        }
+    }
+
+    /**
+     * Reduces one decoded read (for example a long-poll result) as an authoritative snapshot. A read is not a
+     * stream event: an unchanged generation after a long-poll timeout is legitimate and never taints, while
+     * generation zero cannot order anything and taints the task.
+     */
+    TaskView reduceRead(ClientTaskReducer reducer, TransportResult<Task> result,
+            @Nullable Integer historyLimit, @Nullable Integer timelineLimit) {
+        Task task = result.value();
+        carryTaintIn(reducer, task.id());
+        if (task.generation() == 0) {
+            record(task.id()).taint();
+            reducer.taint();
+        }
+        TaskView view = reducer.applySnapshot(task, result.taskEvidence().get(0), historyLimit, timelineLimit);
+        carryTaintOut(reducer, task.id());
+        return view;
     }
 
     /** Reduces one decoded stream frame, carrying taint into and out of the registry. */

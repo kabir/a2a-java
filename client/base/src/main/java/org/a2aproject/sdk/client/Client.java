@@ -721,20 +721,127 @@ public class Client extends AbstractClient {
      * }
      * }</pre>
      *
+     * <p>
+     * With {@code currentGeneration} set (selected protocol version 1.1 only) this call blocks until the task's
+     * generation exceeds that value or the server's finite wait ends. It never falls back to a read that would drop
+     * the parameter, and it records the answer's generation reliability exactly as {@link #pollTask} does. Use
+     * {@link #pollTask} for a cancellable long-poll. An answer for a different task is rejected before any
+     * reliability bookkeeping.
+     *
      * @param request the task query parameters containing the task ID
      * @param context custom call context for request interceptors (optional)
      * @return the current task state
-     * @throws A2AClientException if the task is not found or if a communication error occurs
+     * @throws A2AClientException if the task is not found, if a communication error occurs, or, with
+     *         {@code currentGeneration}, if the transport lacks current-generation reads or answers for a
+     *         different task
      * @see TaskQueryParams
      * @see Task
+     * @see #pollTask(TaskQueryParams, ClientCallContext)
      */
     @Override
     public Task getTask(TaskQueryParams request, @Nullable ClientCallContext context) throws A2AClientException {
-        ClientInputPolicy.validateTaskQuery(clientConfig.getProtocolVersion(), request);
+        ClientInputPolicy.validateTaskQuery(clientConfig.getProtocolVersion(), request, reliability);
+        if (request.currentGeneration() != null) {
+            // Never fall back to the established read: a provider that ignores currentGeneration would answer at once.
+            if (!(clientTransport instanceof VersionedClientTransport versioned)) {
+                throw new A2AClientException("Selected transport does not support current-generation task reads");
+            }
+            final TransportResult<Task> result;
+            try {
+                result = versioned.getTaskDecoded(request, context);
+            } catch (UnsupportedOperationException unsupported) {
+                throw new A2AClientException("Selected transport does not support current-generation task reads",
+                        unsupported);
+            }
+            Task answered = result.value();
+            if (!request.id().equals(answered.id())) {
+                throw new A2AClientException("Task read returned task " + answered.id() + " instead of "
+                        + request.id());
+            }
+            // Same reliability bookkeeping as pollTask (a generation-0 answer taints the task); the view is unused.
+            reliability.reduceRead(new ClientTaskReducer(), result, request.historyLength(),
+                    request.timelineLength());
+            return answered;
+        }
         if (supportsDecodedReads()) {
             return ((VersionedClientTransport) clientTransport).getTaskDecoded(request, context).value();
         }
         return clientTransport.getTask(request, context);
+    }
+
+    /**
+     * Long-polls a task and returns a cancellable observation of the single answer.
+     * <p>
+     * Requires selected protocol version 1.1 and a transport that implements
+     * {@link VersionedClientTransport#getTaskAsync}. With {@code currentGeneration} set, the answer is the task state
+     * once its generation exceeds that value or the server's finite wait ends, whichever comes first; the observation
+     * yields exactly one {@link Task} update reduced into a {@link TaskView} (windows from the requested history and
+     * timeline lengths, never a claim of lifetime history) and then completes. A timeout therefore returns the
+     * unchanged generation, which is not a reliability fault. A task whose generations this client found unreliable
+     * is rejected locally before any I/O. Cancelling or closing detaches the owned call only; it never cancels the
+     * task and never resends the request.
+     *
+     * @param params the read parameters, optionally with {@code currentGeneration}
+     * @param context custom call context for request interceptors (optional)
+     * @return the cancellable observation of this read
+     * @throws A2AClientException if the request is rejected locally or the transport lacks the companion
+     */
+    public TaskObservation pollTask(@NonNull TaskQueryParams params, @Nullable ClientCallContext context)
+            throws A2AClientException {
+        checkNotNullParam("params", params);
+        if (!isSelectedOneOne()) {
+            throw new A2AClientException("Observed task reads require protocol version 1.1");
+        }
+        ClientInputPolicy.validateTaskQuery(clientConfig.getProtocolVersion(), params, reliability);
+        if (!(clientTransport instanceof VersionedClientTransport versioned)) {
+            throw new A2AClientException("Selected transport does not support observed task reads");
+        }
+        final TransportCall<TransportResult<Task>> call;
+        try {
+            call = versioned.getTaskAsync(params, SpiCallOptions.defaults(), context);
+        } catch (UnsupportedOperationException unsupported) {
+            throw new A2AClientException("Selected transport does not support observed task reads", unsupported);
+        }
+        return OrdinaryInputObservation.read(call, params.id(), new ClientTaskReducer(), reliability,
+                params.historyLength(), params.timelineLength());
+    }
+
+    /**
+     * Observes a task from an optional last-seen generation cursor and returns a cancellable handle.
+     * <p>
+     * Requires selected protocol version 1.1, streaming on both sides (like {@link #subscribeToTask}) and a
+     * transport implementing {@link VersionedClientTransport#observe}. Without a baseline the view is
+     * {@link ViewSync#NO_BASELINE} and only known raw updates are exposed (a cursor is not a saved Task); a snapshot
+     * frame, including a replacement snapshot for an expired or unavailable cursor, replaces the exposed state and
+     * establishes synchronization. Unknown frames are view-only updates, never fabricated events or cursors. A task
+     * whose generations this client found unreliable rejects a cursor locally before any I/O. Cancelling or closing
+     * detaches the stream only; it never cancels the task. The callback-based {@link #subscribeToTask} is unchanged.
+     *
+     * @param params the task id, optional cursor and tenant
+     * @param context custom call context for request interceptors (optional)
+     * @return the cancellable observation
+     * @throws A2AClientException if the request is rejected locally or the transport lacks the companion
+     */
+    public TaskObservation observeTask(@NonNull ObserveTaskParams params, @Nullable ClientCallContext context)
+            throws A2AClientException {
+        checkNotNullParam("params", params);
+        if (!isSelectedOneOne()) {
+            throw new A2AClientException("Task observation requires protocol version 1.1");
+        }
+        if (!clientConfig.isStreaming() || !agentCard.capabilities().streaming()) {
+            throw new A2AClientException("Client and/or server does not support resubscription");
+        }
+        ClientInputPolicy.validateObserve(clientConfig.getProtocolVersion(), params, reliability);
+        if (!(clientTransport instanceof VersionedClientTransport versioned)) {
+            throw new A2AClientException("Selected transport does not support task observation");
+        }
+        final TransportObservation observation;
+        try {
+            observation = versioned.observe(params, SpiCallOptions.defaults(), context);
+        } catch (UnsupportedOperationException unsupported) {
+            throw new A2AClientException("Selected transport does not support task observation", unsupported);
+        }
+        return OrdinaryInputObservation.stream(observation, new ClientTaskReducer(), reliability);
     }
 
     /**
@@ -854,7 +961,7 @@ public class Client extends AbstractClient {
     @Override
     public TaskPushNotificationConfig createTaskPushNotificationConfiguration(
             TaskPushNotificationConfig request, @Nullable ClientCallContext context) throws A2AClientException {
-        ClientInputPolicy.validatePushNotificationConfig(request);
+        ClientInputPolicy.validatePushNotificationConfig(clientConfig.getProtocolVersion(), request);
         return clientTransport.createTaskPushNotificationConfiguration(request, context);
     }
 
@@ -1020,7 +1127,7 @@ public class Client extends AbstractClient {
         ClientTaskReducer reducer = new ClientTaskReducer();
         if (clientTransport instanceof VersionedClientTransport versioned) {
             ObserveTaskParams observe = new ObserveTaskParams(request.id(), null, request.tenant());
-            ClientInputPolicy.validateObserve(observe);
+            ClientInputPolicy.validateObserve(clientConfig.getProtocolVersion(), observe, reliability);
             @Nullable TransportObservation observation = null;
             try {
                 observation = versioned.observe(observe, SpiCallOptions.defaults(), context);

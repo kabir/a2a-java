@@ -27,9 +27,10 @@ import org.a2aproject.sdk.spec.UpdateEvent;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Internal {@link TaskObservation} over one ordinary 1.1 interaction: a decoded unary result, a streaming input
- * observation, or a no-cursor subscription. Every frame is reduced through {@link ClientTaskReducer} and the
- * client's {@link GenerationReliability} before it is exposed.
+ * Internal {@link TaskObservation} over one ordinary 1.1 interaction: a decoded unary result, a decoded task read
+ * (long-poll), a streaming input observation, a no-cursor subscription, or a cursor observation. Every frame or
+ * result is reduced through {@link ClientTaskReducer} and the client's {@link GenerationReliability} before it is
+ * exposed.
  * <p>
  * Upstream demand is one frame at a time and only while the local queue has room, so a slow subscriber is bounded
  * by the transport's own finite buffers. The terminal outcome is recorded exactly once across cancel, failure and
@@ -82,6 +83,41 @@ final class OrdinaryInputObservation implements TaskObservation {
     /** Observes one decoded unary result as a single update followed by completion. */
     static OrdinaryInputObservation unary(TransportCall<TransportResult<EventKind>> call,
             ClientTaskReducer reducer, GenerationReliability reliability) {
+        return single(call, reducer, reliability, result -> {
+            EventKind value = result.value();
+            if (!(value instanceof StreamingEventKind event)) {
+                throw new A2AClientException("Unsupported input response event: " + value.getClass().getName());
+            }
+            return new ObservationUpdate(event, reliability.reduceUnary(reducer, result));
+        });
+    }
+
+    /**
+     * Observes one decoded task read (a long-poll) as a single snapshot update followed by completion. The result
+     * is reduced as an authoritative snapshot with the window limits that were requested; cancelling cancels the
+     * owned call only.
+     */
+    static OrdinaryInputObservation read(TransportCall<TransportResult<Task>> call, String expectedTaskId,
+            ClientTaskReducer reducer, GenerationReliability reliability, @Nullable Integer historyLimit,
+            @Nullable Integer timelineLimit) {
+        return single(call, reducer, reliability, result -> {
+            Task task = result.value();
+            if (!expectedTaskId.equals(task.id())) {
+                throw new A2AClientException("Task read returned task " + task.id() + " instead of "
+                        + expectedTaskId);
+            }
+            return new ObservationUpdate(task, reliability.reduceRead(reducer, result, historyLimit, timelineLimit));
+        });
+    }
+
+    /** Reduces the one result of a unary call into the single update of this observation. */
+    @FunctionalInterface
+    private interface SingleResultReducer<T> {
+        ObservationUpdate reduce(TransportResult<T> result) throws A2AClientException;
+    }
+
+    private static <T> OrdinaryInputObservation single(TransportCall<TransportResult<T>> call,
+            ClientTaskReducer reducer, GenerationReliability reliability, SingleResultReducer<T> singleResult) {
         OrdinaryInputObservation observation = new OrdinaryInputObservation(reducer, reliability, call::cancel);
         call.result().whenComplete((result, failure) -> {
             if (failure != null) {
@@ -91,13 +127,9 @@ final class OrdinaryInputObservation implements TaskObservation {
                 return;
             }
             try {
-                EventKind value = result.value();
-                if (!(value instanceof StreamingEventKind event)) {
-                    throw new A2AClientException("Unsupported input response event: " + value.getClass().getName());
-                }
-                TaskView view = reliability.reduceUnary(reducer, result);
+                ObservationUpdate update = singleResult.reduce(result);
                 observation.ready.complete(null);
-                observation.enqueue(new ObservationUpdate(event, view));
+                observation.enqueue(update);
                 observation.terminate(ObservationEnd.Kind.COMPLETED, null);
             } catch (Throwable decodeFailure) {
                 observation.terminate(ObservationEnd.Kind.FAILED, decodeFailure);

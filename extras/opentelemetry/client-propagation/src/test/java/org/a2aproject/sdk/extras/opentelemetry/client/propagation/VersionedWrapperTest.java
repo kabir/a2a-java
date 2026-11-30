@@ -6,7 +6,11 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.opentelemetry.api.OpenTelemetry;
@@ -40,6 +44,7 @@ import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.Task;
+import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskQueryParams;
 import org.a2aproject.sdk.spec.TaskState;
 import org.a2aproject.sdk.spec.TaskStatus;
@@ -200,6 +205,73 @@ class VersionedWrapperTest {
         assertEquals(1, frames.size());
         assertSame(skipped, frames.get(0));
         assertEquals(List.of(9L), frames.get(0).skippedTimelineGenerations());
+    }
+
+    @Test
+    void cursorObserveCurrentGenerationQueryAndDeliveryVersionPassThroughTheWrapperUnchanged() throws Exception {
+        VersionedClientTransport delegate = mock(VersionedClientTransport.class);
+        when(delegate.protocolVersion()).thenReturn("1.1");
+        when(delegate.capabilities()).thenReturn(Set.of(ClientFeature.ORDINARY));
+        ObserveTaskParams cursor = new ObserveTaskParams("task", 4L, "tenant");
+        TransportObservation observation = TransportObservation.create(SpiCallOptions.defaults(), () -> { });
+        observation.markReady();
+        when(delegate.observe(same(cursor), any(), any())).thenReturn(observation);
+        TaskQueryParams poll = TaskQueryParams.builder().id("task").currentGeneration(3L).timelineLength(2).build();
+        Task task = new Task("task", "ctx", new TaskStatus(TaskState.TASK_STATE_WORKING), null, null, null);
+        TransportCall<TransportResult<Task>> call = TransportCall.create(() -> { });
+        TransportResult<Task> envelope = new TransportResult<>(task, List.of(new TaskDecodeEvidence("task", List.of(), false)));
+        call.complete(envelope);
+        when(delegate.getTaskAsync(same(poll), any(), any())).thenReturn(call);
+        TaskPushNotificationConfig versioned = TaskPushNotificationConfig.builder().id("c").taskId("task")
+                .url("https://example.test/hook").protocolVersion("1.1").build();
+        when(delegate.createTaskPushNotificationConfiguration(same(versioned), any())).thenReturn(versioned);
+        when(delegate.getTaskDecoded(same(poll), any(ClientCallContext.class))).thenReturn(envelope);
+        VersionedClientTransport wrapped = new OpenTelemetryClientPropagatorTransport(delegate, OpenTelemetry.noop());
+
+        TransportObservation observed = wrapped.observe(cursor, SpiCallOptions.defaults(), null);
+        TransportResult<Task> polled = wrapped.getTaskAsync(poll, SpiCallOptions.defaults(), null)
+                .result().toCompletableFuture().join();
+        TransportResult<Task> decoded = wrapped.getTaskDecoded(poll, null);
+        TaskPushNotificationConfig stored = wrapped.createTaskPushNotificationConfiguration(versioned, null);
+
+        verify(delegate).observe(same(cursor), any(), any());
+        verify(delegate).getTaskAsync(same(poll), any(), any());
+        // the blocking long-poll path carries the same parameters, with a (non-null) propagated call context
+        verify(delegate).getTaskDecoded(same(poll), any(ClientCallContext.class));
+        assertSame(observation, observed);
+        assertSame(envelope, polled);
+        assertSame(envelope, decoded);
+        assertSame(versioned, stored);
+        assertEquals("1.1", stored.protocolVersion());
+    }
+
+    @Test
+    void failingOrUnmigratedDelegateIsNeverBypassedForTheNewParameters() {
+        VersionedClientTransport failing = mock(VersionedClientTransport.class);
+        when(failing.protocolVersion()).thenReturn("1.1");
+        when(failing.capabilities()).thenReturn(Set.of(ClientFeature.ORDINARY));
+        ObserveTaskParams cursor = new ObserveTaskParams("task", 4L, null);
+        TaskQueryParams poll = TaskQueryParams.builder().id("task").currentGeneration(3L).build();
+        UnsupportedOperationException unsupported = new UnsupportedOperationException("Cursor observation is not supported");
+        when(failing.observe(same(cursor), any(), any())).thenThrow(unsupported);
+        when(failing.getTaskAsync(same(poll), any(), any())).thenThrow(unsupported);
+        VersionedClientTransport wrappedFailing = new OpenTelemetryClientPropagatorTransport(failing, OpenTelemetry.noop());
+
+        assertSame(unsupported, assertThrows(UnsupportedOperationException.class,
+                () -> wrappedFailing.observe(cursor, SpiCallOptions.defaults(), null)));
+        assertSame(unsupported, assertThrows(UnsupportedOperationException.class,
+                () -> wrappedFailing.getTaskAsync(poll, SpiCallOptions.defaults(), null)));
+        verify(failing, times(1)).observe(same(cursor), any(), any());
+        verify(failing, times(1)).getTaskAsync(same(poll), any(), any());
+
+        // a plain legacy delegate cannot carry the parameters: fail clearly instead of dropping them
+        ClientTransport legacy = mock(ClientTransport.class);
+        VersionedClientTransport wrappedLegacy = new OpenTelemetryClientPropagatorTransport(legacy, OpenTelemetry.noop());
+        assertThrows(UnsupportedOperationException.class,
+                () -> wrappedLegacy.observe(cursor, SpiCallOptions.defaults(), null));
+        assertThrows(UnsupportedOperationException.class,
+                () -> wrappedLegacy.getTaskAsync(poll, SpiCallOptions.defaults(), null));
+        verifyNoInteractions(legacy);
     }
 
     @Test
