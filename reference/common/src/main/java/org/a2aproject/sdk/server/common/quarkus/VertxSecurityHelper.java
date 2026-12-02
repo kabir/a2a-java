@@ -15,6 +15,9 @@ import io.quarkus.vertx.http.runtime.security.ChallengeData;
 import io.quarkus.vertx.http.runtime.security.HttpAuthenticator;
 import io.vertx.core.Context;
 import io.vertx.ext.web.RoutingContext;
+import org.a2aproject.sdk.server.ServerCallContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * CDI helper for integrating Quarkus security with Vert.x Web routes.
@@ -67,6 +70,11 @@ import io.vertx.ext.web.RoutingContext;
  */
 @Singleton
 public final class VertxSecurityHelper {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(VertxSecurityHelper.class);
+
+    /** Routing-context key of the disconnect hook that {@link #watchDisconnect} installs. */
+    private static final String DISCONNECT_HOOK_KEY = VertxSecurityHelper.class.getName() + ".disconnectHook";
 
     @Inject
     Instance<HttpAuthenticator> httpAuthenticator;
@@ -195,7 +203,15 @@ public final class VertxSecurityHelper {
         };
 
         ctx.response().endHandler(v -> cleanup.run());
-        ctx.response().closeHandler(v -> cleanup.run());
+        // A response has one close handler, so a client disconnect is delivered to a watch registered with
+        // watchDisconnect from here, ahead of the cleanup. A failing hook must not skip the cleanup.
+        ctx.response().closeHandler(v -> {
+            try {
+                fireDisconnect(ctx);
+            } finally {
+                cleanup.run();
+            }
+        });
 
         try {
             if (!httpAuthenticator.isUnsatisfied()) {
@@ -253,6 +269,52 @@ public final class VertxSecurityHelper {
                 ctx.response()
                     .setStatusCode(status)
                     .end();
+            }
+        }
+    }
+
+    /**
+     * Routes a client disconnect of a non-streaming request to the call context's event-consumer cancel
+     * callback ({@link ServerCallContext#invokeEventConsumerCancelCallback()}), the way
+     * {@link SseResponseWriter} does for SSE. This releases a blocked GetTask long-poll waiter.
+     *
+     * <p>Register it before the handler call starts, on a request that runs through
+     * {@link #runInRequestContextDeferred}. The returned action disarms the watch and must run when the
+     * handler call ends, so a later close cannot reach a callback that belongs to a finished call.
+     * The hook runs at most once. A disconnect that happens before the watch is registered is not
+     * delivered; the waiter then ends at its own deadline.
+     *
+     * @param ctx the routing context of the request
+     * @param callContext the call context passed to the handler
+     * @return the action that removes the watch
+     */
+    public static Runnable watchDisconnect(RoutingContext ctx, ServerCallContext callContext) {
+        AtomicBoolean armed = new AtomicBoolean(true);
+        Runnable hook = () -> {
+            if (armed.compareAndSet(true, false)) {
+                callContext.invokeEventConsumerCancelCallback();
+            }
+        };
+        ctx.put(DISCONNECT_HOOK_KEY, hook);
+        return () -> {
+            armed.set(false);
+            ctx.remove(DISCONNECT_HOOK_KEY);
+        };
+    }
+
+    /**
+     * Runs the watch registered with {@link #watchDisconnect}, if any. Called by the response close
+     * handler; never throws.
+     *
+     * @param ctx the routing context of the request
+     */
+    public static void fireDisconnect(RoutingContext ctx) {
+        Object hook = ctx.get(DISCONNECT_HOOK_KEY);
+        if (hook instanceof Runnable runnable) {
+            try {
+                runnable.run();
+            } catch (RuntimeException e) {
+                LOGGER.warn("Client disconnect hook failed", e);
             }
         }
     }

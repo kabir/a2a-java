@@ -106,6 +106,23 @@ class ClientObservationCoreTest {
     // ---- C2: windows -----------------------------------------------------------------------------------------
 
     @Test
+    void longPollDeadlineExceedsTheServerDefaultMaximumWaitSoAFullWaitIsNotATimeout() throws Exception {
+        Fixture fixture = new Fixture("1.1", false);
+        Instant before = Instant.now();
+
+        TaskObservation poll = fixture.client.pollTask(
+                TaskQueryParams.builder().id(TASK).currentGeneration(4L).build(), null);
+        fixture.transport.completeNextPoll(snapshot(4));
+        end(poll);
+
+        // The server holds a poll for up to its maxWait (default 30 s) and then answers; the client must still be
+        // waiting. The default opening allowance (30 s) would expire exactly as the server answers.
+        Instant deadline = fixture.transport.pollOptions.get(0).openingDeadline();
+        assertTrue(deadline.isAfter(before.plusSeconds(30 + 20)),
+                () -> "long-poll deadline must leave a margin above the 30 s server maximum: " + deadline);
+    }
+
+    @Test
     void longPollRecordsZeroFiniteAndUnknownWindowsAndNeverClaimsLifetimeHistory() throws Exception {
         Fixture fixture = new Fixture("1.1", false);
         for (Integer[] limits : new Integer[][] {{0, 0}, {2, 3}, {null, null}}) {
@@ -641,6 +658,7 @@ class ClientObservationCoreTest {
         final List<ObserveTaskParams> observeParams = new CopyOnWriteArrayList<>();
         final List<ClientCallContext> observeContext = new CopyOnWriteArrayList<>();
         final List<TaskQueryParams> pollParams = new CopyOnWriteArrayList<>();
+        final List<SpiCallOptions> pollOptions = new CopyOnWriteArrayList<>();
         final List<ClientCallContext> pollContext = new CopyOnWriteArrayList<>();
         final List<TaskQueryParams> decodedParams = new CopyOnWriteArrayList<>();
         final List<ClientCallContext> decodedContext = new CopyOnWriteArrayList<>();
@@ -682,6 +700,7 @@ class ClientObservationCoreTest {
                 ClientCallContext context) {
             calls.add("getTaskAsync");
             pollParams.add(params);
+            pollOptions.add(options);
             if (context != null) {
                 pollContext.add(context);
             }

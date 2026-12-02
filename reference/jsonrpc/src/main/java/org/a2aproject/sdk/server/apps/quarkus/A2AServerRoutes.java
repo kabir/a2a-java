@@ -391,7 +391,13 @@ public class A2AServerRoutes {
             request = JSONRPCUtils.parseRequestBody(body, extractTenant(rc), context.getVersionPolicy().protocolVersion());
             context.getState().put(METHOD_NAME_KEY, request.getMethod());
             if (request instanceof NonStreamingJSONRPCRequest nonStreamingRequest) {
-                nonStreamingResponse = processNonStreamingRequest(nonStreamingRequest, context);
+                // A blocked unary call (a GetTask long-poll) is released when the client goes away.
+                Runnable endDisconnectWatch = VertxSecurityHelper.watchDisconnect(rc, context);
+                try {
+                    nonStreamingResponse = processNonStreamingRequest(nonStreamingRequest, context);
+                } finally {
+                    endDisconnectWatch.run();
+                }
             } else {
                 streaming = true;
                 streamingResponse = processStreamingRequest(request, context);
@@ -605,7 +611,7 @@ public class A2AServerRoutes {
             jsonRpcHandler.authorizeTaskAccess(req.getParams().id(), context,
                     TaskOperation.SUBSCRIBE_TO_TASK);
         } else if (request instanceof SendInputStreamingRequest req) {
-            rejectUnsupportedDeliveryVersion(req.getParams());
+            rejectUnsupportedDeliveryVersion(req.getParams(), context);
             String taskId = req.getParams().message() != null ? req.getParams().message().taskId()
                     : req.getParams().artifactUpdates().get(0).taskId();
             jsonRpcHandler.authorizeTaskAccess(taskId, context, TaskOperation.MESSAGE_SEND_STREAM);
@@ -632,8 +638,9 @@ public class A2AServerRoutes {
     }
 
     private static void rejectUnsupportedDeliveryVersion(
-            org.a2aproject.sdk.spec.SendInputParams params) throws UnsupportedOperationError {
-        if (params.configuration() != null && params.configuration().taskPushNotificationConfig() != null
+            org.a2aproject.sdk.spec.SendInputParams params, ServerCallContext context) throws UnsupportedOperationError {
+        if (context.getVersionPolicy() == ServerVersionPolicy.V1_0
+                && params.configuration() != null && params.configuration().taskPushNotificationConfig() != null
                 && params.configuration().taskPushNotificationConfig().protocolVersion() != null) {
             throw new UnsupportedOperationError();
         }

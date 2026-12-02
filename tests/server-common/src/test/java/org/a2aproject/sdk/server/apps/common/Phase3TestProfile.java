@@ -37,6 +37,10 @@ public class Phase3TestProfile implements QuarkusTestProfile {
         overrides.put("a2a.publication-recovery.interval.millis", "200");
         overrides.put("a2a.publication-recovery.read-deadline.millis", "1000");
         overrides.put("a2a.publication-recovery.gap-deadline.millis", "600");
+        // Long-poll bounds (P4-T06): a wait that times out ends inside a few seconds, well under the client deadline.
+        overrides.put("a2a.long-poll.max-wait.millis", "4000");
+        overrides.put("a2a.long-poll.recheck-interval.millis", "500");
+        overrides.put("a2a.long-poll.read-deadline.millis", "1000");
         // The webhook receiver is a loopback HTTP server owned by the scenarios (Phase3Webhook).
         overrides.put("a2a.push-notification.url.allow-private-network-targets", "true");
         overrides.put("a2a.push-notification.url.allowed-schemes", "http,https");

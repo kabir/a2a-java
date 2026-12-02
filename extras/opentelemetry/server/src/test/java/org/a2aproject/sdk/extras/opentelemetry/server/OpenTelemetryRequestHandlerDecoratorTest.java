@@ -47,6 +47,7 @@ import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
 import org.a2aproject.sdk.spec.A2AError;
 import org.a2aproject.sdk.spec.A2AMethods;
+import org.a2aproject.sdk.spec.Artifact;
 import org.a2aproject.sdk.spec.CancelTaskParams;
 import org.a2aproject.sdk.spec.DeleteTaskPushNotificationConfigParams;
 import org.a2aproject.sdk.spec.EventKind;
@@ -56,10 +57,13 @@ import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.Message;
+import org.a2aproject.sdk.spec.MessageSendConfiguration;
 import org.a2aproject.sdk.spec.MessageSendParams;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
+import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
+import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskIdParams;
 import org.a2aproject.sdk.spec.TaskNotFoundError;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
@@ -761,6 +765,111 @@ class OpenTelemetryRequestHandlerDecoratorTest {
             when(delegate.onObserveTask(params, context)).thenThrow(error);
 
             assertThrows(TaskNotFoundError.class, () -> decorator.onObserveTask(params, context));
+
+            verify(span).setAttribute(ERROR_TYPE, error.getMessage());
+            verify(span).setStatus(StatusCode.ERROR, error.getMessage());
+            verify(span).end();
+            verify(streamingHistogram).record(anyDouble(), any(Attributes.class));
+        }
+    }
+
+    /**
+     * Without these overrides a decorated server serves the companion input through the {@link RequestHandler}
+     * interface defaults, which reject guards, artifacts and delivery versions.
+     */
+    @Nested
+    class SendInputTests {
+        private SendInputParams guardedInput() {
+            Message message = Message.builder()
+                    .role(Message.Role.ROLE_USER)
+                    .parts(List.of(new TextPart("test message")))
+                    .messageId("msg-123")
+                    .contextId("ctx-1")
+                    .taskId("task-123")
+                    .build();
+            return SendInputParams.builder().message(message)
+                    .configuration(MessageSendConfiguration.builder().ifGenerationMatch(3L)
+                            .taskPushNotificationConfig(TaskPushNotificationConfig.builder()
+                                    .url("https://example.com/hook").protocolVersion("1.0").build()).build())
+                    .build();
+        }
+
+        @Test
+        void onSendInput_guardedInputReachesTheDelegateCompanionAndIsTraced() throws A2AError {
+            SendInputParams params = guardedInput();
+            EventKind result = Task.builder().id("task-123").contextId("ctx-1")
+                    .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).build();
+            when(delegate.onSendInput(params, context)).thenReturn(result);
+
+            EventKind actualResult = decorator.onSendInput(params, context);
+
+            assertEquals(result, actualResult);
+            verify(delegate).onSendInput(params, context);
+            verify(delegate, never()).onMessageSend(any(), any());
+            verify(tracer).spanBuilder(A2AMethods.SEND_MESSAGE_METHOD);
+            verify(spanBuilder).setAttribute(GENAI_REQUEST, params.toString());
+            verify(span).setAttribute(GENAI_RESPONSE, result.toString());
+            verify(span).setStatus(StatusCode.OK);
+            verify(span).end();
+        }
+
+        @Test
+        void onSendInput_artifactOnlyInputHasNoMessageAndIsTraced() throws A2AError {
+            SendInputParams params = SendInputParams.builder()
+                    .artifactUpdates(List.of(new TaskArtifactUpdateEvent("task-123", Artifact.builder()
+                            .artifactId("a1").parts(List.of(new TextPart("a1"))).build(), "ctx-1", false, true,
+                            null, 0)))
+                    .build();
+            EventKind result = Task.builder().id("task-123").contextId("ctx-1")
+                    .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).build();
+            when(delegate.onSendInput(params, context)).thenReturn(result);
+
+            assertEquals(result, decorator.onSendInput(params, context));
+
+            verify(delegate).onSendInput(params, context);
+            verify(span).setStatus(StatusCode.OK);
+            verify(span).end();
+        }
+
+        @Test
+        void onSendInput_withError_setsErrorStatus() throws A2AError {
+            SendInputParams params = guardedInput();
+            A2AError error = new InvalidRequestError("Invalid input");
+            when(delegate.onSendInput(params, context)).thenThrow(error);
+
+            assertThrows(InvalidRequestError.class, () -> decorator.onSendInput(params, context));
+
+            verify(span).setAttribute(ERROR_TYPE, error.getMessage());
+            verify(span).setStatus(StatusCode.ERROR, error.getMessage());
+            verify(span).end();
+        }
+
+        @Test
+        @SuppressWarnings("unchecked")
+        void onSendInputStream_guardedInputReachesTheDelegateCompanionAndWrapsThePublisher() throws A2AError {
+            SendInputParams params = guardedInput();
+            Flow.Publisher<StreamingEventKind> publisher = mock(Flow.Publisher.class);
+            when(delegate.onSendInputStream(params, context)).thenReturn(publisher);
+
+            Flow.Publisher<StreamingEventKind> actualResult = decorator.onSendInputStream(params, context);
+
+            assertNotNull(actualResult);
+            verify(delegate).onSendInputStream(params, context);
+            verify(delegate, never()).onMessageSendStream(any(), any());
+            verify(tracer).spanBuilder(A2AMethods.SEND_STREAMING_MESSAGE_METHOD);
+            verify(spanBuilder).setAttribute(GENAI_REQUEST, params.toString());
+            verify(span).setAttribute(GENAI_RESPONSE, "Stream publisher created");
+            verify(span).setStatus(StatusCode.OK);
+            verify(span).end();
+        }
+
+        @Test
+        void onSendInputStream_withError_setsErrorStatusAndRecordsTheDuration() throws A2AError {
+            SendInputParams params = guardedInput();
+            A2AError error = new InvalidRequestError("Stream error");
+            when(delegate.onSendInputStream(params, context)).thenThrow(error);
+
+            assertThrows(InvalidRequestError.class, () -> decorator.onSendInputStream(params, context));
 
             verify(span).setAttribute(ERROR_TYPE, error.getMessage());
             verify(span).setStatus(StatusCode.ERROR, error.getMessage());

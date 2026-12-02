@@ -15,6 +15,8 @@ import static org.a2aproject.sdk.util.Assert.checkNotNullParam;
 
 import com.google.protobuf.MessageOrBuilder;
 import java.io.IOException;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -22,6 +24,8 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -234,10 +238,17 @@ public class JSONRPCTransport implements VersionedClientTransport {
                     GET_TASK_METHOD, followRedirects, requestId).postAsyncResponse();
             requestFuture.set(future);
             if (cancellationRequested.get()) future.cancel();
-            future.response().whenComplete((response, failure) -> {
+            // The options' opening deadline bounds the whole read, a long-poll included (see SpiCallOptions.longPoll).
+            future.response().orTimeout(millisUntil(options.openingDeadline()), TimeUnit.MILLISECONDS)
+                    .whenComplete((response, failure) -> {
                 if (failure != null) {
                     Throwable cause = failure instanceof CompletionException && failure.getCause() != null
                             ? failure.getCause() : failure;
+                    if (cause instanceof TimeoutException) {
+                        future.cancel();
+                        call.fail(new A2AClientException("Task read exceeded its deadline", cause));
+                        return;
+                    }
                     call.fail(cause instanceof A2AClientException ? cause
                             : new A2AClientException("Failed to get decoded task: " + cause, cause));
                 } else if (response == null) {
@@ -715,6 +726,15 @@ public class JSONRPCTransport implements VersionedClientTransport {
         }
         // Safe cast: JSONRPCUtils.parseResponseBody returns the correct concrete type based on method
         return (T) value;
+    }
+
+    /** Milliseconds until the deadline, at least one; a deadline too far away to count never expires. */
+    private static long millisUntil(Instant deadline) {
+        try {
+            return Math.max(1, Duration.between(Instant.now(), deadline).toMillis());
+        } catch (ArithmeticException overflow) {
+            return Long.MAX_VALUE;
+        }
     }
 
     private String requestUrl(@Nullable String requestTenant) {

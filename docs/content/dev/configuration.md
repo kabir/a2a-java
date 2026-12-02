@@ -218,14 +218,22 @@ behavior shared with subscribe).
   10 seconds (`recheck-interval` plus `read-deadline` plus a 250 ms tick).
 - **Bounds.** `max-wait.millis` is the longest a call waits. `recheck-interval.millis` is the period of the authority read
   and `read-deadline.millis` is how long one read may take. `max-waiters` caps the concurrent waiters on a node. A request
-  over the cap fails with an `InternalError` instead of waiting.
+  over the cap fails with an `InternalError` instead of waiting. Capacity has no error code of its own: on JSON-RPC a full
+  registry answers `-32603` (`InternalError`), the same as a closed registry or an interrupted wait, and a client must not
+  treat it as a task failure.
 - **Threads.** A waiting call blocks its calling thread, so a transport must run it on a worker thread. The number of
   blocked threads is bounded by `max-waiters`.
 - **Authorization.** The caller is authorized before the wait, again after the waiter is registered, and again on every
   wake. A caller whose access is revoked during the wait gets the authorization error, not the task.
 - **Invalid values.** A non-numeric, non-positive or overflowing bound fails the request handler's initialization.
-- **Transports.** The request handler implements the long-poll. A transport only passes `currentGeneration` through once it
-  is wired to it; until then the transport rejects the parameter with `UnsupportedOperationError`.
+- **Disconnect.** On JSON-RPC the reference server ends the wait when the client closes the connection, so a cancelled
+  or abandoned poll releases its waiter at once instead of holding it until `max-wait.millis`. A disconnect that arrives
+  before the wait has registered is not seen, and that wait ends at its own maximum.
+- **JSON-RPC.** For a selected 1.1 caller the JSON-RPC binding passes `currentGeneration` to the request handler, and a
+  negative value is `InvalidParamsError`. For a selected 1.0 caller `currentGeneration` and `timelineLength` stay
+  `UnsupportedOperationError`. The Java client's `pollTask` sets a 90 second local limit (the server default maximum wait is
+  30 seconds), so a server whose `max-wait.millis` is above about 85 seconds ends the client's poll with a deadline failure.
+  The REST and gRPC bindings still reject the parameter with `UnsupportedOperationError`.
 
 ### Tuning Guidelines
 

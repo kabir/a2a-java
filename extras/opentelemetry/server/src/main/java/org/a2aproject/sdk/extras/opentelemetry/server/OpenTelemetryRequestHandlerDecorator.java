@@ -54,8 +54,10 @@ import org.a2aproject.sdk.spec.GetTaskPushNotificationConfigParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
+import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.MessageSendParams;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
+import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskIdParams;
@@ -257,37 +259,36 @@ public abstract class OpenTelemetryRequestHandlerDecorator implements RequestHan
 
     @Override
     public EventKind onMessageSend(MessageSendParams params, ServerCallContext context) throws A2AError {
+        return traceSend(params.message(), params::toString, context, () -> delegate.onMessageSend(params, context));
+    }
+
+    /** Without this override a 1.1 input would reach the interface default, which rejects guards, artifacts and versions. */
+    @Override
+    public EventKind onSendInput(SendInputParams params, ServerCallContext context) throws A2AError {
+        return traceSend(params.message(), params::toString, context, () -> delegate.onSendInput(params, context));
+    }
+
+    @FunctionalInterface
+    private interface SendCall {
+        EventKind call() throws A2AError;
+    }
+
+    private EventKind traceSend(@Nullable Message message, Supplier<String> request, ServerCallContext context,
+            SendCall call) throws A2AError {
         var spanBuilder = tracer.spanBuilder(A2AMethods.SEND_MESSAGE_METHOD)
                 .setSpanKind(SpanKind.SERVER)
                 .setAttribute(GENAI_OPERATION_NAME, A2AMethods.SEND_MESSAGE_METHOD);
 
-        if (params.message() != null) {
-            if (params.message().taskId() != null) {
-                spanBuilder.setAttribute(GENAI_TASK_ID, params.message().taskId());
-            }
-            if (params.message().contextId() != null) {
-                spanBuilder.setAttribute(GENAI_CONTEXT_ID, params.message().contextId());
-            }
-            if (params.message().messageId() != null) {
-                spanBuilder.setAttribute(GENAI_MESSAGE_ID, params.message().messageId());
-            }
-            if (params.message().role() != null) {
-                spanBuilder.setAttribute(GENAI_ROLE, params.message().role().name());
-            }
-            if (params.message().extensions() != null && !params.message().extensions().isEmpty()) {
-                spanBuilder.setAttribute(GENAI_EXTENSIONS, String.join(",", params.message().extensions()));
-            }
-            spanBuilder.setAttribute(GENAI_PARTS_NUMBER, params.message().parts().size());
-        }
+        setMessageAttributes(spanBuilder, message);
         if (extractRequest()) {
-            spanBuilder.setAttribute(GENAI_REQUEST, params.toString());
+            spanBuilder.setAttribute(GENAI_REQUEST, request.get());
         }
 
         applyTransportAttributes(spanBuilder, context);
         Span span = spanBuilder.startSpan();
 
         try (Scope scope = span.makeCurrent()) {
-            EventKind result = delegate.onMessageSend(params, context);
+            EventKind result = call.call();
 
             if (result != null && extractResponse()) {
                 span.setAttribute(GENAI_RESPONSE, result.toString());
@@ -306,30 +307,26 @@ public abstract class OpenTelemetryRequestHandlerDecorator implements RequestHan
 
     @Override
     public Flow.Publisher<StreamingEventKind> onMessageSendStream(MessageSendParams params, ServerCallContext context) throws A2AError {
+        return traceSendStream(params.message(), params::toString, context,
+                () -> delegate.onMessageSendStream(params, context));
+    }
+
+    /** See {@link #onSendInput}: the streaming companion must not fall back to the interface default either. */
+    @Override
+    public Flow.Publisher<StreamingEventKind> onSendInputStream(SendInputParams params, ServerCallContext context) throws A2AError {
+        return traceSendStream(params.message(), params::toString, context,
+                () -> delegate.onSendInputStream(params, context));
+    }
+
+    private Flow.Publisher<StreamingEventKind> traceSendStream(@Nullable Message message, Supplier<String> request,
+            ServerCallContext context, SubscriptionCall call) throws A2AError {
         var spanBuilder = tracer.spanBuilder(A2AMethods.SEND_STREAMING_MESSAGE_METHOD)
                 .setSpanKind(SpanKind.SERVER)
                 .setAttribute(GENAI_OPERATION_NAME, A2AMethods.SEND_STREAMING_MESSAGE_METHOD);
 
-        if (params.message() != null) {
-            if (params.message().taskId() != null) {
-                spanBuilder.setAttribute(GENAI_TASK_ID, params.message().taskId());
-            }
-            if (params.message().contextId() != null) {
-                spanBuilder.setAttribute(GENAI_CONTEXT_ID, params.message().contextId());
-            }
-            if (params.message().messageId() != null) {
-                spanBuilder.setAttribute(GENAI_MESSAGE_ID, params.message().messageId());
-            }
-            if (params.message().role() != null) {
-                spanBuilder.setAttribute(GENAI_ROLE, params.message().role().name());
-            }
-            if (params.message().extensions() != null && !params.message().extensions().isEmpty()) {
-                spanBuilder.setAttribute(GENAI_EXTENSIONS, String.join(",", params.message().extensions()));
-            }
-            spanBuilder.setAttribute(GENAI_PARTS_NUMBER, params.message().parts().size());
-        }
+        setMessageAttributes(spanBuilder, message);
         if (extractRequest()) {
-            spanBuilder.setAttribute(GENAI_REQUEST, params.toString());
+            spanBuilder.setAttribute(GENAI_REQUEST, request.get());
         }
 
         applyTransportAttributes(spanBuilder, context);
@@ -337,7 +334,7 @@ public abstract class OpenTelemetryRequestHandlerDecorator implements RequestHan
         long startNanos = System.nanoTime();
 
         try (Scope scope = span.makeCurrent()) {
-            Flow.Publisher<StreamingEventKind> result = delegate.onMessageSendStream(params, context);
+            Flow.Publisher<StreamingEventKind> result = call.call();
 
             if (extractResponse()) {
                 span.setAttribute(GENAI_RESPONSE, "Stream publisher created");
@@ -357,6 +354,28 @@ public abstract class OpenTelemetryRequestHandlerDecorator implements RequestHan
         } finally {
             span.end();
         }
+    }
+
+    private static void setMessageAttributes(SpanBuilder spanBuilder, @Nullable Message message) {
+        if (message == null) {
+            return;
+        }
+        if (message.taskId() != null) {
+            spanBuilder.setAttribute(GENAI_TASK_ID, message.taskId());
+        }
+        if (message.contextId() != null) {
+            spanBuilder.setAttribute(GENAI_CONTEXT_ID, message.contextId());
+        }
+        if (message.messageId() != null) {
+            spanBuilder.setAttribute(GENAI_MESSAGE_ID, message.messageId());
+        }
+        if (message.role() != null) {
+            spanBuilder.setAttribute(GENAI_ROLE, message.role().name());
+        }
+        if (message.extensions() != null && !message.extensions().isEmpty()) {
+            spanBuilder.setAttribute(GENAI_EXTENSIONS, String.join(",", message.extensions()));
+        }
+        spanBuilder.setAttribute(GENAI_PARTS_NUMBER, message.parts().size());
     }
 
     @Override

@@ -60,6 +60,7 @@ import org.a2aproject.sdk.server.multitenancy.TenantNotFoundException;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
 import org.a2aproject.sdk.server.util.CdiUtils;
 import org.a2aproject.sdk.server.util.async.Internal;
+import org.a2aproject.sdk.server.version.ServerVersionPolicy;
 import org.a2aproject.sdk.server.version.VersionedOutputProjector;
 import org.a2aproject.sdk.spec.A2AError;
 import org.a2aproject.sdk.spec.AgentCard;
@@ -292,7 +293,7 @@ public class JSONRPCHandler {
     public SendMessageResponse onSendInput(SendInputRequest request, ServerCallContext context) {
         try {
             SendInputParams params = request.getParams();
-            rejectDeliveryVersion(params.configuration());
+            rejectDeliveryVersion(params.configuration(), context);
             EffectiveAgentCard effective = preflight(params.tenant(), context, AgentCardOperation.none());
             Message message = params.message();
             if (message != null) {
@@ -373,7 +374,7 @@ public class JSONRPCHandler {
             SendInputStreamingRequest request, ServerCallContext context) {
         try {
             SendInputParams params = request.getParams();
-            rejectDeliveryVersion(params.configuration());
+            rejectDeliveryVersion(params.configuration(), context);
             EffectiveAgentCard effective = preflight(params.tenant(), context, STREAMING);
             Message message = params.message();
             if (message != null) {
@@ -590,10 +591,11 @@ public class JSONRPCHandler {
         try {
             EffectiveAgentCard effective = preflight(tenant, context, PUSH_NOTIFICATIONS);
             TaskPushNotificationConfig params = request.getParams();
-            rejectDeliveryVersion(params);
+            rejectDeliveryVersion(params, context);
             TaskPushNotificationConfig config =
                     requestHandler.onCreateTaskPushNotificationConfig(new TaskPushNotificationConfig(params.id(),
-                            params.taskId(), params.url(), params.token(), params.authentication(), effective.tenant()), context);
+                            params.taskId(), params.url(), params.token(), params.authentication(), effective.tenant(),
+                            params.protocolVersion()), context);
             return new CreateTaskPushNotificationConfigResponse(request.getId(),
                     VersionedOutputProjector.projectConfig(config, context.getVersionPolicy()));
         } catch (A2AError e) {
@@ -634,7 +636,7 @@ public class JSONRPCHandler {
             TaskQueryParams params = request.getParams();
             rejectUnsupportedQuery(params, context);
             Task task = requestHandler.onGetTask(new TaskQueryParams(params.id(), params.historyLength(),
-                    effective.tenant(), null, params.timelineLength()), context);
+                    effective.tenant(), params.currentGeneration(), params.timelineLength()), context);
             return new GetTaskResponse(request.getId(), task == null ? null
                     : VersionedOutputProjector.projectTask(task, context.getVersionPolicy()));
         } catch (A2AError e) {
@@ -942,9 +944,10 @@ public class JSONRPCHandler {
         return new SendInputParams(params.message(), params.artifactUpdates(), params.configuration(), params.metadata(), tenant);
     }
 
-    private static void rejectDeliveryVersion(@Nullable MessageSendConfiguration configuration)
-            throws UnsupportedOperationError {
-        if (configuration != null && configuration.taskPushNotificationConfig() != null
+    private static void rejectDeliveryVersion(@Nullable MessageSendConfiguration configuration,
+            ServerCallContext context) throws UnsupportedOperationError {
+        if (context.getVersionPolicy() == ServerVersionPolicy.V1_0
+                && configuration != null && configuration.taskPushNotificationConfig() != null
                 && configuration.taskPushNotificationConfig().protocolVersion() != null) {
             throw new UnsupportedOperationError();
         }
@@ -975,13 +978,14 @@ public class JSONRPCHandler {
         if (params.currentGeneration() != null && params.currentGeneration() < 0) {
             throw new InvalidParamsError("currentGeneration must be non-negative");
         }
-        if (params.currentGeneration() != null) {
+        if (params.currentGeneration() != null && context.getVersionPolicy() == ServerVersionPolicy.V1_0) {
             throw new UnsupportedOperationError();
         }
     }
 
-    private static void rejectDeliveryVersion(TaskPushNotificationConfig config) throws UnsupportedOperationError {
-        if (config.protocolVersion() != null) {
+    private static void rejectDeliveryVersion(TaskPushNotificationConfig config, ServerCallContext context)
+            throws UnsupportedOperationError {
+        if (context.getVersionPolicy() == ServerVersionPolicy.V1_0 && config.protocolVersion() != null) {
             throw new UnsupportedOperationError();
         }
     }

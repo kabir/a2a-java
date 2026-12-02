@@ -780,6 +780,10 @@ public class Client extends AbstractClient {
      * unchanged generation, which is not a reliability fault. A task whose generations this client found unreliable
      * is rejected locally before any I/O. Cancelling or closing detaches the owned call only; it never cancels the
      * task and never resends the request.
+     * <p>
+     * The call is bounded locally by {@link SpiCallOptions#DEFAULT_LONG_POLL_TIMEOUT} (90 seconds), not by the
+     * 30 second opening allowance: the server may hold the request for its whole maximum wait (default 30 seconds).
+     * A server configured with a longer maximum wait than this bound ends the poll with a deadline failure.
      *
      * @param params the read parameters, optionally with {@code currentGeneration}
      * @param context custom call context for request interceptors (optional)
@@ -798,7 +802,7 @@ public class Client extends AbstractClient {
         }
         final TransportCall<TransportResult<Task>> call;
         try {
-            call = versioned.getTaskAsync(params, SpiCallOptions.defaults(), context);
+            call = versioned.getTaskAsync(params, SpiCallOptions.longPoll(), context);
         } catch (UnsupportedOperationException unsupported) {
             throw new A2AClientException("Selected transport does not support observed task reads", unsupported);
         }

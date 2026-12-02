@@ -215,7 +215,42 @@ public class JSONRPCHandlerTest extends AbstractA2ARequestHandlerTest {
     }
 
     @Test
-    void selected11DeliveryVersionLongPollAndCursorStayRejectedBeforeCustomHandler() throws InterruptedException {
+    void selected11CurrentGenerationReachesCoreAndANegativeValueIsInvalidParams() {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        AgentCard card11 = AgentCard.builder(CARD)
+                .supportedInterfaces(List.of(new AgentInterface("JSONRPC", "http://localhost:9999", null, "1.1")))
+                .build();
+        JSONRPCHandler handler = new JSONRPCHandler(card11, customHandler, internalExecutor);
+        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.1");
+        Mockito.doReturn(MINIMAL_TASK).when(customHandler).onGetTask(Mockito.any(), Mockito.any());
+
+        GetTaskResponse longPoll = handler.onGetTask(new GetTaskRequest("2.0",
+                new TaskQueryParams("task-1", 2, null, 4L, 3)), context);
+        GetTaskResponse negative = handler.onGetTask(new GetTaskRequest("2.0",
+                new TaskQueryParams("task-1", null, null, -1L, null)), context);
+
+        assertNull(longPoll.getError());
+        Mockito.verify(customHandler).onGetTask(Mockito.eq(new TaskQueryParams("task-1", 2, null, 4L, 3)),
+                Mockito.any());
+        assertInstanceOf(InvalidParamsError.class, negative.getError());
+        Mockito.verify(customHandler, Mockito.times(1)).onGetTask(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    void selected10CurrentGenerationStaysRejectedBeforeCustomHandler() {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        JSONRPCHandler handler = new JSONRPCHandler(CARD, customHandler, internalExecutor);
+        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.0");
+
+        GetTaskResponse longPoll = handler.onGetTask(new GetTaskRequest("2.0",
+                new TaskQueryParams("task-1", null, null, 4L, null)), context);
+
+        assertInstanceOf(UnsupportedOperationError.class, longPoll.getError());
+        Mockito.verifyNoInteractions(customHandler);
+    }
+
+    @Test
+    void selected11DeliveryVersionReachesCoreForInputStreamingInputAndCreateConfig() throws InterruptedException {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
         AgentCard card11 = AgentCard.builder(CARD)
                 .supportedInterfaces(List.of(new AgentInterface("JSONRPC", "http://localhost:9999", null, "1.1")))
@@ -223,21 +258,78 @@ public class JSONRPCHandlerTest extends AbstractA2ARequestHandlerTest {
         JSONRPCHandler handler = new JSONRPCHandler(card11, customHandler, internalExecutor);
         ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.1");
         TaskPushNotificationConfig versioned = new TaskPushNotificationConfig(null, null, "https://example.com", null,
-                null, null, "1.0");
+                null, null, "1.1");
         SendInputParams delivery = SendInputParams.builder().message(MESSAGE)
                 .configuration(MessageSendConfiguration.builder().taskPushNotificationConfig(versioned).build()).build();
+        Mockito.doReturn(MINIMAL_TASK).when(customHandler).onSendInput(Mockito.any(), Mockito.any());
+        Mockito.doReturn(ZeroPublisher.fromItems(MINIMAL_TASK)).when(customHandler)
+                .onSendInputStream(Mockito.any(), Mockito.any());
+        TaskPushNotificationConfig createParams = new TaskPushNotificationConfig("cfg", "task-123",
+                "https://example.com", null, null, null, "1.1");
+        Mockito.doAnswer(invocation -> invocation.getArgument(0)).when(customHandler)
+                .onCreateTaskPushNotificationConfig(Mockito.any(), Mockito.any());
 
         SendMessageResponse unary = handler.onSendInput(new SendInputRequest("2.0", "input-2", delivery), context);
         List<SendStreamingMessageResponse> streamed = drainStream(handler.onSendInputStream(
                 new SendInputStreamingRequest("2.0", "stream-2", delivery), context));
-        GetTaskResponse longPoll = handler.onGetTask(new GetTaskRequest("2.0",
-                new TaskQueryParams("task-1", null, null, 4L, null)), context);
+        CreateTaskPushNotificationConfigResponse created = handler.setPushNotificationConfig(
+                new CreateTaskPushNotificationConfigRequest("2.0", "create-1", createParams), context);
+
+        assertNull(unary.getError());
+        assertNull(streamed.get(0).getError());
+        assertNull(created.getError());
+        Mockito.verify(customHandler).onSendInput(Mockito.argThat(p -> p.configuration() != null
+                && "1.1".equals(p.configuration().taskPushNotificationConfig().protocolVersion())), Mockito.any());
+        Mockito.verify(customHandler).onSendInputStream(Mockito.argThat(p -> p.configuration() != null
+                && "1.1".equals(p.configuration().taskPushNotificationConfig().protocolVersion())), Mockito.any());
+        // The explicit version must reach the core unchanged (the handler used to rebuild the config without it).
+        Mockito.verify(customHandler).onCreateTaskPushNotificationConfig(
+                Mockito.argThat(c -> "1.1".equals(c.protocolVersion())), Mockito.any());
+        assertEquals("1.1", created.getResult().protocolVersion());
+    }
+
+    @Test
+    void selected10DeliveryVersionStaysRejectedForInputStreamingInputCreateConfigAndSend() throws InterruptedException {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        JSONRPCHandler handler = new JSONRPCHandler(CARD, customHandler, internalExecutor);
+        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.0");
+        TaskPushNotificationConfig versioned = new TaskPushNotificationConfig(null, null, "https://example.com", null,
+                null, null, "1.0");
+        MessageSendConfiguration configuration = MessageSendConfiguration.builder()
+                .taskPushNotificationConfig(versioned).build();
+        SendInputParams delivery = SendInputParams.builder().message(MESSAGE).configuration(configuration).build();
+        MessageSendParams send = new MessageSendParams(MESSAGE, configuration, null, null);
+
+        SendMessageResponse input = handler.onSendInput(new SendInputRequest("2.0", "input-2", delivery), context);
+        List<SendStreamingMessageResponse> streamedInput = drainStream(handler.onSendInputStream(
+                new SendInputStreamingRequest("2.0", "stream-2", delivery), context));
+        SendMessageResponse unary = handler.onMessageSend(new SendMessageRequest("2.0", send), context);
+        List<SendStreamingMessageResponse> streamed = drainStream(handler.onMessageSendStream(
+                new SendStreamingMessageRequest("2.0", send), context));
+        CreateTaskPushNotificationConfigResponse created = handler.setPushNotificationConfig(
+                new CreateTaskPushNotificationConfigRequest("2.0", "create-1", new TaskPushNotificationConfig(
+                        "cfg", "task-123", "https://example.com", null, null, null, "1.0")), context);
+
+        assertInstanceOf(UnsupportedOperationError.class, input.getError());
+        assertInstanceOf(UnsupportedOperationError.class, streamedInput.get(0).getError());
+        assertInstanceOf(UnsupportedOperationError.class, unary.getError());
+        assertInstanceOf(UnsupportedOperationError.class, streamed.get(0).getError());
+        assertInstanceOf(UnsupportedOperationError.class, created.getError());
+        Mockito.verifyNoInteractions(customHandler);
+    }
+
+    @Test
+    void selected11CursorStaysRejectedBeforeCustomHandler() throws InterruptedException {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        AgentCard card11 = AgentCard.builder(CARD)
+                .supportedInterfaces(List.of(new AgentInterface("JSONRPC", "http://localhost:9999", null, "1.1")))
+                .build();
+        JSONRPCHandler handler = new JSONRPCHandler(card11, customHandler, internalExecutor);
+        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.1");
+
         List<SendStreamingMessageResponse> cursor = drainStream(handler.onObserveTask(
                 new ObserveTaskRequest("2.0", "observe-1", new ObserveTaskParams("task-1", 3L, null)), context));
 
-        assertInstanceOf(UnsupportedOperationError.class, unary.getError());
-        assertInstanceOf(UnsupportedOperationError.class, streamed.get(0).getError());
-        assertInstanceOf(UnsupportedOperationError.class, longPoll.getError());
         assertInstanceOf(UnsupportedOperationError.class, cursor.get(0).getError());
         Mockito.verifyNoInteractions(customHandler);
     }
