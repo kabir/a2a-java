@@ -114,7 +114,25 @@ class Phase2BoundaryTest {
     }
 
     @Test
-    void selected11StreamingDeliveryVersionIsRejectedBeforeRouteAuthorization() throws Exception {
+    void selected11StreamingDeliveryVersionIsAuthorizedAndForwardedToTheCompanion() throws Exception {
+        String body = """
+                {"jsonrpc":"2.0","id":"r1","method":"%s","params":{"message":{"messageId":"m1","taskId":"task-1","contextId":"c1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"taskPushNotificationConfig":{"url":"https://example.com","protocolVersion":"1.0"}}}}
+                """.formatted(SEND_STREAMING_MESSAGE_METHOD);
+        when(handler.onSendInputStream(any(SendInputStreamingRequest.class), any(ServerCallContext.class)))
+                .thenReturn(mutiny.zero.ZeroPublisher.fromItems());
+
+        routes.invokeJSONRPCHandler(body, routingContext);
+
+        verify(handler).authorizeTaskAccess(eq("task-1"), any(ServerCallContext.class), any());
+        var captor = org.mockito.ArgumentCaptor.forClass(SendInputStreamingRequest.class);
+        verify(handler).onSendInputStream(captor.capture(), any(ServerCallContext.class));
+        assertEquals("1.0", captor.getValue().getParams().configuration().taskPushNotificationConfig().protocolVersion());
+    }
+
+    @Test
+    void explicit10StreamingDeliveryVersionIsRejectedBeforeRouteAuthorization() throws Exception {
+        when(contextFactories.get()).thenReturn(rc -> new ServerCallContext(UnauthenticatedUser.INSTANCE,
+                new HashMap<>(), Set.of(), "1.0"));
         String body = """
                 {"jsonrpc":"2.0","id":"r1","method":"%s","params":{"message":{"messageId":"m1","taskId":"task-1","contextId":"c1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"taskPushNotificationConfig":{"url":"https://example.com","protocolVersion":"1.0"}}}}
                 """.formatted(SEND_STREAMING_MESSAGE_METHOD);

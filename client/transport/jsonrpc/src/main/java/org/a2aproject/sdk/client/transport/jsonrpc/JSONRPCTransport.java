@@ -348,8 +348,7 @@ public class JSONRPCTransport implements VersionedClientTransport {
     }
 
     /**
-     * Starts the no-cursor ordinary subscription as a decoded observation. A cursor is rejected before any request
-     * because cursor replay is not implemented; a selected 1.0 transport keeps its callback-only subscription.
+     * Starts task observation as a decoded observation for protocol version 1.1, forwarding an optional cursor.
      */
     @Override
     public TransportObservation observe(ObserveTaskParams request, SpiCallOptions options,
@@ -359,11 +358,7 @@ public class JSONRPCTransport implements VersionedClientTransport {
         if (!"1.1".equals(protocolVersion)) {
             throw new UnsupportedOperationException("Task observation requires protocol version 1.1");
         }
-        if (request.lastSeenGeneration() != null) {
-            throw new UnsupportedOperationException("Cursor observation is not supported");
-        }
-        TaskIdParams subscription = new TaskIdParams(request.id(), request.tenant());
-        return startObservation(SUBSCRIBE_TO_TASK_METHOD, () -> ProtoUtils.ToProto.subscribeToTaskRequest(subscription),
+        return startObservation(SUBSCRIBE_TO_TASK_METHOD, () -> ProtoUtils.ToProto.subscribeToTaskRequest(request),
                 request.tenant(), options, context, "task observation");
     }
 

@@ -54,6 +54,7 @@ import org.a2aproject.sdk.jsonrpc.common.wrappers.SubscribeToTaskRequest;
 import org.a2aproject.sdk.server.FixedInstance;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.TestInstances;
+import org.a2aproject.sdk.server.auth.TaskOperation;
 import org.a2aproject.sdk.server.auth.UnauthenticatedUser;
 import org.a2aproject.sdk.server.events.EventConsumer;
 import org.a2aproject.sdk.server.multitenancy.AgentCardRouter;
@@ -319,7 +320,7 @@ public class JSONRPCHandlerTest extends AbstractA2ARequestHandlerTest {
     }
 
     @Test
-    void selected11CursorStaysRejectedBeforeCustomHandler() throws InterruptedException {
+    void selected11CursorReachesCustomHandlerAndNegativeIsRejected() throws InterruptedException {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
         AgentCard card11 = AgentCard.builder(CARD)
                 .supportedInterfaces(List.of(new AgentInterface("JSONRPC", "http://localhost:9999", null, "1.1")))
@@ -327,11 +328,96 @@ public class JSONRPCHandlerTest extends AbstractA2ARequestHandlerTest {
         JSONRPCHandler handler = new JSONRPCHandler(card11, customHandler, internalExecutor);
         ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.1");
 
+        Task task = Task.builder(MINIMAL_TASK)
+                .id("task-1")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
+                .generation(4L)
+                .build();
+        Mockito.doReturn(ZeroPublisher.fromItems(task))
+                .when(customHandler).onObserveTask(Mockito.any(), Mockito.any());
+
+        List<SendStreamingMessageResponse> cursor = drainStream(handler.onObserveTask(
+                new ObserveTaskRequest("2.0", "observe-1", new ObserveTaskParams("task-1", 3L, null)), context));
+
+        assertNull(cursor.get(0).getError());
+        Mockito.verify(customHandler).onObserveTask(
+                Mockito.eq(new ObserveTaskParams("task-1", 3L, null)), Mockito.eq(context));
+
+        List<SendStreamingMessageResponse> negative = drainStream(handler.onObserveTask(
+                new ObserveTaskRequest("2.0", "observe-2", new ObserveTaskParams("task-1", -1L, null)), context));
+        assertInstanceOf(InvalidParamsError.class, negative.get(0).getError());
+        Mockito.verify(customHandler, Mockito.times(1)).onObserveTask(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    void selected10CursorIsRejectedBeforeCustomHandler() throws InterruptedException {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        JSONRPCHandler handler = new JSONRPCHandler(CARD, customHandler, internalExecutor);
+        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.0");
+
+        List<SendStreamingMessageResponse> cursor = drainStream(handler.onObserveTask(
+                new ObserveTaskRequest("2.0", "observe-1", new ObserveTaskParams("task-1", 3L, null)), context));
+
+        assertInstanceOf(UnsupportedOperationError.class, cursor.get(0).getError());
+
+        List<SendStreamingMessageResponse> negative = drainStream(handler.onObserveTask(
+                new ObserveTaskRequest("2.0", "observe-2", new ObserveTaskParams("task-1", -1L, null)), context));
+
+        assertInstanceOf(UnsupportedOperationError.class, negative.get(0).getError(),
+                "a selected 1.0 caller providing any cursor is unsupported, not invalid");
+        Mockito.verifyNoInteractions(customHandler);
+    }
+
+    @Test
+    void selected03PolicyCursorIsRejectedBeforeCustomHandler() throws InterruptedException {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        JSONRPCHandler handler = new JSONRPCHandler(CARD, customHandler, internalExecutor);
+        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "0.3");
+
         List<SendStreamingMessageResponse> cursor = drainStream(handler.onObserveTask(
                 new ObserveTaskRequest("2.0", "observe-1", new ObserveTaskParams("task-1", 3L, null)), context));
 
         assertInstanceOf(UnsupportedOperationError.class, cursor.get(0).getError());
         Mockito.verifyNoInteractions(customHandler);
+    }
+
+    /**
+     * The handler returns an {@code A2AError} thrown by the core as the first stream frame and does not call the core
+     * after a failed authorization. The error types mirror {@code DefaultRequestHandler}: an unauthorized caller
+     * is told the task does not exist, an unknown task is {@code TaskNotFoundError} and a terminal task is
+     * {@code UnsupportedOperationError}. The real core behaviour is covered by the public scenarios.
+     */
+    @Test
+    void observeTaskReturnsCoreErrorsAsTheFirstStreamFrame() throws InterruptedException {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        AgentCard card11 = AgentCard.builder(CARD)
+                .supportedInterfaces(List.of(new AgentInterface("JSONRPC", "http://localhost:9999", null, "1.1")))
+                .build();
+        JSONRPCHandler handler = new JSONRPCHandler(card11, customHandler, internalExecutor);
+        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.1");
+
+        // Unauthorized: the core hides existence
+        Mockito.doThrow(new TaskNotFoundError())
+                .when(customHandler).authorizeTaskAccess(Mockito.eq("unauth-task"), Mockito.any(), Mockito.eq(TaskOperation.SUBSCRIBE_TO_TASK));
+        List<SendStreamingMessageResponse> unauth = drainStream(handler.onObserveTask(
+                new ObserveTaskRequest("2.0", "observe-unauth", new ObserveTaskParams("unauth-task", 3L, null)), context));
+        assertInstanceOf(TaskNotFoundError.class, unauth.get(0).getError());
+        Mockito.verify(customHandler, Mockito.never()).onObserveTask(
+                Mockito.eq(new ObserveTaskParams("unauth-task", 3L, null)), Mockito.any());
+
+        // Unknown
+        Mockito.doThrow(new TaskNotFoundError())
+                .when(customHandler).onObserveTask(Mockito.eq(new ObserveTaskParams("unknown-task", 3L, null)), Mockito.any());
+        List<SendStreamingMessageResponse> unknown = drainStream(handler.onObserveTask(
+                new ObserveTaskRequest("2.0", "observe-unknown", new ObserveTaskParams("unknown-task", 3L, null)), context));
+        assertInstanceOf(TaskNotFoundError.class, unknown.get(0).getError());
+
+        // Terminal task
+        Mockito.doThrow(new UnsupportedOperationError(null, "Cannot subscribe to terminal task", null))
+                .when(customHandler).onObserveTask(Mockito.eq(new ObserveTaskParams("terminal-task", 3L, null)), Mockito.any());
+        List<SendStreamingMessageResponse> terminal = drainStream(handler.onObserveTask(
+                new ObserveTaskRequest("2.0", "observe-terminal", new ObserveTaskParams("terminal-task", 3L, null)), context));
+        assertInstanceOf(UnsupportedOperationError.class, terminal.get(0).getError());
     }
 
     @Test

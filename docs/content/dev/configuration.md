@@ -187,8 +187,16 @@ The committed event log retains recently committed task events so that a gap in 
 by replaying them, and so that an observation that supplies a cursor can resume after it instead of starting from a
 snapshot. It is **on by default**; `a2a.committed-event-log.enabled=false` turns it off, and any value other than `true` or
 `false` fails the request handler's initialization. With the log off, a gap is closed at the existing bounded deadline and a cursor
-observation starts from the current snapshot. No transport passes a cursor yet, so until the cursor API ships (P4-T07)
-only gap recovery uses the log.
+observation starts from the current snapshot.
+
+For the JSON-RPC transport binding, the `SubscribeToTask` request (the Java client's `Client.observeTask`) accepts an optional `lastSeenGeneration` cursor for protocol version 1.1 callers. The cursor rules for JSON-RPC are:
+- A negative cursor is rejected as `InvalidParamsError`.
+- A caller that selected protocol version 1.0 must not pass a cursor, whatever its value: the request is rejected with `UnsupportedOperationError`. The 0.3 contract has no cursor field.
+- When the cursor is retained in the node's local committed event log, observation resumes replay strictly after the cursor without an initial opening `Task` snapshot, followed by live events.
+- When the cursor is expired, unknown, above the current generation, or on a node without that retained batch, observation falls back to an initial full `Task` snapshot at the current stored generation.
+- Subscribing to an already-terminal task is rejected with `UnsupportedOperationError`.
+
+The REST and gRPC transport bindings do not yet accept the cursor in the Java client; they follow in a later task.
 
 The log is node-local, in memory and bounded: it is not shared with other nodes and is empty after a restart. It keeps at
 most 128 events and 2 MiB per task, 64 MiB in total and 1024 tasks, drops events after 10 minutes, and forgets a task when

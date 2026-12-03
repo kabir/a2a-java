@@ -503,7 +503,12 @@ public class JSONRPCHandler {
         ObserveTaskParams params = request.getParams();
         try {
             if (params.lastSeenGeneration() != null) {
-                throw new UnsupportedOperationError();
+                if (context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
+                    throw new UnsupportedOperationError();
+                }
+                if (params.lastSeenGeneration() < 0) {
+                    throw new InvalidParamsError("lastSeenGeneration must be non-negative");
+                }
             }
             EffectiveAgentCard effective = preflight(params.tenant(), context, STREAMING);
             requestHandler.authorizeTaskAccess(params.id(), context, TaskOperation.SUBSCRIBE_TO_TASK);

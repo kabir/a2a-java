@@ -190,13 +190,23 @@ class Phase3ClientGenerationTest {
     }
 
     @Test
-    void observeWithCursorIsRejectedBeforeAnyRequest() throws Exception {
+    void observeWithCursorSendsTheCursorIncludingZero() throws Exception {
         JSONRPCTransport selected = new JSONRPCTransport(serverUrl(), "1.1");
-        assertThrows(UnsupportedOperationException.class, () -> selected.observe(
-                new ObserveTaskParams("task-cursor", 4L, null), SpiCallOptions.defaults(), null));
-        assertThrows(UnsupportedOperationException.class, () -> selected.observe(
-                new ObserveTaskParams("task-cursor", 0L, null), SpiCallOptions.defaults(), null));
-        assertEquals(0, requests.size());
+        for (long cursor : new long[] {4L, 0L}) {
+            requests.clear();
+            heldOpen = new CountDownLatch(1);
+            TransportObservation observation = selected.observe(
+                    new ObserveTaskParams("task-cursor", cursor, null), SpiCallOptions.defaults(), null);
+            assertTrue(heldOpen.await(5, TimeUnit.SECONDS), "the peer must have opened the stream for cursor " + cursor);
+            assertEquals(1, requests.size(), "exactly one request for cursor " + cursor);
+            JsonObject sent = requests.get(0);
+            assertEquals("SubscribeToTask", sent.get("method").getAsString());
+            assertTrue(sent.getAsJsonObject("params").has("lastSeenGeneration"),
+                    "the cursor must be on the wire, a zero cursor included: " + sent);
+            assertEquals(Long.toString(cursor), sent.getAsJsonObject("params").get("lastSeenGeneration").getAsString());
+            observation.cancel();
+            observation.completion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
         selected.close();
     }
 

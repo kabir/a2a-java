@@ -65,6 +65,7 @@ import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTaskPushNotificationConfig
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResponse;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
+import org.a2aproject.sdk.jsonrpc.common.wrappers.ObserveTaskRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendMessageRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendMessageResponse;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendStreamingMessageRequest;
@@ -385,6 +386,40 @@ public class A2AServerRoutesTest {
         // Assert
         verify(mockJsonRpcHandler).onSubscribeToTask(any(SubscribeToTaskRequest.class),
                 contextCaptor.capture());
+        ServerCallContext capturedContext = contextCaptor.getValue();
+        assertNotNull(capturedContext);
+        assertEquals(SUBSCRIBE_TO_TASK_METHOD, capturedContext.getState().get(METHOD_NAME_KEY));
+    }
+
+    @Test
+    public void testObserveTask_MethodNameInContextAndCursorInRequest() {
+        String jsonRpcRequest = """
+            {
+             "jsonrpc": "2.0",
+             "id": "cd4c76de-d54c-436c-8b9f-4c2703648d64",
+             "method": "SubscribeToTask",
+             "params": {
+              "id": "de38c76d-d54c-436c-8b9f-4c2703648d64",
+              "lastSeenGeneration": 5
+             }
+            }""";
+        when(mockRequestBody.asString()).thenReturn(jsonRpcRequest);
+        when(mockRequest.getHeader(A2AHeaders.A2A_VERSION)).thenReturn("1.1");
+
+        @SuppressWarnings("unchecked")
+        Flow.Publisher<SendStreamingMessageResponse> mockPublisher = mock(Flow.Publisher.class);
+        when(mockJsonRpcHandler.onObserveTask(any(ObserveTaskRequest.class), any(ServerCallContext.class)))
+                .thenReturn(mockPublisher);
+
+        ArgumentCaptor<ObserveTaskRequest> requestCaptor = ArgumentCaptor.forClass(ObserveTaskRequest.class);
+        ArgumentCaptor<ServerCallContext> contextCaptor = ArgumentCaptor.forClass(ServerCallContext.class);
+
+        routes.invokeJSONRPCHandler(jsonRpcRequest, mockRoutingContext);
+
+        verify(mockJsonRpcHandler).onObserveTask(requestCaptor.capture(), contextCaptor.capture());
+        ObserveTaskRequest capturedRequest = requestCaptor.getValue();
+        assertEquals("de38c76d-d54c-436c-8b9f-4c2703648d64", capturedRequest.getParams().id());
+        assertEquals(5L, capturedRequest.getParams().lastSeenGeneration());
         ServerCallContext capturedContext = contextCaptor.getValue();
         assertNotNull(capturedContext);
         assertEquals(SUBSCRIBE_TO_TASK_METHOD, capturedContext.getState().get(METHOD_NAME_KEY));
