@@ -240,7 +240,15 @@ behavior shared with subscribe).
 - **Threads.** A waiting call blocks its calling thread, so a transport must run it on a worker thread. The number of
   blocked threads is bounded by `max-waiters`. The gRPC reference server runs a `GetTask` that carries `currentGeneration` on
   the Quarkus worker pool, not on the bounded executor that also runs agent executions; the read keeps the CDI request
-  context of the call, so identity and `@RequestScoped` beans are available as on any other call.
+  context of the call, so identity and `@RequestScoped` beans are available as on any other call. Those worker threads are
+  shared with the REST and JSON-RPC blocking routes, so size `max-waiters` with the other blocking work in mind. A waiting
+  call holds one worker thread for up to `max-wait.millis`, and only registered waiters count against `max-waiters`;
+  reads that are queued for a worker and have not registered yet are not counted. If the worker pool is smaller than
+  `max-waiters` (the default is 1024), long polls can occupy every worker and starve the other blocking routes, so keep
+  `max-waiters` well below the size of the worker pool (the Quarkus `quarkus.thread-pool.*` properties).
+- **Programmatic setup.** The `a2a.committed-event-log.enabled` and `a2a.long-poll.*` properties are read when the handler
+  is created by CDI. A `DefaultRequestHandler` built directly with its builder uses the defaults (log on, default
+  limits) unless the builder's `committedEventLog(...)` and `longPoll(...)` are called.
 - **Authorization.** The caller is authorized before the wait, again after the waiter is registered, and again on every
   wake. A caller whose access is revoked during the wait gets the authorization error, not the task.
 - **Invalid values.** A non-numeric, non-positive or overflowing bound fails the request handler's initialization.
@@ -254,9 +262,18 @@ behavior shared with subscribe).
   `UnsupportedOperationError`. The Java client's `pollTask` sets a 90 second local limit (the server default maximum wait is
   30 seconds), so a server whose `max-wait.millis` is above about 85 seconds ends the client's poll with a deadline failure.
   The JSON-RPC, REST and gRPC client transports all enforce that limit on a poll and cancel the call when it expires.
+  `Client.getTask` with `currentGeneration` uses the blocking read, which has no local deadline on REST and gRPC.
 - **Delivery version.** An explicit webhook delivery version in a send, streaming send or create-configuration request
   (JSON-RPC and REST `protocolVersion`, gRPC `protocol_version`) is accepted for a selected 1.1 caller and rejected with
-  `UnsupportedOperationError` for a selected 1.0 caller on every binding.
+  `UnsupportedOperationError` for a selected 1.0 caller on every binding. The version is stored once per configuration
+  (an existing configuration keeps it and rejects a conflicting explicit one with `InvalidParamsError`; a configuration
+  without version metadata is `1.0`). Without an explicit version, a configuration takes the version of the request that
+  creates it, and **a request without an `A2A-Version` header counts as 0.3**, so a client that sends no header (a gRPC
+  client without that metadata, or a REST or JSON-RPC client that omits the header) is delivered 0.3 webhooks, which need
+  the compat-0.3 module on the server's classpath. Send `A2A-Version` or set `protocolVersion` to keep 1.0 or choose 1.1.
+  A custom `PushNotificationConfigStore` must implement the two-argument
+  `setInfo(config, protocolVersion)` to persist a version other than 1.0; a store that implements only the one-argument
+  method keeps working but never persists, and so never delivers in, a non-1.0 version.
 
 ### Tuning Guidelines
 

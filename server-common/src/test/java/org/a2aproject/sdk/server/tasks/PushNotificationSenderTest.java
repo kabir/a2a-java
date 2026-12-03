@@ -190,8 +190,26 @@ public class PushNotificationSenderTest {
         configStore.setInfo(createSamplePushConfig(taskId, "http://notify.me/abort-recovery", "abort-config", null));
         CountDownLatch executorOccupied = new CountDownLatch(1);
         CountDownLatch releaseExecutor = new CountDownLatch(1);
+        AtomicBoolean executorReleased = new AtomicBoolean();
+        // After the occupant is released its pool thread needs a moment to park on the hand-off queue; a plain
+        // SynchronousQueue.offer fails in that window and the pool (correctly) rejects. Once released, wait for the
+        // worker to take the task instead of racing it.
+        java.util.concurrent.SynchronousQueue<Runnable> handoff = new java.util.concurrent.SynchronousQueue<>() {
+            @Override
+            public boolean offer(Runnable task) {
+                if (!executorReleased.get()) {
+                    return super.offer(task);
+                }
+                try {
+                    return super.offer(task, 5, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        };
         java.util.concurrent.ThreadPoolExecutor configuredExecutor = new java.util.concurrent.ThreadPoolExecutor(
-                1, 1, 0, TimeUnit.MILLISECONDS, new java.util.concurrent.SynchronousQueue<>());
+                1, 1, 0, TimeUnit.MILLISECONDS, handoff);
         configuredExecutor.execute(() -> {
             executorOccupied.countDown();
             try {
@@ -207,6 +225,7 @@ public class PushNotificationSenderTest {
                 assertFalse(sender.sendOrderedBatch(batch, Long.MAX_VALUE, System::nanoTime)
                         .toCompletableFuture().get(5, TimeUnit.SECONDS));
             }
+            executorReleased.set(true);
             releaseExecutor.countDown();
             assertTrue(sender.sendOrderedBatch(batch, Long.MAX_VALUE, System::nanoTime)
                     .toCompletableFuture().get(5, TimeUnit.SECONDS));

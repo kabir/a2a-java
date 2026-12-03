@@ -1,5 +1,6 @@
 package org.a2aproject.sdk.tests.multiversion.grpc;
 
+import java.security.Principal;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Flow;
@@ -11,6 +12,7 @@ import jakarta.enterprise.inject.Any;
 import jakarta.inject.Inject;
 
 import io.quarkus.arc.Arc;
+import io.quarkus.security.identity.SecurityIdentity;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
 import org.a2aproject.sdk.spec.A2AError;
@@ -22,7 +24,8 @@ import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskQueryParams;
 
 /**
- * Test probe: records whether the CDI request context is active when {@code onGetTask} runs. It is the same place an
+ * Test probe: records whether the CDI request context is active when {@code onGetTask} runs, and again, with the
+ * request-scoped identity's principal, when it returns (so after a long-poll wait). It is the same place an
  * OpenTelemetry or deployer decorator sees the context, and it changes nothing else. A decorator does not forward the
  * interface's default methods, so the input and observe boundaries are forwarded here explicitly.
  */
@@ -32,6 +35,9 @@ public abstract class RequestContextProbeDecorator implements RequestHandler {
 
     static final List<Boolean> GET_TASK_CONTEXT_ACTIVE = new CopyOnWriteArrayList<>();
 
+    /** One entry per {@code onGetTask} return: {@code active:<principal>} or {@code inactive}. */
+    static final List<String> GET_TASK_AFTER = new CopyOnWriteArrayList<>();
+
     @Inject
     @Delegate
     @Any
@@ -40,7 +46,23 @@ public abstract class RequestContextProbeDecorator implements RequestHandler {
     @Override
     public Task onGetTask(TaskQueryParams params, ServerCallContext context) throws A2AError {
         GET_TASK_CONTEXT_ACTIVE.add(Arc.container().requestContext().isActive());
-        return delegate.onGetTask(params, context);
+        try {
+            return delegate.onGetTask(params, context);
+        } finally {
+            GET_TASK_AFTER.add(describeContext());
+        }
+    }
+
+    private static String describeContext() {
+        if (!Arc.container().requestContext().isActive()) {
+            return "inactive";
+        }
+        try {
+            Principal principal = Arc.container().instance(SecurityIdentity.class).get().getPrincipal();
+            return "active:" + (principal == null ? "anonymous" : principal.getName());
+        } catch (RuntimeException e) {
+            return "active:identity-unreadable " + e;
+        }
     }
 
     @Override

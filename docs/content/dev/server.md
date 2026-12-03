@@ -238,6 +238,16 @@ Serve multiple tenants from a single server with per-tenant `AgentExecutor` and 
 
 Add distributed tracing to your server with the [OpenTelemetry extras module](extra/opentelemetry). It decorates the request handler to create spans for every A2A protocol method, with automatic error tracking and optional request/response extraction.
 
+## A2A 1.1 Long-Poll and Cursor Replay
+
+For selected 1.1 callers `GetTask` accepts `currentGeneration` (it waits for a newer generation, then returns the task) and `SubscribeToTask` accepts a `lastSeenGeneration` cursor (it resumes after that generation when the node still holds it). Both work on JSON-RPC, REST and gRPC, on the `AtomicTaskStore`-based default wiring, with the bounds and the node-local, in-memory event log described in [Configuration](configuration#committed-event-log). Selected 1.0 callers get `UnsupportedOperationError` for both parameters. The 0.3 contract has neither field. On JSON-RPC, REST and gRPC the shared handlers reject `currentGeneration` and the delivery version of a create-configuration request for every policy other than 1.1. The cursor is rejected for every policy other than 1.1 on JSON-RPC and REST, and for 1.0 on gRPC (the shared gRPC service refuses a 0.3 call earlier when interface registrations exist). The delivery version inside a send request is rejected for a selected 1.0 caller only.
+
+A configuration created by a request without an `A2A-Version` header is delivered as 0.3 (see [Configuration](configuration#gettask-long-poll), "Delivery version"). A gRPC client that sends no version metadata is affected as well.
+
+The gRPC long-poll runs on the Quarkus worker pool shared with the REST and JSON-RPC blocking routes. Keep `a2a.long-poll.max-waiters` well below that pool's size, because a waiting call holds a worker thread for up to `a2a.long-poll.max-wait.millis`.
+
+A custom `RequestHandler` gets the safe behavior without work: the default `onObserveTask` rejects a cursor and otherwise forwards to `onSubscribeToTask`. A custom `PushNotificationConfigStore` must implement the two-argument `setInfo(config, protocolVersion)` to keep a non-1.0 webhook delivery version. See [Configuration](configuration#gettask-long-poll).
+
 ## A2A 1.1 Topology Validation
 
 A2A 1.1 is served and advertised only when the task store, queue manager and webhook wiring form a consistent task

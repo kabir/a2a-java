@@ -470,6 +470,42 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
         Mockito.verify(observer, Mockito.never()).onCompleted();
     }
 
+    /**
+     * P4-T09 (T08 review carry-over): the executor refuses the long-poll read. The call fails with the transport's own
+     * internal error, the handler is never reached, and the disconnect watch is disarmed, so a later client cancel does
+     * not call back into a read that never started.
+     */
+    @Test
+    void anExecutorThatRejectsTheLongPollReadFailsTheCallAndDisarmsTheDisconnectWatch() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<Runnable> cancelHandler =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        ServerCallStreamObserver<Task> observer = cancellableObserver(cancelHandler);
+        java.util.concurrent.atomic.AtomicReference<ServerCallContext> callContext =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        java.util.concurrent.Executor rejecting = command -> {
+            throw new java.util.concurrent.RejectedExecutionException("saturated");
+        };
+        GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1", rejecting, callContext);
+
+        withVersion("1.1", () -> handler.getTask(GetTaskRequest.newBuilder()
+                .setId(MINIMAL_TASK.id()).setCurrentGeneration(1).build(), observer));
+
+        ArgumentCaptor<Throwable> error = ArgumentCaptor.forClass(Throwable.class);
+        Mockito.verify(observer).onError(error.capture());
+        com.google.rpc.Status status = io.grpc.protobuf.StatusProto.fromThrowable(error.getValue());
+        assertEquals(Status.Code.INTERNAL.value(), status.getCode(), status.toString());
+        assertEquals("Internal error", status.getMessage(), "the rejection detail must not reach the client");
+        Mockito.verify(observer, Mockito.never()).onNext(Mockito.any());
+        Mockito.verify(observer, Mockito.never()).onCompleted();
+        Mockito.verifyNoInteractions(customHandler);
+
+        AtomicInteger callbackRuns = new AtomicInteger();
+        callContext.get().setEventConsumerCancelCallback(callbackRuns::incrementAndGet);
+        cancelHandler.get().run();
+        assertEquals(0, callbackRuns.get(), "the watch is disarmed after the executor refused the read");
+    }
+
     @Test
     void getTaskWithoutCurrentGenerationStaysOnTheCallerThread() throws Exception {
         java.util.concurrent.atomic.AtomicReference<Thread> serviceThread =
@@ -2606,14 +2642,25 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
 
     private GrpcHandler handlerWithVersion(AgentCard card, RequestHandler customHandler,
             @org.jspecify.annotations.Nullable String version) {
-        return new TestGrpcHandler(card, customHandler, internalExecutor) {
+        return handlerWithVersion(card, customHandler, version, internalExecutor, null);
+    }
+
+    /** As above, with the executor of the handler and an optional sink for the call context of each call. */
+    private GrpcHandler handlerWithVersion(AgentCard card, RequestHandler customHandler,
+            @org.jspecify.annotations.Nullable String version, java.util.concurrent.Executor executor,
+            java.util.concurrent.atomic.AtomicReference<ServerCallContext> createdContext) {
+        return new TestGrpcHandler(card, customHandler, executor) {
             @Override
             protected CallContextFactory getCallContextFactory() {
                 return new CallContextFactory() {
                     @Override
                     public <V> ServerCallContext create(StreamObserver<V> observer) {
-                        return new ServerCallContext(UnauthenticatedUser.INSTANCE,
+                        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE,
                                 Map.of("grpc_response_observer", observer), Set.of(), version);
+                        if (createdContext != null) {
+                            createdContext.set(context);
+                        }
+                        return context;
                     }
                 };
             }

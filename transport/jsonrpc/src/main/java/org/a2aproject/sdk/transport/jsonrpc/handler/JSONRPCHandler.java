@@ -983,14 +983,14 @@ public class JSONRPCHandler {
         if (params.currentGeneration() != null && params.currentGeneration() < 0) {
             throw new InvalidParamsError("currentGeneration must be non-negative");
         }
-        if (params.currentGeneration() != null && context.getVersionPolicy() == ServerVersionPolicy.V1_0) {
+        if (params.currentGeneration() != null && context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
             throw new UnsupportedOperationError();
         }
     }
 
     private static void rejectDeliveryVersion(TaskPushNotificationConfig config, ServerCallContext context)
             throws UnsupportedOperationError {
-        if (context.getVersionPolicy() == ServerVersionPolicy.V1_0 && config.protocolVersion() != null) {
+        if (config.protocolVersion() != null && context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
             throw new UnsupportedOperationError();
         }
     }

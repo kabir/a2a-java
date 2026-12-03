@@ -39,7 +39,7 @@ public abstract class Phase4ScenarioSupport extends Phase3ScenarioSupport {
      * private field with no accessor, and production code is not changed for a test hook, so the field is read
      * through the CDI client proxy.
      */
-    protected static int waitersOf(Object requestHandler) {
+    public static int waitersOf(Object requestHandler) {
         try {
             Object target = requestHandler instanceof ClientProxy ? ClientProxy.unwrap(requestHandler) : requestHandler;
             Class<?> type = target.getClass();

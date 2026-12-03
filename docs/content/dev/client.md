@@ -125,6 +125,25 @@ Selected 1.1 also accepts `timelineLength` on task queries. A selected 1.0 serve
 Task task = client.getTask(new TaskQueryParams("task-1234", null, null, null, 50));
 ```
 
+### Long-polling a task and resuming an observation (selected 1.1)
+
+A selected 1.1 client can wait for a newer task state with `currentGeneration`, and resume an observation after the last generation it saw with `lastSeenGeneration`:
+
+```java
+// Wait until the task's generation is above 7, the task is final, or the server's maximum wait passes.
+TaskQueryParams query = TaskQueryParams.builder().id("task-1234").currentGeneration(7L).build();
+TaskObservation poll = client.pollTask(query, null);       // cancellable, bounded by a 90 second local limit
+Task latest = client.getTask(query);                       // blocking form, no local deadline on REST and gRPC
+
+// Resume a stream after generation 7. The first frame may be a snapshot if the server cannot replay.
+TaskObservation stream = client.observeTask(new ObserveTaskParams("task-1234", 7L, null), null);
+```
+
+- `pollTask` returns one `Task` and then completes. Hitting the server's maximum wait returns the unchanged task, which is not an error; call again with the generation you now hold. Cancelling the observation detaches the local call only; it never cancels the task.
+- The local limit of `pollTask` is 90 seconds (`SpiCallOptions.DEFAULT_LONG_POLL_TIMEOUT`), above the default server wait of 30 seconds. A server configured with `a2a.long-poll.max-wait.millis` above about 85 seconds ends the poll with a deadline failure on the client. `Client.getTask` with `currentGeneration` uses the blocking read, which has no local deadline on the REST and gRPC transports; prefer `pollTask`.
+- A server that is at its waiter capacity (`a2a.long-poll.max-waiters`) fails the poll with an `InternalError`. It is not a task failure: retry later or read without `currentGeneration`.
+- `observeTask` needs streaming on both sides. The server replays strictly after the cursor only if its node-local, in-memory committed event log still holds that range; otherwise (expired, unknown, above the current generation, other node, restart) the stream starts with the current snapshot. A terminal task is rejected.
+- `currentGeneration` and `lastSeenGeneration` are rejected locally for a selected 1.0 client (the 0.3 compatibility client has neither field), and the client never falls back to an established call that would silently drop them. A custom `VersionedClientTransport` must override `getTaskAsync`/`getTaskDecoded` and `observe` to carry them; see its Javadoc.
 
 ## Push Notifications
 

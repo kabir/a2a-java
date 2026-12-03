@@ -382,6 +382,31 @@ public class JSONRPCHandlerTest extends AbstractA2ARequestHandlerTest {
     }
 
     /**
+     * P4-T09 (developer decision on review F3): the JSON-RPC guard matches REST and gRPC. {@code currentGeneration} and a
+     * create-configuration delivery version are a selected 1.1 option, so every other policy, including a 0.3 policy
+     * that reaches this handler without an interface registration, is rejected before the custom handler.
+     */
+    @Test
+    void selected03PolicyCurrentGenerationAndCreateConfigDeliveryVersionAreRejectedBeforeCustomHandler() {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        AgentCard card03 = AgentCard.builder(CARD)
+                .supportedInterfaces(List.of(new AgentInterface("JSONRPC", "http://localhost:9999", null, "0.3")))
+                .build();
+        JSONRPCHandler handler = new JSONRPCHandler(card03, customHandler, internalExecutor);
+        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "0.3");
+
+        GetTaskResponse longPoll = handler.onGetTask(new GetTaskRequest("2.0",
+                new TaskQueryParams("task-1", null, null, 4L, null)), context);
+        CreateTaskPushNotificationConfigResponse created = handler.setPushNotificationConfig(
+                new CreateTaskPushNotificationConfigRequest("2.0", "create-1", new TaskPushNotificationConfig(
+                        "cfg", "task-123", "https://example.com", null, null, null, "1.1")), context);
+
+        assertInstanceOf(UnsupportedOperationError.class, longPoll.getError());
+        assertInstanceOf(UnsupportedOperationError.class, created.getError());
+        Mockito.verifyNoInteractions(customHandler);
+    }
+
+    /**
      * The handler returns an {@code A2AError} thrown by the core as the first stream frame and does not call the core
      * after a failed authorization. The error types mirror {@code DefaultRequestHandler}: an unauthorized caller
      * is told the task does not exist, an unknown task is {@code TaskNotFoundError} and a terminal task is
