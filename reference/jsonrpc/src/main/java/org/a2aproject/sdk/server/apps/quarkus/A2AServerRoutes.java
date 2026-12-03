@@ -618,23 +618,19 @@ public class A2AServerRoutes {
         } else if (request instanceof ObserveTaskRequest req) {
             jsonRpcHandler.authorizeTaskAccess(req.getParams().id(), context, TaskOperation.SUBSCRIBE_TO_TASK);
         }
-        try {
-            Flow.Publisher<? extends A2AResponse<?>> publisher;
-            if (request instanceof SendStreamingMessageRequest req) {
-                publisher = jsonRpcHandler.onMessageSendStream(req, context);
-            } else if (request instanceof SubscribeToTaskRequest req) {
-                publisher = jsonRpcHandler.onSubscribeToTask(req, context);
-            } else if (request instanceof SendInputStreamingRequest req) {
-                publisher = jsonRpcHandler.onSendInputStream(req, context);
-            } else if (request instanceof ObserveTaskRequest req) {
-                publisher = jsonRpcHandler.onObserveTask(req, context);
-            } else {
-                return Multi.createFrom().item(generateErrorResponse(request, new UnsupportedOperationError()));
-            }
-            return Multi.createFrom().publisher(publisher);
-        } catch (A2AError error) {
-            return Multi.createFrom().item(generateErrorResponse(request, error));
+        Flow.Publisher<? extends A2AResponse<?>> publisher;
+        if (request instanceof SendStreamingMessageRequest req) {
+            publisher = jsonRpcHandler.onMessageSendStream(req, context);
+        } else if (request instanceof SubscribeToTaskRequest req) {
+            publisher = jsonRpcHandler.onSubscribeToTask(req, context);
+        } else if (request instanceof SendInputStreamingRequest req) {
+            publisher = jsonRpcHandler.onSendInputStream(req, context);
+        } else if (request instanceof ObserveTaskRequest req) {
+            publisher = jsonRpcHandler.onObserveTask(req, context);
+        } else {
+            return Multi.createFrom().item(generateErrorResponse(request, new UnsupportedOperationError()));
         }
+        return Multi.createFrom().publisher(publisher);
     }
 
     private static void rejectUnsupportedDeliveryVersion(

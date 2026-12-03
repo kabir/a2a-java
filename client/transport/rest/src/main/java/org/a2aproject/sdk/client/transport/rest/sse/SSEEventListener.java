@@ -1,5 +1,6 @@
 package org.a2aproject.sdk.client.transport.rest.sse;
 
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.Future;
 import java.nio.charset.StandardCharsets;
 import java.util.function.Consumer;
@@ -50,6 +51,11 @@ public class SSEEventListener extends AbstractSSEEventListener {
     public void onComplete() {
         LOGGER.fine("SSEEventListener.onComplete() called - signaling successful stream completion");
         completeObservation();
+    }
+
+    /** Signals cancellation by the transport. */
+    public void onCancel() {
+        signalTerminal(new CancellationException("REST transport closed"));
     }
 
     @Override

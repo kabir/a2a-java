@@ -151,7 +151,7 @@ class ProtocolVersionTest {
             ClientTransport transport = new JSONRPCTransport(http, card(List.of(descriptor)), descriptor, null);
             for (Consumer<ClientCallContext> operation : operations(transport)) {
                 assertThrows(A2AClientException.class, () -> operation.accept(null));
-                assertEquals("http://localhost/selected-tenant", emittedUrl);
+                assertEquals("http://localhost:80/selected-tenant", emittedUrl);
             }
         }
     }
@@ -161,7 +161,7 @@ class ProtocolVersionTest {
         AgentInterface descriptor = new AgentInterface("JSONRPC", "http://localhost", "selected-tenant", "1.1");
         ClientTransport transport = new JSONRPCTransport(http, card(List.of(descriptor)), descriptor, null);
         assertThrows(A2AClientException.class, () -> transport.listTasks(ListTasksParams.builder().tenant("request-tenant").build(), null));
-        assertEquals("http://localhost/request-tenant", emittedUrl);
+        assertEquals("http://localhost:80/request-tenant", emittedUrl);
     }
 
     @Test
@@ -169,7 +169,7 @@ class ProtocolVersionTest {
         AgentInterface descriptor = new AgentInterface("JSONRPC", "http://localhost/", null, "1.0");
         ClientTransport transport = new JSONRPCTransport(http, card(List.of(descriptor)), descriptor, null);
         assertThrows(A2AClientException.class, () -> transport.listTasks(ListTasksParams.builder().tenant("request-tenant").build(), null));
-        assertEquals("http://localhost/", emittedUrl);
+        assertEquals("http://localhost:80", emittedUrl);
         assertEquals(List.of("1.0"), versionHeaders());
     }
 

@@ -83,6 +83,9 @@ public class HelloWorldClient {
 
             // Create error handler for streaming errors
             Consumer<Throwable> streamingErrorHandler = (error) -> {
+                if (error == null) {
+                    return; // null means the stream completed normally
+                }
                 System.err.println("Streaming error occurred: " + error.getMessage());
                 error.printStackTrace();
                 messageResponse.completeExceptionally(error);

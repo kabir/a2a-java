@@ -21,9 +21,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,10 +32,13 @@ import java.util.function.Consumer;
 import org.a2aproject.sdk.client.http.A2AHttpClient;
 import org.a2aproject.sdk.client.http.A2AHttpClientConfiguration;
 import org.a2aproject.sdk.client.http.A2AHttpClientFactory;
+import org.a2aproject.sdk.client.http.A2AHttpClientFactory.ClientSelection;
 import org.a2aproject.sdk.client.http.A2AHttpResponse;
+import org.a2aproject.sdk.client.http.HttpStreamLifecycle;
 import org.a2aproject.sdk.client.transport.jsonrpc.sse.SSEEventListener;
 import org.a2aproject.sdk.client.transport.spi.ClientFeature;
 import org.a2aproject.sdk.client.transport.spi.ClientProtocolVersion;
+import org.a2aproject.sdk.client.transport.spi.HttpTransportSecurity;
 import org.a2aproject.sdk.client.transport.spi.SpiCallOptions;
 import org.a2aproject.sdk.client.transport.spi.TransportCall;
 import org.a2aproject.sdk.client.transport.spi.TransportObservation;
@@ -45,6 +48,7 @@ import org.a2aproject.sdk.client.transport.spi.VersionedClientTransport;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallInterceptor;
 import org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders;
+import org.a2aproject.sdk.common.A2AHeaders;
 import org.a2aproject.sdk.grpc.utils.DecodedEvent;
 import org.a2aproject.sdk.grpc.utils.DecodedTask;
 import org.a2aproject.sdk.grpc.utils.DecodedTaskList;
@@ -89,10 +93,11 @@ import org.a2aproject.sdk.spec.util.Utils;
 import org.a2aproject.sdk.util.InterceptorPayloads;
 import org.jspecify.annotations.Nullable;
 
-public class JSONRPCTransport implements VersionedClientTransport {
+public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable {
 
     private final String protocolVersion;
     private final A2AHttpClient httpClient;
+    private final HttpStreamLifecycle httpLifecycle;
     private final AgentInterface agentInterface;
     private final @Nullable List<ClientCallInterceptor> interceptors;
     private final @Nullable AgentCard agentCard;
@@ -125,11 +130,20 @@ public class JSONRPCTransport implements VersionedClientTransport {
     public JSONRPCTransport(@Nullable A2AHttpClient httpClient, @Nullable AgentCard agentCard,
                             AgentInterface agentInterface, @Nullable List<ClientCallInterceptor> interceptors,
                             boolean followRedirects) {
+        this(httpClient, agentCard, agentInterface, interceptors, followRedirects, A2AHttpClientConfiguration.DEFAULT);
+    }
+
+    JSONRPCTransport(@Nullable A2AHttpClient httpClient, @Nullable AgentCard agentCard,
+            AgentInterface agentInterface, @Nullable List<ClientCallInterceptor> interceptors,
+            boolean followRedirects, A2AHttpClientConfiguration configuration) {
         this.protocolVersion = ClientProtocolVersion.validate(agentInterface.protocolVersion());
-        this.httpClient = httpClient == null ? A2AHttpClientFactory.create(A2AHttpClientConfiguration.DEFAULT) : httpClient;
+        this.agentInterface = HttpTransportSecurity.normalizeJsonRpcEndpoint(agentInterface);
+        var selected = httpClient == null ? A2AHttpClientFactory.createWithOwnership(configuration)
+                : new ClientSelection(httpClient, false);
+        this.httpClient = selected.client();
+        this.httpLifecycle = new HttpStreamLifecycle(selected);
         this.agentCard = agentCard;
-        this.agentInterface = agentInterface;
-        this.interceptors = interceptors;
+        this.interceptors = interceptors == null ? null : List.copyOf(interceptors);
         this.followRedirects = followRedirects;
     }
 
@@ -188,6 +202,7 @@ public class JSONRPCTransport implements VersionedClientTransport {
                     });
             ref.set(streamFuture);
             sseEventListener.bindFuture(streamFuture);
+            httpLifecycle.track(streamFuture, () -> sseEventListener.closeStream(streamFuture));
         } catch (IOException e) {
             throw new A2AClientException("Failed to send streaming message request: " + e, e);
         } catch (InterruptedException e) {
@@ -613,6 +628,7 @@ public class JSONRPCTransport implements VersionedClientTransport {
                     });
             ref.set(streamFuture);
             sseEventListener.bindFuture(streamFuture);
+            httpLifecycle.track(streamFuture, () -> sseEventListener.closeStream(streamFuture));
         } catch (IOException e) {
             throw new A2AClientException("Failed to send task resubscription request: " + e, e);
         } catch (InterruptedException e) {
@@ -640,11 +656,17 @@ public class JSONRPCTransport implements VersionedClientTransport {
         }
     }
 
+    /**
+     * Closes active streams, reporting normal completion to their terminal handlers before
+     * cancelling the HTTP requests. This preserves the JSON-RPC shutdown behavior; REST
+     * transports instead report cancellation to their handlers.
+     */
     @Override
     public void close() {
         for (TransportObservation observation : activeInputObservations) {
             observation.cancel();
         }
+        httpLifecycle.close();
     }
 
     private PayloadAndHeaders applyInterceptors(String methodName, Object payload,

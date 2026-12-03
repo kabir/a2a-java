@@ -54,6 +54,92 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(15)
 class GrpcTransportTest {
 
+    @Test
+    void interceptorReplacementReachesGrpcServer() throws Exception {
+        var interceptor = new org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallInterceptor() {
+            @Override
+            public org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders intercept(String method, Object payload,
+                    java.util.Map<String, String> headers, AgentCard card,
+                    org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
+                var request = (GetTaskPushNotificationConfigRequest) payload;
+                return new org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders(
+                        request.toBuilder().setTaskId("changed").build(), headers);
+            }
+        };
+        var transport = new GrpcTransport(channel(), CARD, null, List.of(interceptor));
+        transport.getTaskPushNotificationConfiguration(new GetTaskPushNotificationConfigParams(TASK_ID, "config"), null);
+        assertEquals("changed", receivedRequest.get().getTaskId());
+    }
+
+    @Test
+    void interceptorBuilderIsSupportedAndNullPayloadIsRejected() throws Exception {
+        for (boolean useNull : List.of(false, true)) {
+            var interceptor = new org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallInterceptor() {
+                @Override
+                public org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders intercept(String method, Object payload,
+                        java.util.Map<String, String> headers, AgentCard card,
+                        org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
+                    var request = (GetTaskPushNotificationConfigRequest) payload;
+                    return new org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders(
+                            useNull ? null : request.toBuilder().setTaskId("builder"), headers);
+                }
+            };
+            var transport = new GrpcTransport(channel(), CARD, null, List.of(interceptor));
+            if (useNull) {
+                org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () ->
+                        transport.getTaskPushNotificationConfiguration(new GetTaskPushNotificationConfigParams(TASK_ID, "config"), null));
+            } else {
+                transport.getTaskPushNotificationConfiguration(new GetTaskPushNotificationConfigParams(TASK_ID, "config"), null);
+                assertEquals("builder", receivedRequest.get().getTaskId());
+            }
+        }
+    }
+
+    @Test
+    void interceptorRejectsPayloadOfWrongType() {
+        var interceptor = new org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallInterceptor() {
+            @Override
+            public org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders intercept(String method, Object payload,
+                    java.util.Map<String, String> headers, AgentCard card,
+                    org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
+                return new org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders("wrong", headers);
+            }
+        };
+        var transport = new GrpcTransport(channel(), CARD, null, List.of(interceptor));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () ->
+                transport.getTaskPushNotificationConfiguration(new GetTaskPushNotificationConfigParams(TASK_ID, "config"), null));
+        org.junit.jupiter.api.Assertions.assertNull(receivedRequest.get());
+    }
+
+    @Test
+    void streamUsesInterceptorPayloadAndHeaders() throws Exception {
+        for (boolean useNull : List.of(false, true)) {
+            var interceptor = new org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallInterceptor() {
+                @Override
+                public org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders intercept(String method, Object payload,
+                        java.util.Map<String, String> headers, AgentCard card,
+                        org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
+                    var request = (org.a2aproject.sdk.grpc.SubscribeToTaskRequest) payload;
+                    var updated = new java.util.HashMap<>(headers);
+                    updated.put("x-test", "header-value");
+                    return new org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders(
+                            useNull ? null : request.toBuilder().setId("changed").setTenant("new-tenant").build(), updated);
+                }
+            };
+            var transport = new GrpcTransport(channel(), CARD, "default-tenant", List.of(interceptor));
+            if (useNull) {
+                org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () ->
+                        transport.subscribeToTask(new org.a2aproject.sdk.spec.TaskIdParams(TASK_ID), event -> {}, error -> {}, null));
+            } else {
+                transport.subscribeToTask(new org.a2aproject.sdk.spec.TaskIdParams(TASK_ID), event -> {}, error -> {}, null);
+                assertTrue(subscriptionArrived.await(5, TimeUnit.SECONDS));
+                assertEquals("changed", receivedSubscription.get().getId());
+                assertEquals("new-tenant", receivedSubscription.get().getTenant());
+                assertEquals("header-value", receivedHeader.get());
+            }
+        }
+    }
+
     private static final String TASK_ID = "task-1";
     private static final String CALLBACK_URL = "https://example.com/callback";
     private static final AgentCard TEMPLATE_CARD = AgentCard.builder()
@@ -72,6 +158,9 @@ class GrpcTransportTest {
     private final AtomicReference<Metadata> receivedMetadata = new AtomicReference<>();
     private final AtomicReference<org.a2aproject.sdk.grpc.TaskPushNotificationConfig> receivedCreateRequest =
             new AtomicReference<>();
+    private final AtomicReference<org.a2aproject.sdk.grpc.SubscribeToTaskRequest> receivedSubscription = new AtomicReference<>();
+    private final AtomicReference<String> receivedHeader = new AtomicReference<>();
+    private final CountDownLatch subscriptionArrived = new CountDownLatch(1);
     private Server server;
     private AgentCard CARD;
     private final List<GrpcTransport> providerTransports = new ArrayList<>();
@@ -83,6 +172,13 @@ class GrpcTransportTest {
         server = NettyServerBuilder.forPort(0)
                 .directExecutor()
                 .addService(ServerInterceptors.intercept(new A2AServiceGrpc.A2AServiceImplBase() {
+                    @Override
+                    public void subscribeToTask(org.a2aproject.sdk.grpc.SubscribeToTaskRequest request,
+                            StreamObserver<org.a2aproject.sdk.grpc.StreamResponse> responseObserver) {
+                        receivedSubscription.set(request);
+                        subscriptionArrived.countDown();
+                        responseObserver.onCompleted();
+                    }
                     @Override
                     public void getTaskPushNotificationConfig(GetTaskPushNotificationConfigRequest request,
                             StreamObserver<org.a2aproject.sdk.grpc.TaskPushNotificationConfig> responseObserver) {
@@ -110,6 +206,7 @@ class GrpcTransportTest {
                     public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
                             Metadata headers, ServerCallHandler<ReqT, RespT> next) {
                         receivedMetadata.set(headers);
+                        receivedHeader.set(headers.get(Metadata.Key.of("x-test", Metadata.ASCII_STRING_MARSHALLER)));
                         requestArrived.countDown();
                         return next.startCall(call, headers);
                     }

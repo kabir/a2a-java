@@ -9,13 +9,16 @@ import java.util.function.Consumer;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonParseException;
 
+import org.a2aproject.sdk.client.http.A2AHttpClientConfiguration;
+import org.a2aproject.sdk.client.http.A2AHttpClientFactory.ClientSelection;
+import org.a2aproject.sdk.client.http.HttpEndpoint;
+import org.a2aproject.sdk.client.http.HttpStreamLifecycle;
 import org.a2aproject.sdk.compat03.json.JsonProcessingException_v0_3;
 import org.a2aproject.sdk.compat03.json.JsonUtil_v0_3;
 
 import org.a2aproject.sdk.client.http.A2AHttpClient;
 import org.a2aproject.sdk.client.http.A2AHttpClientFactory;
 import org.a2aproject.sdk.client.http.A2AHttpResponse;
-import org.a2aproject.sdk.client.http.ServerSentEvent;
 import org.a2aproject.sdk.compat03.client.http.A2ACardResolver_v0_3;
 import org.a2aproject.sdk.compat03.client.transport.spi.interceptors.ClientCallContext_v0_3;
 import org.a2aproject.sdk.compat03.client.transport.spi.interceptors.ClientCallInterceptor_v0_3;
@@ -61,7 +64,7 @@ import org.a2aproject.sdk.compat03.client.transport.jsonrpc.sse.SSEEventListener
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 
-public class JSONRPCTransport_v0_3 implements ClientTransport_v0_3 {
+public class JSONRPCTransport_v0_3 implements ClientTransport_v0_3, AutoCloseable {
 
     private static final Class<SendMessageResponse_v0_3> SEND_MESSAGE_RESPONSE_REFERENCE = SendMessageResponse_v0_3.class;
     private static final Class<GetTaskResponse_v0_3> GET_TASK_RESPONSE_REFERENCE = GetTaskResponse_v0_3.class;
@@ -73,6 +76,7 @@ public class JSONRPCTransport_v0_3 implements ClientTransport_v0_3 {
     private static final Class<GetAuthenticatedExtendedCardResponse_v0_3> GET_AUTHENTICATED_EXTENDED_CARD_RESPONSE_REFERENCE = GetAuthenticatedExtendedCardResponse_v0_3.class;
 
     private final A2AHttpClient httpClient;
+    private final HttpStreamLifecycle httpLifecycle;
     private final String agentUrl;
     private final List<ClientCallInterceptor_v0_3> interceptors;
     private AgentCard_v0_3 agentCard;
@@ -88,10 +92,13 @@ public class JSONRPCTransport_v0_3 implements ClientTransport_v0_3 {
 
     public JSONRPCTransport_v0_3(A2AHttpClient httpClient, AgentCard_v0_3 agentCard,
                                  String agentUrl, List<ClientCallInterceptor_v0_3> interceptors) {
-        this.httpClient = httpClient == null ? A2AHttpClientFactory.create() : httpClient;
+        this.agentUrl = HttpEndpoint.normalizeJsonRpc(agentUrl);
+        var selected = httpClient == null ? A2AHttpClientFactory.createWithOwnership(A2AHttpClientConfiguration.DEFAULT)
+                : new ClientSelection(httpClient, false);
+        this.httpClient = selected.client();
+        this.httpLifecycle = new HttpStreamLifecycle(selected);
         this.agentCard = agentCard;
-        this.agentUrl = agentUrl;
-        this.interceptors = interceptors;
+        this.interceptors = interceptors == null ? null : List.copyOf(interceptors);
         this.needsExtendedCard = agentCard == null || agentCard.supportsAuthenticatedExtendedCard();
     }
 
@@ -150,6 +157,7 @@ public class JSONRPCTransport_v0_3 implements ClientTransport_v0_3 {
             // above is available to the listener. Handing it over lets the listener close the
             // channel the event asked for.
             sseEventListener.onStreamFuturePublished(streamFuture);
+            httpLifecycle.track(streamFuture, () -> sseEventListener.closeStream(streamFuture));
         } catch (IOException e) {
             throw new A2AClientException_v0_3("Failed to send streaming message request: " + e, e);
         } catch (InterruptedException e) {
@@ -335,6 +343,7 @@ public class JSONRPCTransport_v0_3 implements ClientTransport_v0_3 {
             ref.set(streamFuture);
             // Same as sendMessageStreaming: replay a close request raised before the future existed.
             sseEventListener.onStreamFuturePublished(streamFuture);
+            httpLifecycle.track(streamFuture, () -> sseEventListener.closeStream(streamFuture));
         } catch (IOException e) {
             throw new A2AClientException_v0_3("Failed to send task resubscription request: " + e, e);
         } catch (InterruptedException e) {
@@ -380,9 +389,14 @@ public class JSONRPCTransport_v0_3 implements ClientTransport_v0_3 {
         }
     }
 
+    /**
+     * Closes active streams, reporting normal completion to their terminal handlers before
+     * cancelling the HTTP requests. This preserves the JSON-RPC shutdown behavior; REST
+     * transports instead report cancellation to their handlers.
+     */
     @Override
     public void close() {
-        // no-op
+        httpLifecycle.close();
     }
 
     private PayloadAndHeaders_v0_3 applyInterceptors(String methodName, Object payload,

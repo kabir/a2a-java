@@ -133,7 +133,7 @@ final class Public03ClientSupport {
     }
 
     private static Message_v0_3 message() {
-        return new Message_v0_3.Builder().messageId("public03-message").role(Message_v0_3.Role.AGENT)
+        return new Message_v0_3.Builder().messageId("public03-message").role(Message_v0_3.Role.USER)
                 .parts(new TextPart_v0_3("test message")).build();
     }
 

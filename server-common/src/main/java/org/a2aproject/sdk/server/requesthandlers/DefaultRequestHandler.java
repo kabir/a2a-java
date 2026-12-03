@@ -2277,6 +2277,9 @@ public class DefaultRequestHandler implements RequestHandler {
     @SuppressWarnings("NullAway") // shouldAddPushInfo guarantees pushConfigStore != null
     private MessageSendSetup initMessageSend(MessageSendParams params, List<TaskArtifactUpdateEvent> artifactUpdates,
             ServerCallContext context) throws A2AError {
+        if (params.message().role() != Message.Role.ROLE_USER) {
+            throw new InvalidParamsError("Client message role must be ROLE_USER");
+        }
         Task task = authorizeTaskAccess(params, context);
         TaskSnapshot taskSnapshot = task != null && taskStore instanceof AtomicTaskStore atomicStore
                 ? atomicStore.readSnapshot(task.id()) : null;

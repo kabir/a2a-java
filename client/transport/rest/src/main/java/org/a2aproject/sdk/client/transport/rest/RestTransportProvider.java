@@ -2,7 +2,6 @@ package org.a2aproject.sdk.client.transport.rest;
 
 import java.util.Map;
 import java.util.Set;
-import org.a2aproject.sdk.client.http.A2AHttpClientConfiguration;
 import org.a2aproject.sdk.client.http.A2AHttpClientFactory;
 import org.a2aproject.sdk.client.transport.spi.ClientFeature;
 import org.a2aproject.sdk.client.transport.spi.ClientTransportProvider;
@@ -26,12 +25,14 @@ public class RestTransportProvider implements ClientTransportProvider<RestTransp
 
     @Override
     public RestTransport create(RestTransportConfig clientTransportConfig, AgentCard agentCard, AgentInterface agentInterface) throws A2AClientException {
-        RestTransportConfig transportConfig = clientTransportConfig;
-         if (transportConfig == null) {
-            transportConfig = new RestTransportConfig(A2AHttpClientFactory.create(A2AHttpClientConfiguration.DEFAULT));
+        RestTransportConfig transportConfig = clientTransportConfig == null ? new RestTransportConfig() : clientTransportConfig;
+        try {
+            return new RestTransport(transportConfig.getHttpClient(), agentCard, agentInterface,
+                    transportConfig.getInterceptors(), transportConfig.isFollowRedirects(),
+                    () -> A2AHttpClientFactory.createWithOwnership(transportConfig.httpClientConfiguration()));
+        } catch (IllegalArgumentException e) {
+            throw new A2AClientException("Invalid HTTP transport endpoint", e);
         }
-        return new RestTransport(transportConfig.getHttpClient(), agentCard, agentInterface,
-                transportConfig.getInterceptors(), transportConfig.isFollowRedirects());
     }
 
     @Override
