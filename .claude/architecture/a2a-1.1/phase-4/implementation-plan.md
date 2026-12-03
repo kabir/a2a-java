@@ -340,7 +340,7 @@ together:
   peers unchanged; record executed/skipped counts for the multi-instance class.
 - **Load:** T06 handoff; architecture L1022–1033; `phase-3/handoffs/P3-T13.md` (how to run);
   `extras/queue-manager-replicated/tests-multi-instance`.
-- **Depends on:** T02, T05, T06. **Status:** `[ ] pending`
+- **Depends on:** T02, T05, T06. **Status:** `[x] done` (commit `e158c6298`; three independent reviews, last APPROVE; [handoff](handoffs/P4-T07.md))
 
 ### P4-T08 — REST and gRPC mirror (unary + cursor)
 
