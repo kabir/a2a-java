@@ -21,6 +21,8 @@ import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
 import io.grpc.stub.MetadataUtils;
 import io.grpc.stub.StreamObserver;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -29,6 +31,7 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -264,8 +267,8 @@ public class GrpcTransport implements VersionedClientTransport {
     }
 
     /**
-     * Starts the no-cursor ordinary subscription as a decoded observation. A cursor is rejected before any request
-     * because cursor replay is not implemented; a selected 1.0 transport keeps its callback-only subscription.
+     * Starts the ordinary subscription as a decoded observation. A cursor, including zero, is sent as
+     * {@code last_seen_generation}; a selected 1.0 transport keeps its callback-only subscription.
      */
     @Override
     public TransportObservation observe(ObserveTaskParams request, SpiCallOptions options,
@@ -275,12 +278,8 @@ public class GrpcTransport implements VersionedClientTransport {
         if (!"1.1".equals(protocolVersion)) {
             throw new UnsupportedOperationException("Task observation requires protocol version 1.1");
         }
-        if (request.lastSeenGeneration() != null) {
-            throw new UnsupportedOperationException("Cursor observation is not supported");
-        }
-        org.a2aproject.sdk.grpc.SubscribeToTaskRequest grpcRequest =
-                org.a2aproject.sdk.grpc.SubscribeToTaskRequest.newBuilder()
-                        .setTenant(resolveTenant(request.tenant())).setId(request.id()).build();
+        org.a2aproject.sdk.grpc.SubscribeToTaskRequest grpcRequest = ToProto.subscribeToTaskRequest(request)
+                .toBuilder().setTenant(resolveTenant(request.tenant())).build();
         PayloadAndHeaders payloadAndHeaders = applyInterceptors(SUBSCRIBE_TO_TASK_METHOD, grpcRequest, agentCard,
                 context);
         return startObservation(options, "Failed to observe task: ", observer ->
@@ -353,6 +352,11 @@ public class GrpcTransport implements VersionedClientTransport {
 
             @Override
             public void onError(Throwable failure) {
+                if (failure instanceof StatusRuntimeException status
+                        && status.getStatus().getCode() == io.grpc.Status.Code.DEADLINE_EXCEEDED) {
+                    call.fail(new A2AClientException("Task read exceeded its deadline", failure));
+                    return;
+                }
                 call.fail(GrpcErrorMapper.mapGrpcError(failure, "Failed to get task asynchronously: "));
             }
 
@@ -364,7 +368,11 @@ public class GrpcTransport implements VersionedClientTransport {
             }
         };
         try {
-            createAsyncStubWithMetadata(context, payloadAndHeaders).getTask(grpcRequest, observer);
+            // The options' opening deadline bounds the whole read, a long-poll included (see SpiCallOptions.longPoll);
+            // gRPC cancels the call when it expires.
+            createAsyncStubWithMetadata(context, payloadAndHeaders)
+                    .withDeadlineAfter(millisUntil(options.openingDeadline()), TimeUnit.MILLISECONDS)
+                    .getTask(grpcRequest, observer);
         } catch (RuntimeException failure) {
             call.fail(GrpcErrorMapper.mapGrpcError(failure, "Failed to start async get task: "));
         }
@@ -393,6 +401,15 @@ public class GrpcTransport implements VersionedClientTransport {
         }
     }
 
+    /** Milliseconds until the deadline, at least one; a deadline too far away to count never expires. */
+    private static long millisUntil(Instant deadline) {
+        try {
+            return Math.max(1, Duration.between(Instant.now(), deadline).toMillis());
+        } catch (ArithmeticException overflow) {
+            return Long.MAX_VALUE;
+        }
+    }
+
     private void requireOneOneInput(String operation) {
         if (!"1.1".equals(protocolVersion)) {
             throw new UnsupportedOperationException(operation + " requires protocol version 1.1");
@@ -406,8 +423,8 @@ public class GrpcTransport implements VersionedClientTransport {
     }
 
     private void requireSupportedTaskQuery(TaskQueryParams request) {
-        if (request.currentGeneration() != null) {
-            throw new UnsupportedOperationException("gRPC task reads do not support the currentGeneration query yet");
+        if (!"1.1".equals(protocolVersion) && request.currentGeneration() != null) {
+            throw new UnsupportedOperationException("The currentGeneration query requires protocol version 1.1");
         }
         if ("1.0".equals(protocolVersion) && request.timelineLength() != null) {
             throw new UnsupportedOperationException("Timeline limits require protocol version 1.1");

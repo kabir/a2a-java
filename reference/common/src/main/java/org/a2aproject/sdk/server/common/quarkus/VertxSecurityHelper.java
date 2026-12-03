@@ -303,6 +303,23 @@ public final class VertxSecurityHelper {
     }
 
     /**
+     * Like {@link #watchDisconnect}, for a unary request that did <b>not</b> run through
+     * {@link #runInRequestContextDeferred} (for example the REST routes that use
+     * {@link #runInRequestContext}). Nothing else owns the response close handler there, so this installs
+     * one that delivers the disconnect to the watch. Do not use it on a request already wrapped by
+     * {@code runInRequestContextDeferred}: that would replace its cleanup handler.
+     *
+     * @param ctx the routing context of the request
+     * @param callContext the call context passed to the handler
+     * @return the action that removes the watch
+     */
+    public static Runnable watchUnaryDisconnect(RoutingContext ctx, ServerCallContext callContext) {
+        Runnable disarm = watchDisconnect(ctx, callContext);
+        ctx.response().closeHandler(v -> fireDisconnect(ctx));
+        return disarm;
+    }
+
+    /**
      * Runs the watch registered with {@link #watchDisconnect}, if any. Called by the response close
      * handler; never throws.
      *

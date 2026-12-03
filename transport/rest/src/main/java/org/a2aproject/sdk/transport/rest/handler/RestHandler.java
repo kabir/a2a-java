@@ -71,7 +71,6 @@ import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.Message;
-import org.a2aproject.sdk.spec.MessageSendConfiguration;
 import org.a2aproject.sdk.spec.MessageSendParams;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
@@ -254,7 +253,6 @@ public class RestHandler {
             EventKind result;
             if (context.getVersionPolicy().supportsPhase2Output()) {
                 SendInputParams params = ProtoUtils.FromProto.sendInputParams(request);
-                rejectDeliveryVersion(params.configuration());
                 Message message = params.message();
                 if (message != null) {
                     InputModeValidator.validate(message, effectiveCard.card());
@@ -342,7 +340,6 @@ public class RestHandler {
             Flow.Publisher<StreamingEventKind> publisher;
             if (context.getVersionPolicy().supportsPhase2Output()) {
                 SendInputParams params = ProtoUtils.FromProto.sendInputParams(request);
-                rejectDeliveryVersion(params.configuration());
                 Message message = params.message();
                 if (message != null) {
                     InputModeValidator.validate(message, effectiveCard.card());
@@ -447,7 +444,7 @@ public class RestHandler {
             builder.setTenant(Utils.defaultIfNull(effectiveCard.tenant(), ""));
             builder.setTaskId(requiredTaskId);
             TaskPushNotificationConfig config = ProtoUtils.FromProto.createTaskPushNotificationConfig(builder);
-            rejectDeliveryVersion(config);
+            rejectDeliveryVersion(config, context);
             TaskPushNotificationConfig result = requestHandler.onCreateTaskPushNotificationConfig(config, context);
             return createSuccessResponse(201, org.a2aproject.sdk.grpc.TaskPushNotificationConfig.newBuilder(
                     ProtoUtils.ToProto.taskPushNotificationConfig(
@@ -505,15 +502,18 @@ public class RestHandler {
         try {
             if (lastSeenGeneration != null && !lastSeenGeneration.isEmpty()) {
                 parsedCursor = Long.valueOf(lastSeenGeneration);
-                if (parsedCursor < 0) {
-                    throw new NumberFormatException("negative cursor");
-                }
             }
         } catch (NumberFormatException e) {
             return createErrorResponse(new InvalidParamsError("bad lastSeenGeneration"), context.getVersionPolicy());
         }
         if (parsedCursor != null) {
-            return createErrorResponse(new UnsupportedOperationError(), context.getVersionPolicy());
+            // Only a selected 1.1 caller may send a cursor; a version check comes before the range check.
+            if (context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
+                return createErrorResponse(new UnsupportedOperationError(), context.getVersionPolicy());
+            }
+            if (parsedCursor < 0) {
+                return createErrorResponse(new InvalidParamsError("bad lastSeenGeneration"), context.getVersionPolicy());
+            }
         }
         try {
             EffectiveAgentCard effectiveCard;
@@ -529,7 +529,7 @@ public class RestHandler {
                 return createErrorResponse(e, context.getVersionPolicy());
             }
             Flow.Publisher<StreamingEventKind> publisher = context.getVersionPolicy().supportsPhase2Output()
-                    ? requestHandler.onObserveTask(new ObserveTaskParams(requiredTaskId, null, effectiveCard.tenant()), context)
+                    ? requestHandler.onObserveTask(new ObserveTaskParams(requiredTaskId, parsedCursor, effectiveCard.tenant()), context)
                     : requestHandler.onSubscribeToTask(params, context);
             return createStreamingResponse(publisher, context.getVersionPolicy());
         } catch (A2AError e) {
@@ -956,15 +956,6 @@ public class RestHandler {
         return new HTTPRestResponse(statusCode, APPLICATION_A2A_JSON, jsonBody);
     }
 
-    /** Selected 1.1 ordinary input implements guards, artifacts and the timeline; only the delivery version stays gated. */
-    private static void rejectDeliveryVersion(@Nullable MessageSendConfiguration configuration)
-            throws UnsupportedOperationError {
-        if (configuration != null && configuration.taskPushNotificationConfig() != null
-                && configuration.taskPushNotificationConfig().protocolVersion() != null) {
-            throw new UnsupportedOperationError();
-        }
-    }
-
     private static void rejectVersion10AdvancedInput(SendInputParams params) throws UnsupportedOperationError {
         if (!params.artifactUpdates().isEmpty() || hasAdvancedConfiguration(params)) {
             throw new UnsupportedOperationError();
@@ -992,13 +983,15 @@ public class RestHandler {
         if (params.currentGeneration() != null && params.currentGeneration() < 0) {
             throw new InvalidParamsError("currentGeneration must be non-negative");
         }
-        if (params.currentGeneration() != null) {
+        if (params.currentGeneration() != null && context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
             throw new UnsupportedOperationError();
         }
     }
 
-    private static void rejectDeliveryVersion(TaskPushNotificationConfig config) throws UnsupportedOperationError {
-        if (config.protocolVersion() != null) {
+    /** The webhook delivery version is a selected 1.1 option; every other selected version keeps rejecting it. */
+    private static void rejectDeliveryVersion(TaskPushNotificationConfig config, ServerCallContext context)
+            throws UnsupportedOperationError {
+        if (config.protocolVersion() != null && context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
             throw new UnsupportedOperationError();
         }
     }

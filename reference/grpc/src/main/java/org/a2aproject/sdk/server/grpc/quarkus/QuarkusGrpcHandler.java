@@ -13,6 +13,7 @@ import io.quarkus.grpc.RegisterInterceptor;
 import io.quarkus.runtime.StartupEvent;
 import io.quarkus.security.Authenticated;
 import io.smallrye.common.annotation.Blocking;
+import io.smallrye.mutiny.infrastructure.Infrastructure;
 import org.a2aproject.sdk.server.ExtendedAgentCard;
 import org.a2aproject.sdk.server.PublicAgentCard;
 import org.a2aproject.sdk.server.common.quarkus.VersionRouter;
@@ -29,6 +30,7 @@ import org.a2aproject.sdk.spec.VersionNotSupportedError;
 import org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys;
 import org.a2aproject.sdk.transport.grpc.handler.CallContextFactory;
 import org.a2aproject.sdk.transport.grpc.handler.GrpcHandler;
+import org.eclipse.microprofile.context.ThreadContext;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -100,6 +102,9 @@ public class QuarkusGrpcHandler extends GrpcHandler {
 
     @Inject
     @Nullable Instance<TaskAuthorityConfiguration> taskAuthority;
+
+    @Inject
+    ThreadContext threadContext;
 
     /**
      * Constructs a new QuarkusGrpcHandler with CDI-injected dependencies.
@@ -196,6 +201,19 @@ public class QuarkusGrpcHandler extends GrpcHandler {
     @Override
     protected Executor getExecutor() {
         return executor;
+    }
+
+    /**
+     * A waiting {@code GetTask} blocks its thread for up to the long-poll maximum wait, and up to
+     * {@code a2a.long-poll.max-waiters} of them may wait at once. The bounded {@code @Internal} executor also runs agent
+     * executions and stream consumers, so the waits run on the Quarkus worker pool, as REST and JSON-RPC blocking
+     * routes do. The read keeps the CDI request context of the call (identity, tracing and deployer beans): the
+     * {@code @Authenticated} check on this service fails on a thread that does not carry it.
+     */
+    @Override
+    protected Executor getLongPollExecutor() {
+        Executor workers = Infrastructure.getDefaultWorkerPool();
+        return command -> workers.execute(threadContext.contextualRunnable(command));
     }
 
     @Override

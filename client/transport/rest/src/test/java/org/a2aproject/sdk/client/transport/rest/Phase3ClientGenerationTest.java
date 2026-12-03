@@ -312,13 +312,21 @@ class Phase3ClientGenerationTest {
     }
 
     @Test
-    void observeWithCursorIsRejectedBeforeAnyRequest() {
+    void observeWithCursorSendsTheCursorIncludingZero() throws Exception {
+        reply = Reply.sse(stream(task("task-cursor", "context-cursor", 5)));
         RestTransport selected = transport("1.1");
-        assertThrows(UnsupportedOperationException.class, () -> selected.observe(
-                new ObserveTaskParams("task-cursor", 4L, null), SpiCallOptions.defaults(), null));
-        assertThrows(UnsupportedOperationException.class, () -> selected.observe(
-                new ObserveTaskParams("task-cursor", 0L, null), SpiCallOptions.defaults(), null));
-        assertEquals(0, requests.size());
+
+        for (long cursor : new long[] {4L, 0L}) {
+            requests.clear();
+            TransportObservation observation = selected.observe(new ObserveTaskParams("task-cursor", cursor, null),
+                    SpiCallOptions.defaults(), null);
+            assertTrue(collect(observation, new CopyOnWriteArrayList<>()).await(5, TimeUnit.SECONDS));
+            assertEquals(1, requests.size(), "one observation is exactly one request");
+            Request sent = requests.get(0);
+            assertEquals("GET", sent.method());
+            assertEquals("/tasks/task-cursor:subscribe", sent.path());
+            assertEquals("lastSeenGeneration=" + cursor, sent.query());
+        }
         selected.close();
     }
 

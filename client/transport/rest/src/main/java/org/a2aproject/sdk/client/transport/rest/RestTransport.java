@@ -19,6 +19,8 @@ import com.google.protobuf.util.JsonFormat;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.Flow;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.List;
@@ -26,6 +28,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -271,8 +275,8 @@ public class RestTransport implements VersionedClientTransport {
     }
 
     /**
-     * Starts the no-cursor ordinary subscription as a decoded observation. A cursor is rejected before any request
-     * because cursor replay is not implemented; a selected 1.0 transport keeps its callback-only subscription.
+     * Starts the ordinary subscription as a decoded observation. A cursor, including zero, is sent as the
+     * {@code lastSeenGeneration} query parameter; a selected 1.0 transport keeps its callback-only subscription.
      */
     @Override
     public TransportObservation observe(ObserveTaskParams request, SpiCallOptions options,
@@ -282,20 +286,17 @@ public class RestTransport implements VersionedClientTransport {
         if (!"1.1".equals(protocolVersion)) {
             throw new UnsupportedOperationException("Task observation requires protocol version 1.1");
         }
-        if (request.lastSeenGeneration() != null) {
-            throw new UnsupportedOperationException("Cursor observation is not supported");
-        }
         TaskIdParams subscription = new TaskIdParams(request.id(), request.tenant());
         PayloadAndHeaders payloadAndHeaders;
         try {
             payloadAndHeaders = applyInterceptors(SUBSCRIBE_TO_TASK_METHOD,
-                    ProtoUtils.ToProto.subscribeToTaskRequest(subscription), agentCard, context);
+                    ProtoUtils.ToProto.subscribeToTaskRequest(request), agentCard, context);
         } catch (RuntimeException failure) {
             TransportObservation failed = TransportObservation.create(options, () -> { });
             failed.fail(new A2AClientException("Failed to start task observation: " + failure, failure));
             return failed;
         }
-        return startSubscription(subscription, payloadAndHeaders, options);
+        return startSubscription(subscription, request.lastSeenGeneration(), payloadAndHeaders, options);
     }
 
     private static CompletableFuture<Void> cancellableSseFuture(
@@ -387,7 +388,6 @@ public class RestTransport implements VersionedClientTransport {
             throws A2AClientException {
         checkNotNullParam("request", request);
         requireDecodedOneOneRead();
-        requireSupportedTaskQuery(request);
         PayloadAndHeaders payloadAndHeaders = applyInterceptors(GET_TASK_METHOD,
                 ProtoUtils.ToProto.getTaskRequest(request), agentCard, context);
         try {
@@ -414,7 +414,6 @@ public class RestTransport implements VersionedClientTransport {
         checkNotNullParam("request", request);
         checkNotNullParam("options", options);
         requireDecodedOneOneRead();
-        requireSupportedTaskQuery(request);
 
         AtomicReference<A2AHttpClient.AsyncGetCall> requestCall = new AtomicReference<>();
         AtomicBoolean cancellationRequested = new AtomicBoolean();
@@ -435,10 +434,17 @@ public class RestTransport implements VersionedClientTransport {
             if (cancellationRequested.get()) {
                 current.cancel();
             }
-            current.response().whenComplete((response, failure) -> {
+            // The options' opening deadline bounds the whole read, a long-poll included (see SpiCallOptions.longPoll).
+            current.response().orTimeout(millisUntil(options.openingDeadline()), TimeUnit.MILLISECONDS)
+                    .whenComplete((response, failure) -> {
                 if (failure != null) {
                     Throwable cause = failure instanceof CompletionException && failure.getCause() != null
                             ? failure.getCause() : failure;
+                    if (cause instanceof TimeoutException) {
+                        current.cancel();
+                        call.fail(new A2AClientException("Task read exceeded its deadline", cause));
+                        return;
+                    }
                     call.fail(new A2AClientException("Failed to get decoded task: " + cause, cause));
                 } else if (response == null) {
                     call.fail(new A2AClientException("Failed to get decoded task: empty response"));
@@ -583,10 +589,12 @@ public class RestTransport implements VersionedClientTransport {
         }
     }
 
-    private static void requireSupportedTaskQuery(TaskQueryParams request) {
-        if (request.currentGeneration() != null) {
-            throw new UnsupportedOperationException(
-                    "REST task reads do not support the currentGeneration query parameter");
+    /** Milliseconds until the deadline, at least one; a deadline too far away to count never expires. */
+    private static long millisUntil(Instant deadline) {
+        try {
+            return Math.max(1, Duration.between(Instant.now(), deadline).toMillis());
+        } catch (ArithmeticException overflow) {
+            return Long.MAX_VALUE;
         }
     }
 
@@ -599,6 +607,9 @@ public class RestTransport implements VersionedClientTransport {
         }
         if (request.timelineLength() != null) {
             queryParts.add("timelineLength=" + request.timelineLength());
+        }
+        if (request.currentGeneration() != null) {
+            queryParts.add("currentGeneration=" + request.currentGeneration());
         }
         if (!queryParts.isEmpty()) {
             url.append("?").append(String.join("&", queryParts));
@@ -798,7 +809,7 @@ public class RestTransport implements VersionedClientTransport {
             Consumer<Throwable> errorConsumer, @Nullable ClientCallContext context) throws A2AClientException {
         PayloadAndHeaders payloadAndHeaders = applyInterceptors(SUBSCRIBE_TO_TASK_METHOD,
                 ProtoUtils.ToProto.subscribeToTaskRequest(request), agentCard, context);
-        TransportObservation observation = startSubscription(request, payloadAndHeaders, SpiCallOptions.defaults());
+        TransportObservation observation = startSubscription(request, null, payloadAndHeaders, SpiCallOptions.defaults());
         observation.frames().subscribe(new Flow.Subscriber<>() {
             private Flow.@Nullable Subscription subscription;
             private final AtomicBoolean terminalCallbackDelivered = new AtomicBoolean();
@@ -842,9 +853,10 @@ public class RestTransport implements VersionedClientTransport {
     }
 
     /** Opens the 1.1 GET subscription stream shared by the callback API and the decoded observation. */
-    private TransportObservation startSubscription(TaskIdParams request, PayloadAndHeaders payloadAndHeaders,
-            SpiCallOptions options) {
-        String url = Utils.buildBaseUrl(agentInterface, request.tenant()) + "/tasks/" + request.id() + ":subscribe";
+    private TransportObservation startSubscription(TaskIdParams request, @Nullable Long lastSeenGeneration,
+            PayloadAndHeaders payloadAndHeaders, SpiCallOptions options) {
+        String url = Utils.buildBaseUrl(agentInterface, request.tenant()) + "/tasks/" + request.id() + ":subscribe"
+                + (lastSeenGeneration != null ? "?lastSeenGeneration=" + lastSeenGeneration : "");
         AtomicReference<A2AHttpClient.AsyncSSECall> requestCall = new AtomicReference<>();
         AtomicReference<TransportObservation> observationReference = new AtomicReference<>();
         AtomicBoolean cancellationRequested = new AtomicBoolean();

@@ -198,15 +198,17 @@ class Phase2PublicClientTest {
     }
 
     @Test
-    void selectedOneOneTaskReadsRejectUnsupportedCurrentGenerationBeforeIo() throws Exception {
+    void selectedOneOneTaskReadsSendCurrentGenerationOnTheWire() throws Exception {
+        respond("/tasks/task-cursor", taskJson("task-cursor", 7, 9));
         TaskQueryParams withCursor = new TaskQueryParams("task-cursor", null, null, 4L, null);
         VersionedClientTransport selected = transport("1.1");
 
-        assertThrows(UnsupportedOperationException.class, () -> selected.getTaskDecoded(withCursor, null));
-        assertThrows(UnsupportedOperationException.class,
-                () -> selected.getTaskAsync(withCursor, SpiCallOptions.defaults(), null));
+        assertEquals("task-cursor", selected.getTaskDecoded(withCursor, null).value().id());
+        assertEquals("task-cursor", selected.getTaskAsync(withCursor, SpiCallOptions.defaults(), null)
+                .result().toCompletableFuture().get(5, TimeUnit.SECONDS).value().id());
 
-        server.verify(request().withMethod("GET").withPath("/tasks/task-cursor"), exactly(0));
+        server.verify(request().withMethod("GET").withPath("/tasks/task-cursor")
+                .withQueryStringParameter("currentGeneration", "4"), exactly(2));
     }
 
     @Test

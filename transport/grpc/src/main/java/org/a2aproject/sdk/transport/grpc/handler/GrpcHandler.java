@@ -71,7 +71,6 @@ import org.a2aproject.sdk.spec.JSONParseError;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.Message;
-import org.a2aproject.sdk.spec.MessageSendConfiguration;
 import org.a2aproject.sdk.spec.MessageSendParams;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
@@ -230,7 +229,6 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             EventKind taskOrMessage;
             if (context.getVersionPolicy().supportsPhase2Output()) {
                 SendInputParams params = FromProto.sendInputParams(canonicalRequest);
-                rejectDeliveryVersion(params.configuration());
                 Message message = params.message();
                 if (message != null) {
                     InputModeValidator.validate(message, Objects.requireNonNull(context.getEffectiveAgentCard()).card());
@@ -270,13 +268,19 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             TaskQueryParams params = FromProto.taskQueryParams(
                     request.toBuilder().setTenant(canonicalTenant(context)).build());
             rejectUnsupportedQuery(params, context);
-            Task task = getRequestHandler().onGetTask(params, context);
-            if (task != null) {
-                responseObserver.onNext(ToProto.task(VersionedOutputProjector.projectTask(task,
-                        context.getVersionPolicy())));
-                responseObserver.onCompleted();
+            // The cancel handler must be set while the service method is still running, so it is armed here.
+            Runnable disarmDisconnectWatch = watchUnaryDisconnect(responseObserver, context);
+            if (params.currentGeneration() == null) {
+                readTask(params, context, responseObserver, disarmDisconnectWatch);
             } else {
-                handleError(responseObserver, new TaskNotFoundError());
+                // A long-poll blocks its thread for up to the maximum wait: it must not hold the caller's thread.
+                try {
+                    getLongPollExecutor().execute(() -> readTask(params, context, responseObserver,
+                            disarmDisconnectWatch));
+                } catch (RuntimeException | Error e) {
+                    disarmDisconnectWatch.run();
+                    throw e;
+                }
             }
         } catch (TenantNotFoundException e) {
             handleTenantNotFound(responseObserver, e);
@@ -287,6 +291,63 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
         } catch (Throwable t) {
             handleInternalError(responseObserver, t);
         }
+    }
+
+    private void readTask(TaskQueryParams params, ServerCallContext context,
+                          StreamObserver<org.a2aproject.sdk.grpc.Task> responseObserver, Runnable disarmDisconnectWatch) {
+        if (responseObserver instanceof ServerCallStreamObserver<?> callObserver && callObserver.isCancelled()) {
+            // The client left while the read waited for a thread: nobody is waiting for the answer.
+            disarmDisconnectWatch.run();
+            return;
+        }
+        try {
+            Task task;
+            try {
+                task = getRequestHandler().onGetTask(params, context);
+            } finally {
+                disarmDisconnectWatch.run();
+            }
+            if (task != null) {
+                responseObserver.onNext(ToProto.task(VersionedOutputProjector.projectTask(task,
+                        context.getVersionPolicy())));
+                responseObserver.onCompleted();
+            } else {
+                handleError(responseObserver, new TaskNotFoundError());
+            }
+        } catch (A2AError e) {
+            handleError(responseObserver, e);
+        } catch (SecurityException e) {
+            handleSecurityException(responseObserver, e);
+        } catch (Throwable t) {
+            handleInternalError(responseObserver, t);
+        }
+    }
+
+    /**
+     * Ends a waiting unary read when the client cancels the call. The reference server never cancels the gRPC
+     * {@link Context} on a client disconnect but always signals it through the call observer, so the cancel handler is
+     * registered on the observer. It fires at most once and only while the read is running; the returned runnable
+     * disarms it. A cancel that arrived before registration is replayed, as for streams.
+     */
+    private static Runnable watchUnaryDisconnect(StreamObserver<?> responseObserver, ServerCallContext context) {
+        AtomicBoolean armed = new AtomicBoolean(true);
+        if (responseObserver instanceof ServerCallStreamObserver<?> callObserver) {
+            Runnable onClientCancel = () -> {
+                if (armed.getAndSet(false)) {
+                    context.invokeEventConsumerCancelCallback();
+                }
+            };
+            callObserver.setOnCancelHandler(onClientCancel);
+            if (callObserver.isCancelled()) {
+                onClientCancel.run();
+            }
+        }
+        return () -> armed.set(false);
+    }
+
+    /** The executor on which a possibly long-waiting read runs; it defaults to {@link #getExecutor()}. */
+    protected Executor getLongPollExecutor() {
+        return getExecutor();
     }
 
     @Override
@@ -350,7 +411,7 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             ServerCallContext context = createCallContext(responseObserver, tenant, PUSH_NOTIFICATIONS);
             TaskPushNotificationConfig config = FromProto.createTaskPushNotificationConfig(
                     request.toBuilder().setTenant(canonicalTenant(context)).build());
-            rejectDeliveryVersion(config);
+            rejectDeliveryVersion(config, context);
             TaskPushNotificationConfig responseConfig = getRequestHandler().onCreateTaskPushNotificationConfig(config, context);
             responseObserver.onNext(ToProto.taskPushNotificationConfig(
                     VersionedOutputProjector.projectConfig(responseConfig, context.getVersionPolicy())));
@@ -465,7 +526,6 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             Flow.Publisher<StreamingEventKind> publisher;
             if (context.getVersionPolicy().supportsPhase2Output()) {
                 SendInputParams params = FromProto.sendInputParams(canonicalRequest);
-                rejectDeliveryVersion(params.configuration());
                 Message message = params.message();
                 if (message != null) {
                     InputModeValidator.validate(message, Objects.requireNonNull(context.getEffectiveAgentCard()).card());
@@ -508,9 +568,6 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
                 ObserveTaskParams params = FromProto.observeTaskParams(canonicalRequest);
                 if (params.lastSeenGeneration() != null && params.lastSeenGeneration() < 0) {
                     throw new InvalidParamsError("lastSeenGeneration must be non-negative");
-                }
-                if (params.lastSeenGeneration() != null) {
-                    throw new UnsupportedOperationError();
                 }
                 getRequestHandler().authorizeTaskAccess(params.id(), context, TaskOperation.SUBSCRIBE_TO_TASK);
                 publisher = getRequestHandler().onObserveTask(params, context);
@@ -773,14 +830,6 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
      * @see CallContextFactory
      * @see org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys
      */
-    private static void rejectDeliveryVersion(@Nullable MessageSendConfiguration configuration)
-            throws UnsupportedOperationError {
-        if (configuration != null && configuration.taskPushNotificationConfig() != null
-                && configuration.taskPushNotificationConfig().protocolVersion() != null) {
-            throw new UnsupportedOperationError();
-        }
-    }
-
     private static void rejectVersion10AdvancedInput(SendInputParams params) throws UnsupportedOperationError {
         if (!params.artifactUpdates().isEmpty() || hasAdvancedConfiguration(params)) {
             throw new UnsupportedOperationError();
@@ -807,13 +856,14 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
         if (params.currentGeneration() != null && params.currentGeneration() < 0) {
             throw new InvalidParamsError("currentGeneration must be non-negative");
         }
-        if (params.currentGeneration() != null) {
+        if (params.currentGeneration() != null && context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
             throw new UnsupportedOperationError();
         }
     }
 
-    private static void rejectDeliveryVersion(TaskPushNotificationConfig config) throws UnsupportedOperationError {
-        if (config.protocolVersion() != null) {
+    private static void rejectDeliveryVersion(TaskPushNotificationConfig config, ServerCallContext context)
+            throws UnsupportedOperationError {
+        if (config.protocolVersion() != null && context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
             throw new UnsupportedOperationError();
         }
     }

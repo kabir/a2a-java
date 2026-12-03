@@ -296,6 +296,9 @@ public abstract class Phase4CursorScenarios extends Phase4ScenarioSupport {
         ObservationEnd end = observation.completion().toCompletableFuture().get(20, TimeUnit.SECONDS);
         long closedAfterMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lostAt);
         assertTrue(closedAfterMillis < RECOVERY_BOUND_MILLIS, "closed after " + closedAfterMillis + " ms");
+        // Recorded in the test output so a run states which branch it took (P4-T08, R7).
+        System.out.println("P4-R7 branch " + transportProtocol() + ": " + (end.kind() == ObservationEnd.Kind.COMPLETED
+                ? "replayed terminal" : "InternalError mentioning GetTask") + " after " + closedAfterMillis + " ms");
         if (end.kind() == ObservationEnd.Kind.COMPLETED) {
             assertNotNull(end.finalView().task());
             assertTrue(end.finalView().task().status().state().isFinal(), "a recovered observation shows the terminal");

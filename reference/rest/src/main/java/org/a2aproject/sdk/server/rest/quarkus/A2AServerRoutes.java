@@ -446,6 +446,8 @@ public class A2AServerRoutes {
         String taskId = rc.pathParam("taskId");
         ServerCallContext context = createCallContext(rc, GET_TASK_METHOD);
         HTTPRestResponse response = null;
+        // A blocked unary call (a GetTask long-poll) is released when the client goes away.
+        Runnable endDisconnectWatch = VertxSecurityHelper.watchUnaryDisconnect(rc, context);
         try {
             response = jsonRestHandler.getTask(context, extractTenant(rc), taskId,
                     rc.request().params().get(HISTORY_LENGTH_PARAM), rc.request().params().get("timelineLength"),
@@ -454,6 +456,7 @@ public class A2AServerRoutes {
             LOGGER.error("Internal error while processing request", t);
             response = jsonRestHandler.createErrorResponse(new InternalError("Internal error"));
         } finally {
+            endDisconnectWatch.run();
             sendResponse(rc, response);
         }
     }

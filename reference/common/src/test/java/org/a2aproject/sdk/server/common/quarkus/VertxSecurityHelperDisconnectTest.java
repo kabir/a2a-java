@@ -162,4 +162,28 @@ class VertxSecurityHelperDisconnectTest {
 
         verify(requestContext, times(1)).destroy(contextState);
     }
+
+    @Test
+    void aRequestOutsideTheDeferredWrapperGetsItsOwnCloseHandlerThatFiresOnce() {
+        Runnable disarm = VertxSecurityHelper.watchUnaryDisconnect(routingContext, callContext);
+
+        assertNotNull(closeHandler.get(), "nothing else installs a close handler on a non-deferred response");
+        closeHandler.get().handle(null);
+        closeHandler.get().handle(null);
+        assertEquals(1, cancelCalls.get());
+
+        disarm.run();
+        assertNull(routingData.values().stream().findAny().orElse(null), "no hook is left on the routing context");
+    }
+
+    @Test
+    void aDisarmedUnaryWatchIgnoresALaterClose() {
+        Runnable disarm = VertxSecurityHelper.watchUnaryDisconnect(routingContext, callContext);
+
+        disarm.run();
+        closeHandler.get().handle(null);
+
+        assertEquals(0, cancelCalls.get());
+    }
+
 }

@@ -257,14 +257,20 @@ class Phase3ClientGenerationTest {
     }
 
     @Test
-    void observeWithCursorIsRejectedBeforeAnyRequest() throws Exception {
+    void observeWithCursorSendsTheCursorIncludingZero() throws Exception {
         try (Peer peer = new Peer()) {
+            peer.script = StreamObserver::onCompleted;
             GrpcTransport selected = transport(peer.card(), "1.1");
-            assertThrows(UnsupportedOperationException.class, () -> selected.observe(
-                    new ObserveTaskParams("task-cursor", 4L, null), SpiCallOptions.defaults(), null));
-            assertThrows(UnsupportedOperationException.class, () -> selected.observe(
-                    new ObserveTaskParams("task-cursor", 0L, null), SpiCallOptions.defaults(), null));
-            assertEquals(0, peer.requests.size());
+            for (long cursor : new long[] {4L, 0L}) {
+                TransportObservation observation = selected.observe(new ObserveTaskParams("task-cursor", cursor, null),
+                        SpiCallOptions.defaults(), null);
+                assertTrue(collect(observation, new CopyOnWriteArrayList<>()).await(5, TimeUnit.SECONDS));
+            }
+            assertEquals(2, peer.requests.size());
+            assertTrue(peer.requests.get(0).hasLastSeenGeneration());
+            assertEquals(4L, peer.requests.get(0).getLastSeenGeneration());
+            assertTrue(peer.requests.get(1).hasLastSeenGeneration(), "a cursor of 0 is a cursor, not an absent field");
+            assertEquals(0L, peer.requests.get(1).getLastSeenGeneration());
             selected.close();
         }
     }

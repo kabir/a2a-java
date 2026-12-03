@@ -175,25 +175,74 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
     }
 
     @Test
-    void selected11DeliveryVersionIsRejectedBeforeCustomHandler() throws Exception {
+    void selected11DeliveryVersionReachesTheCoreForSendStreamingSendAndCreateConfig() throws Exception {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(MINIMAL_TASK).when(customHandler).onSendInput(Mockito.any(), Mockito.any());
+        Mockito.doNothing().when(customHandler).authorizeTaskAccess(Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.doReturn(ZeroPublisher.fromItems(MINIMAL_TASK)).when(customHandler)
+                .onSendInputStream(Mockito.any(), Mockito.any());
+        Mockito.doAnswer(invocation -> invocation.getArgument(0)).when(customHandler)
+                .onCreateTaskPushNotificationConfig(Mockito.any(), Mockito.any());
         GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
+        TaskPushNotificationConfig versioned = TaskPushNotificationConfig.newBuilder().setTaskId("task-1")
+                .setUrl("https://example.invalid/hook").setProtocolVersion("1.1").build();
         SendMessageRequest request = SendMessageRequest.newBuilder()
                 .setMessage(GRPC_MESSAGE)
                 .setConfiguration(org.a2aproject.sdk.grpc.SendMessageConfiguration.newBuilder()
-                        .setTaskPushNotificationConfig(TaskPushNotificationConfig.newBuilder()
-                                .setUrl("https://example.invalid/hook").setProtocolVersion("1.1")))
+                        .setTaskPushNotificationConfig(versioned.toBuilder().setProtocolVersion("1.0")))
                 .build();
         StreamRecorder<SendMessageResponse> unary = StreamRecorder.create();
         StreamRecorder<StreamResponse> streaming = StreamRecorder.create();
+        StreamRecorder<TaskPushNotificationConfig> created = StreamRecorder.create();
 
         withVersion("1.1", () -> handler.sendMessage(request, unary));
         withVersion("1.1", () -> handler.sendStreamingMessage(request, streaming));
+        withVersion("1.1", () -> handler.createTaskPushNotificationConfig(versioned, created));
         unary.awaitCompletion(5, TimeUnit.SECONDS);
         streaming.awaitCompletion(5, TimeUnit.SECONDS);
+        created.awaitCompletion(5, TimeUnit.SECONDS);
 
-        assertGrpcReason(unary, Status.Code.FAILED_PRECONDITION, "UNSUPPORTED_OPERATION");
-        assertGrpcReason(streaming, Status.Code.FAILED_PRECONDITION, "UNSUPPORTED_OPERATION");
+        Assertions.assertNull(unary.getError());
+        Assertions.assertNull(streaming.getError());
+        Assertions.assertNull(created.getError());
+        ArgumentCaptor<SendInputParams> sends = ArgumentCaptor.forClass(SendInputParams.class);
+        Mockito.verify(customHandler).onSendInput(sends.capture(), Mockito.any());
+        assertEquals("1.0", sends.getValue().configuration().taskPushNotificationConfig().protocolVersion());
+        ArgumentCaptor<SendInputParams> streams = ArgumentCaptor.forClass(SendInputParams.class);
+        Mockito.verify(customHandler).onSendInputStream(streams.capture(), Mockito.any());
+        assertEquals("1.0", streams.getValue().configuration().taskPushNotificationConfig().protocolVersion());
+        ArgumentCaptor<org.a2aproject.sdk.spec.TaskPushNotificationConfig> configs =
+                ArgumentCaptor.forClass(org.a2aproject.sdk.spec.TaskPushNotificationConfig.class);
+        Mockito.verify(customHandler).onCreateTaskPushNotificationConfig(configs.capture(), Mockito.any());
+        assertEquals("1.1", configs.getValue().protocolVersion());
+        assertEquals("1.1", created.getValues().get(0).getProtocolVersion());
+    }
+
+    @Test
+    void selected10DeliveryVersionIsRejectedAtEveryCallSiteBeforeTheCore() throws Exception {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        GrpcHandler handler = handlerWithVersion(CARD, customHandler, "1.0");
+        TaskPushNotificationConfig versioned = TaskPushNotificationConfig.newBuilder().setTaskId("task-1")
+                .setUrl("https://example.invalid/hook").setProtocolVersion("1.1").build();
+        SendMessageRequest request = SendMessageRequest.newBuilder()
+                .setMessage(GRPC_MESSAGE)
+                .setConfiguration(org.a2aproject.sdk.grpc.SendMessageConfiguration.newBuilder()
+                        .setTaskPushNotificationConfig(versioned))
+                .build();
+        StreamRecorder<SendMessageResponse> unary = StreamRecorder.create();
+        StreamRecorder<StreamResponse> streaming = StreamRecorder.create();
+        StreamRecorder<TaskPushNotificationConfig> created = StreamRecorder.create();
+
+        withVersion("1.0", () -> handler.sendMessage(request, unary));
+        withVersion("1.0", () -> handler.sendStreamingMessage(request, streaming));
+        withVersion("1.0", () -> handler.createTaskPushNotificationConfig(versioned, created));
+        unary.awaitCompletion(5, TimeUnit.SECONDS);
+        streaming.awaitCompletion(5, TimeUnit.SECONDS);
+        created.awaitCompletion(5, TimeUnit.SECONDS);
+
+        assertGrpcReason(unary, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
+        assertGrpcReason(streaming, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
+        assertGrpcReason(created, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
         Mockito.verifyNoInteractions(customHandler);
     }
 
@@ -273,8 +322,9 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
     }
 
     @Test
-    void getTaskCurrentGenerationIsRejectedBeforeTheCoreAndNegativeIsInvalid() throws Exception {
+    void selected11CurrentGenerationReachesTheCoreAndNegativeIsInvalidParams() throws Exception {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        Mockito.when(customHandler.onGetTask(Mockito.any(), Mockito.any())).thenReturn(MINIMAL_TASK);
         GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
         StreamRecorder<Task> zero = StreamRecorder.create();
         StreamRecorder<Task> positive = StreamRecorder.create();
@@ -283,17 +333,159 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
         withVersion("1.1", () -> handler.getTask(GetTaskRequest.newBuilder()
                 .setId(MINIMAL_TASK.id()).setCurrentGeneration(0).build(), zero));
         withVersion("1.1", () -> handler.getTask(GetTaskRequest.newBuilder()
-                .setId(MINIMAL_TASK.id()).setCurrentGeneration(7).build(), positive));
+                .setId(MINIMAL_TASK.id()).setCurrentGeneration(7).setTimelineLength(5).build(), positive));
         withVersion("1.1", () -> handler.getTask(GetTaskRequest.newBuilder()
                 .setId(MINIMAL_TASK.id()).setCurrentGeneration(-1).build(), negative));
         zero.awaitCompletion(5, TimeUnit.SECONDS);
         positive.awaitCompletion(5, TimeUnit.SECONDS);
         negative.awaitCompletion(5, TimeUnit.SECONDS);
 
-        assertGrpcReason(zero, Status.Code.FAILED_PRECONDITION, "UNSUPPORTED_OPERATION");
-        assertGrpcReason(positive, Status.Code.FAILED_PRECONDITION, "UNSUPPORTED_OPERATION");
+        Assertions.assertNull(zero.getError());
+        Assertions.assertNull(positive.getError());
+        assertGrpcReason(negative, Status.Code.INVALID_ARGUMENT, "INVALID_PARAMS");
+        ArgumentCaptor<org.a2aproject.sdk.spec.TaskQueryParams> captor =
+                ArgumentCaptor.forClass(org.a2aproject.sdk.spec.TaskQueryParams.class);
+        Mockito.verify(customHandler, Mockito.times(2)).onGetTask(captor.capture(), Mockito.any());
+        assertEquals(0L, captor.getAllValues().get(0).currentGeneration());
+        assertEquals(7L, captor.getAllValues().get(1).currentGeneration());
+        assertEquals(5, captor.getAllValues().get(1).timelineLength());
+    }
+
+    @Test
+    void selected10CurrentGenerationStaysUnsupportedBeforeTheCore() throws Exception {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        GrpcHandler handler = handlerWithVersion(CARD, customHandler, "1.0");
+        StreamRecorder<Task> zero = StreamRecorder.create();
+        StreamRecorder<Task> positive = StreamRecorder.create();
+        StreamRecorder<Task> negative = StreamRecorder.create();
+
+        withVersion("1.0", () -> handler.getTask(GetTaskRequest.newBuilder()
+                .setId(MINIMAL_TASK.id()).setCurrentGeneration(0).build(), zero));
+        withVersion("1.0", () -> handler.getTask(GetTaskRequest.newBuilder()
+                .setId(MINIMAL_TASK.id()).setCurrentGeneration(7).build(), positive));
+        withVersion("1.0", () -> handler.getTask(GetTaskRequest.newBuilder()
+                .setId(MINIMAL_TASK.id()).setCurrentGeneration(-1).build(), negative));
+        zero.awaitCompletion(5, TimeUnit.SECONDS);
+        positive.awaitCompletion(5, TimeUnit.SECONDS);
+        negative.awaitCompletion(5, TimeUnit.SECONDS);
+
+        assertGrpcReason(zero, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
+        assertGrpcReason(positive, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
+        // Unchanged 1.0 behaviour: a negative value is rejected as invalid params before the version rule.
         assertGrpcReason(negative, Status.Code.INVALID_ARGUMENT, "INVALID_PARAMS");
         Mockito.verifyNoInteractions(customHandler);
+    }
+
+    // P4-T08 B: the unary GetTask long-poll is released when the client cancels the call.
+
+    @SuppressWarnings("unchecked")
+    private static ServerCallStreamObserver<Task> cancellableObserver(
+            java.util.concurrent.atomic.AtomicReference<Runnable> cancelHandler) {
+        ServerCallStreamObserver<Task> observer = Mockito.mock(ServerCallStreamObserver.class);
+        Mockito.doAnswer(invocation -> {
+            cancelHandler.set(invocation.getArgument(0));
+            return null;
+        }).when(observer).setOnCancelHandler(Mockito.any());
+        return observer;
+    }
+
+    @Test
+    void getTaskWithCurrentGenerationWaitsOffTheCallerThreadAndAClientCancelReleasesItsWaiterOnce() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<Runnable> cancelHandler =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        ServerCallStreamObserver<Task> observer = cancellableObserver(cancelHandler);
+        CountDownLatch waiting = new CountDownLatch(1);
+        CountDownLatch released = new CountDownLatch(1);
+        AtomicInteger callbackRuns = new AtomicInteger();
+        AtomicBoolean cancelHandlerWasArmedFirst = new AtomicBoolean();
+        java.util.concurrent.atomic.AtomicReference<Thread> serviceThread =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        Mockito.when(customHandler.onGetTask(Mockito.any(), Mockito.any())).thenAnswer(invocation -> {
+            ServerCallContext callContext = invocation.getArgument(1);
+            cancelHandlerWasArmedFirst.set(cancelHandler.get() != null);
+            serviceThread.set(Thread.currentThread());
+            callContext.setEventConsumerCancelCallback(() -> {
+                callbackRuns.incrementAndGet();
+                released.countDown();
+            });
+            waiting.countDown();
+            released.await(10, TimeUnit.SECONDS);
+            callContext.setEventConsumerCancelCallback(null);
+            return MINIMAL_TASK;
+        });
+        GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
+        Thread caller = Thread.currentThread();
+
+        withVersion("1.1", () -> handler.getTask(GetTaskRequest.newBuilder()
+                .setId(MINIMAL_TASK.id()).setCurrentGeneration(1).build(), observer));
+
+        assertTrue(waiting.await(5, TimeUnit.SECONDS), "the read must be waiting when the service method has returned");
+        Assertions.assertNotSame(caller, serviceThread.get(), "the long-poll must not hold the caller's thread");
+        assertTrue(cancelHandlerWasArmedFirst.get(), "the cancel handler is armed before the handler call");
+        cancelHandler.get().run();
+        cancelHandler.get().run();
+        assertTrue(released.await(5, TimeUnit.SECONDS), "a client cancel must release the waiting read");
+        Mockito.verify(observer, Mockito.timeout(5000)).onNext(Mockito.any());
+        Mockito.verify(observer, Mockito.timeout(5000)).onCompleted();
+        assertEquals(1, callbackRuns.get(), "the cancel callback fires once");
+    }
+
+    @Test
+    void aCancelAfterTheUnaryReadHasFinishedDoesNotInvokeTheCancelCallback() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<Runnable> cancelHandler =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        ServerCallStreamObserver<Task> observer = cancellableObserver(cancelHandler);
+        AtomicInteger callbackRuns = new AtomicInteger();
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        Mockito.when(customHandler.onGetTask(Mockito.any(), Mockito.any())).thenAnswer(invocation -> {
+            ServerCallContext callContext = invocation.getArgument(1);
+            callContext.setEventConsumerCancelCallback(callbackRuns::incrementAndGet);
+            return MINIMAL_TASK;
+        });
+        GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
+
+        withVersion("1.1", () -> handler.getTask(GetTaskRequest.newBuilder()
+                .setId(MINIMAL_TASK.id()).setCurrentGeneration(1).build(), observer));
+        Mockito.verify(observer, Mockito.timeout(5000)).onCompleted();
+        cancelHandler.get().run();
+
+        assertEquals(0, callbackRuns.get(), "the watch is disarmed once the read has finished");
+    }
+
+    @Test
+    void aCallCancelledWhileTheReadWaitedForAThreadIsNotReadAtAll() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<Runnable> cancelHandler =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        ServerCallStreamObserver<Task> observer = cancellableObserver(cancelHandler);
+        Mockito.when(observer.isCancelled()).thenReturn(true);
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
+
+        withVersion("1.1", () -> handler.getTask(GetTaskRequest.newBuilder()
+                .setId(MINIMAL_TASK.id()).setCurrentGeneration(1).build(), observer));
+
+        Mockito.verify(customHandler, Mockito.after(500).never()).onGetTask(Mockito.any(), Mockito.any());
+        Mockito.verify(observer, Mockito.never()).onNext(Mockito.any());
+        Mockito.verify(observer, Mockito.never()).onCompleted();
+    }
+
+    @Test
+    void getTaskWithoutCurrentGenerationStaysOnTheCallerThread() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<Thread> serviceThread =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        Mockito.when(customHandler.onGetTask(Mockito.any(), Mockito.any())).thenAnswer(invocation -> {
+            serviceThread.set(Thread.currentThread());
+            return MINIMAL_TASK;
+        });
+        GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
+        StreamRecorder<Task> recorder = StreamRecorder.create();
+
+        withVersion("1.1", () -> handler.getTask(GetTaskRequest.newBuilder().setId(MINIMAL_TASK.id()).build(), recorder));
+
+        Assertions.assertSame(Thread.currentThread(), serviceThread.get());
+        Assertions.assertNull(recorder.getError());
     }
 
     @Test
@@ -410,28 +602,53 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
     }
 
     @Test
-    void selected11CursorIsRejectedBeforeCustomHandler() throws Exception {
+    void selected11CursorReachesTheCoreIncludingZeroAndNegativeIsInvalidParams() throws Exception {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doNothing().when(customHandler).authorizeTaskAccess(Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.doReturn(ZeroPublisher.fromItems(MINIMAL_TASK)).when(customHandler)
+                .onObserveTask(Mockito.any(), Mockito.any());
         GrpcHandler handler = handlerWithVersion(selected11Card(), customHandler, "1.1");
-        SubscribeToTaskRequest request = SubscribeToTaskRequest.newBuilder()
-                .setId("task-1")
-                .setLastSeenGeneration(3)
-                .build();
+        StreamRecorder<StreamResponse> three = StreamRecorder.create();
+        StreamRecorder<StreamResponse> zero = StreamRecorder.create();
+        StreamRecorder<StreamResponse> none = StreamRecorder.create();
+        StreamRecorder<StreamResponse> negative = StreamRecorder.create();
+
+        withVersion("1.1", () -> handler.subscribeToTask(
+                SubscribeToTaskRequest.newBuilder().setId("task-1").setLastSeenGeneration(3).build(), three));
+        withVersion("1.1", () -> handler.subscribeToTask(
+                SubscribeToTaskRequest.newBuilder().setId("task-1").setLastSeenGeneration(0).build(), zero));
+        withVersion("1.1", () -> handler.subscribeToTask(
+                SubscribeToTaskRequest.newBuilder().setId("task-1").build(), none));
+        withVersion("1.1", () -> handler.subscribeToTask(
+                SubscribeToTaskRequest.newBuilder().setId("task-1").setLastSeenGeneration(-1).build(), negative));
+        three.awaitCompletion(5, TimeUnit.SECONDS);
+        zero.awaitCompletion(5, TimeUnit.SECONDS);
+        none.awaitCompletion(5, TimeUnit.SECONDS);
+        negative.awaitCompletion(5, TimeUnit.SECONDS);
+
+        Assertions.assertNull(three.getError());
+        Assertions.assertNull(zero.getError());
+        Assertions.assertNull(none.getError());
+        assertGrpcReason(negative, Status.Code.INVALID_ARGUMENT, "INVALID_PARAMS");
+        ArgumentCaptor<org.a2aproject.sdk.spec.ObserveTaskParams> captor =
+                ArgumentCaptor.forClass(org.a2aproject.sdk.spec.ObserveTaskParams.class);
+        Mockito.verify(customHandler, Mockito.times(3)).onObserveTask(captor.capture(), Mockito.any());
+        assertEquals(3L, captor.getAllValues().get(0).lastSeenGeneration());
+        assertEquals(0L, captor.getAllValues().get(1).lastSeenGeneration());
+        Assertions.assertNull(captor.getAllValues().get(2).lastSeenGeneration());
+    }
+
+    @Test
+    void explicit10SubscriptionNegativeCursorIsUnsupportedBeforeInvalidParams() throws Exception {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+        GrpcHandler handler = handlerWithVersion(CARD, customHandler, "1.0");
         StreamRecorder<StreamResponse> recorder = StreamRecorder.create();
 
-        io.grpc.Context grpcContext = io.grpc.Context.current()
-                .withValue(org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys.VERSION_HEADER_KEY, "1.1");
-        io.grpc.Context previous = grpcContext.attach();
-        try {
-            handler.subscribeToTask(request, recorder);
-        } finally {
-            grpcContext.detach(previous);
-        }
+        withVersion("1.0", () -> handler.subscribeToTask(
+                SubscribeToTaskRequest.newBuilder().setId("task-1").setLastSeenGeneration(-1).build(), recorder));
         recorder.awaitCompletion(5, TimeUnit.SECONDS);
 
-        Assertions.assertInstanceOf(StatusRuntimeException.class, recorder.getError());
-        assertEquals(Status.Code.FAILED_PRECONDITION,
-                ((StatusRuntimeException) recorder.getError()).getStatus().getCode());
+        assertGrpcReason(recorder, Status.Code.UNIMPLEMENTED, "UNSUPPORTED_OPERATION");
         Mockito.verifyNoInteractions(customHandler);
     }
 

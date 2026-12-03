@@ -196,7 +196,15 @@ For the JSON-RPC transport binding, the `SubscribeToTask` request (the Java clie
 - When the cursor is expired, unknown, above the current generation, or on a node without that retained batch, observation falls back to an initial full `Task` snapshot at the current stored generation.
 - Subscribing to an already-terminal task is rejected with `UnsupportedOperationError`.
 
-The REST and gRPC transport bindings do not yet accept the cursor in the Java client; they follow in a later task.
+The REST and gRPC transport bindings apply the same rules. On REST the cursor is the `lastSeenGeneration` query parameter of the
+`:subscribe` request (a `GET` for a selected 1.1 caller, a `POST` for a selected 1.0 caller); a non-numeric value is
+`InvalidParamsError` (HTTP 422, `INVALID_PARAMS`) for every caller, a negative value is `InvalidParamsError` for a selected 1.1
+caller, and a selected 1.0 caller that sends a numeric cursor, negative included, gets `UnsupportedOperationError`. On gRPC the cursor is `SubscribeToTaskRequest.last_seen_generation`; a negative value is
+`InvalidParamsError` (status `INVALID_ARGUMENT`, reason `INVALID_PARAMS`) and a cursor from a selected 1.0 caller is
+`UnsupportedOperationError`. Over either binding a cursor on an unknown task is `TaskNotFoundError` and a cursor on an
+already-terminal task is `UnsupportedOperationError`. The Java client sends the cursor, a cursor of 0 included, for a
+selected 1.1 transport. A negative REST cursor from a selected 1.0 caller used to be `InvalidParamsError`; it is now
+`UnsupportedOperationError`, because a selected 1.0 caller must not pass a cursor at all.
 
 The log is node-local, in memory and bounded: it is not shared with other nodes and is empty after a restart. It keeps at
 most 128 events and 2 MiB per task, 64 MiB in total and 1024 tasks, drops events after 10 minutes, and forgets a task when
@@ -226,22 +234,29 @@ behavior shared with subscribe).
   10 seconds (`recheck-interval` plus `read-deadline` plus a 250 ms tick).
 - **Bounds.** `max-wait.millis` is the longest a call waits. `recheck-interval.millis` is the period of the authority read
   and `read-deadline.millis` is how long one read may take. `max-waiters` caps the concurrent waiters on a node. A request
-  over the cap fails with an `InternalError` instead of waiting. Capacity has no error code of its own: on JSON-RPC a full
-  registry answers `-32603` (`InternalError`), the same as a closed registry or an interrupted wait, and a client must not
-  treat it as a task failure.
+  over the cap fails with an `InternalError` instead of waiting. Capacity has no error code of its own: it uses the
+  transport's `InternalError` code, the same as a closed registry or an interrupted wait, and a client must not treat it as a
+  task failure. That is `-32603` on JSON-RPC, HTTP 500 with status `INTERNAL` on REST and gRPC status `INTERNAL` on gRPC.
 - **Threads.** A waiting call blocks its calling thread, so a transport must run it on a worker thread. The number of
-  blocked threads is bounded by `max-waiters`.
+  blocked threads is bounded by `max-waiters`. The gRPC reference server runs a `GetTask` that carries `currentGeneration` on
+  the Quarkus worker pool, not on the bounded executor that also runs agent executions; the read keeps the CDI request
+  context of the call, so identity and `@RequestScoped` beans are available as on any other call.
 - **Authorization.** The caller is authorized before the wait, again after the waiter is registered, and again on every
   wake. A caller whose access is revoked during the wait gets the authorization error, not the task.
 - **Invalid values.** A non-numeric, non-positive or overflowing bound fails the request handler's initialization.
-- **Disconnect.** On JSON-RPC the reference server ends the wait when the client closes the connection, so a cancelled
-  or abandoned poll releases its waiter at once instead of holding it until `max-wait.millis`. A disconnect that arrives
-  before the wait has registered is not seen, and that wait ends at its own maximum.
-- **JSON-RPC.** For a selected 1.1 caller the JSON-RPC binding passes `currentGeneration` to the request handler, and a
+- **Disconnect.** On JSON-RPC, REST and gRPC the reference server ends the wait when the client closes the connection or
+  cancels the call, so a cancelled or abandoned poll releases its waiter at once instead of holding it until
+  `max-wait.millis`. A disconnect that arrives before the wait has registered is not seen, and that wait ends at its own
+  maximum.
+- **Bindings.** For a selected 1.1 caller the binding passes `currentGeneration` to the request handler (JSON-RPC
+  `params.currentGeneration`, REST query parameter `currentGeneration`, gRPC `GetTaskRequest.current_generation`), and a
   negative value is `InvalidParamsError`. For a selected 1.0 caller `currentGeneration` and `timelineLength` stay
   `UnsupportedOperationError`. The Java client's `pollTask` sets a 90 second local limit (the server default maximum wait is
   30 seconds), so a server whose `max-wait.millis` is above about 85 seconds ends the client's poll with a deadline failure.
-  The REST and gRPC bindings still reject the parameter with `UnsupportedOperationError`.
+  The JSON-RPC, REST and gRPC client transports all enforce that limit on a poll and cancel the call when it expires.
+- **Delivery version.** An explicit webhook delivery version in a send, streaming send or create-configuration request
+  (JSON-RPC and REST `protocolVersion`, gRPC `protocol_version`) is accepted for a selected 1.1 caller and rejected with
+  `UnsupportedOperationError` for a selected 1.0 caller on every binding.
 
 ### Tuning Guidelines
 

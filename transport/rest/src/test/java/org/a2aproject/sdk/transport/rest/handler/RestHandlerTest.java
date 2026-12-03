@@ -40,8 +40,10 @@ import org.a2aproject.sdk.spec.Artifact;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
+import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.Task;
+import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskQueryParams;
 import org.a2aproject.sdk.spec.TimelineEntry;
 import mutiny.zero.ZeroPublisher;
@@ -210,21 +212,50 @@ public class RestHandlerTest extends AbstractA2ARequestHandlerTest {
     }
 
     @Test
-    void selected11DeliveryVersionLongPollAndCursorStayRejectedBeforeCustomHandler() throws InterruptedException {
+    void selected11DeliveryVersionReachesTheCoreForSendStreamingSendAndCreateConfig() throws InterruptedException {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
         AgentCard card11 = selected11Card();
         RestHandler handler = new RestHandler(card11, createCacheMetadata(card11), customHandler, internalExecutor);
+        Mockito.doReturn(MINIMAL_TASK).when(customHandler).onSendInput(Mockito.any(), Mockito.any());
+        Mockito.doNothing().when(customHandler).authorizeTaskAccess(Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.doReturn(ZeroPublisher.fromItems(MINIMAL_TASK)).when(customHandler)
+                .onSendInputStream(Mockito.any(), Mockito.any());
+        Mockito.doAnswer(invocation -> invocation.getArgument(0)).when(customHandler)
+                .onCreateTaskPushNotificationConfig(Mockito.any(), Mockito.any());
 
         RestHandler.HTTPRestResponse unary = handler.sendMessage(selected11Context(), "", DELIVERY_VERSION_BODY);
         List<String> streamed = drain(handler.sendStreamingMessage(selected11Context(), "", DELIVERY_VERSION_BODY));
-        RestHandler.HTTPRestResponse longPoll = handler.getTask(selected11Context(), "", "task-1", null, null, "4");
-        RestHandler.HTTPRestResponse cursor = handler.subscribeToTask(selected11Context(), "", "task-1", "3");
+        RestHandler.HTTPRestResponse created = handler.createTaskPushNotificationConfiguration(selected11Context(), "",
+                "{\"url\":\"https://example.com\",\"protocolVersion\":\"1.1\"}", "task-1");
+
+        Assertions.assertEquals(200, unary.getStatusCode(), unary.getBody());
+        Assertions.assertEquals(1, streamed.size(), streamed.toString());
+        Assertions.assertFalse(streamed.get(0).contains("UNSUPPORTED_OPERATION"), streamed.get(0));
+        Assertions.assertEquals(201, created.getStatusCode(), created.getBody());
+        ArgumentCaptor<SendInputParams> sends = ArgumentCaptor.forClass(SendInputParams.class);
+        Mockito.verify(customHandler).onSendInput(sends.capture(), Mockito.any());
+        Assertions.assertEquals("1.0", sends.getValue().configuration().taskPushNotificationConfig().protocolVersion());
+        Mockito.verify(customHandler).onSendInputStream(Mockito.any(), Mockito.any());
+        ArgumentCaptor<TaskPushNotificationConfig> configs = ArgumentCaptor.forClass(TaskPushNotificationConfig.class);
+        Mockito.verify(customHandler).onCreateTaskPushNotificationConfig(configs.capture(), Mockito.any());
+        Assertions.assertEquals("1.1", configs.getValue().protocolVersion());
+    }
+
+    @Test
+    void selected10DeliveryVersionIsRejectedAtEveryCallSiteBeforeTheCore() throws InterruptedException {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        RestHandler handler = new RestHandler(CARD, createCacheMetadata(), customHandler, internalExecutor);
+        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.0");
+
+        RestHandler.HTTPRestResponse unary = handler.sendMessage(context, "", DELIVERY_VERSION_BODY);
+        List<String> streamed = drain(handler.sendStreamingMessage(context, "", DELIVERY_VERSION_BODY));
+        RestHandler.HTTPRestResponse created = handler.createTaskPushNotificationConfiguration(context, "",
+                "{\"url\":\"https://example.com\",\"protocolVersion\":\"1.1\"}", "task-1");
 
         Assertions.assertTrue(unary.getBody().contains("UNSUPPORTED_OPERATION"), unary.getBody());
         Assertions.assertEquals(1, streamed.size(), streamed.toString());
         Assertions.assertTrue(streamed.get(0).contains("UNSUPPORTED_OPERATION"), streamed.get(0));
-        Assertions.assertTrue(longPoll.getBody().contains("UNSUPPORTED_OPERATION"), longPoll.getBody());
-        Assertions.assertTrue(cursor.getBody().contains("UNSUPPORTED_OPERATION"), cursor.getBody());
+        Assertions.assertTrue(created.getBody().contains("UNSUPPORTED_OPERATION"), created.getBody());
         Mockito.verifyNoInteractions(customHandler);
     }
 
@@ -254,28 +285,83 @@ public class RestHandlerTest extends AbstractA2ARequestHandlerTest {
     }
 
     @Test
-    void unsupportedTaskQueryOptionsAreRejectedBeforeRequestHandler() {
-        RequestHandler customHandler = Mockito.mock(RequestHandler.class);
+    void selected11CurrentGenerationReachesTheCoreAndNegativeIsInvalidParams() {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
         AgentCard card11 = selected11Card();
         RestHandler handler = new RestHandler(card11, createCacheMetadata(card11), customHandler, internalExecutor);
-        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.1");
+        Mockito.doReturn(MINIMAL_TASK).when(customHandler).onGetTask(Mockito.any(), Mockito.any());
 
-        RestHandler.HTTPRestResponse response = handler.getTask(context, "", MINIMAL_TASK.id(), "0", "5", "7");
+        RestHandler.HTTPRestResponse response = handler.getTask(selected11Context(), "", MINIMAL_TASK.id(), "0", "5", "7");
+        RestHandler.HTTPRestResponse zero = handler.getTask(selected11Context(), "", MINIMAL_TASK.id(), null, null, "0");
+        RestHandler.HTTPRestResponse negative = handler.getTask(selected11Context(), "", MINIMAL_TASK.id(), null, null, "-1");
 
-        Assertions.assertTrue(response.getBody().contains("UNSUPPORTED_OPERATION"));
+        Assertions.assertEquals(200, response.getStatusCode(), response.getBody());
+        Assertions.assertEquals(200, zero.getStatusCode(), zero.getBody());
+        Assertions.assertEquals(422, negative.getStatusCode(), negative.getBody());
+        Assertions.assertTrue(negative.getBody().contains("INVALID_ARGUMENT"), negative.getBody());
+        ArgumentCaptor<TaskQueryParams> captor = ArgumentCaptor.forClass(TaskQueryParams.class);
+        Mockito.verify(customHandler, Mockito.times(2)).onGetTask(captor.capture(), Mockito.any());
+        Assertions.assertEquals(7L, captor.getAllValues().get(0).currentGeneration());
+        Assertions.assertEquals(5, captor.getAllValues().get(0).timelineLength());
+        Assertions.assertEquals(0L, captor.getAllValues().get(1).currentGeneration());
+    }
+
+    @Test
+    void selected10CurrentGenerationStaysUnsupportedBeforeTheCore() {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        RestHandler handler = new RestHandler(CARD, createCacheMetadata(), customHandler, internalExecutor);
+        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.0");
+
+        for (String generation : List.of("0", "7")) {
+            RestHandler.HTTPRestResponse response = handler.getTask(context, "", MINIMAL_TASK.id(), null, null, generation);
+            Assertions.assertTrue(response.getBody().contains("UNSUPPORTED_OPERATION"), response.getBody());
+        }
+        // Unchanged 1.0 behaviour: a negative value is rejected as invalid params while parsing.
+        RestHandler.HTTPRestResponse negative = handler.getTask(context, "", MINIMAL_TASK.id(), null, null, "-1");
+        Assertions.assertTrue(negative.getBody().contains("INVALID_ARGUMENT"), negative.getBody());
         Mockito.verify(customHandler, Mockito.never()).onGetTask(Mockito.any(), Mockito.any());
     }
 
     @Test
-    void selected11CursorIsRejectedBeforeCustomHandler() {
+    void selected11CursorReachesCustomHandlerIncludingZeroAndBadValuesAreInvalidParams() throws InterruptedException {
         RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
         AgentCard card11 = selected11Card();
         RestHandler handler = new RestHandler(card11, createCacheMetadata(card11), customHandler, internalExecutor);
-        ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.1");
+        Mockito.doNothing().when(customHandler).authorizeTaskAccess(Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.doReturn(ZeroPublisher.fromItems(MINIMAL_TASK)).when(customHandler)
+                .onObserveTask(Mockito.any(), Mockito.any());
 
-        RestHandler.HTTPRestResponse response = handler.subscribeToTask(context, "", "task-1", "3");
+        for (String cursor : List.of("3", "0")) {
+            Assertions.assertEquals(1, drain(handler.subscribeToTask(selected11Context(), "", "task-1", cursor)).size());
+        }
+        Assertions.assertEquals(1, drain(handler.subscribeToTask(selected11Context(), "", "task-1", null)).size());
 
-        Assertions.assertTrue(response.getBody().contains("UNSUPPORTED_OPERATION"));
+        ArgumentCaptor<ObserveTaskParams> captor = ArgumentCaptor.forClass(ObserveTaskParams.class);
+        Mockito.verify(customHandler, Mockito.times(3)).onObserveTask(captor.capture(), Mockito.any());
+        Assertions.assertEquals(3L, captor.getAllValues().get(0).lastSeenGeneration());
+        Assertions.assertEquals(0L, captor.getAllValues().get(1).lastSeenGeneration());
+        Assertions.assertNull(captor.getAllValues().get(2).lastSeenGeneration());
+        for (String bad : List.of("-1", "abc")) {
+            RestHandler.HTTPRestResponse response = handler.subscribeToTask(selected11Context(), "", "task-1", bad);
+            Assertions.assertEquals(422, response.getStatusCode(), response.getBody());
+            Assertions.assertTrue(response.getBody().contains("INVALID_ARGUMENT"), response.getBody());
+        }
+        Mockito.verify(customHandler, Mockito.times(3)).onObserveTask(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    void selected10AndSelected03CursorsAreUnsupportedBeforeAnyCoreCallIncludingNegative() {
+        RequestHandler customHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        RestHandler handler = new RestHandler(CARD, createCacheMetadata(), customHandler, internalExecutor);
+
+        for (String version : List.of("1.0", "0.3")) {
+            ServerCallContext context = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), version);
+            for (String cursor : List.of("0", "3", "1000", "-1")) {
+                RestHandler.HTTPRestResponse response = handler.subscribeToTask(context, "", "task-1", cursor);
+                Assertions.assertTrue(response.getBody().contains("UNSUPPORTED_OPERATION"),
+                        version + " " + cursor + " " + response.getBody());
+            }
+        }
         Mockito.verifyNoInteractions(customHandler);
     }
 

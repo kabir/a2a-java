@@ -93,6 +93,8 @@ public class A2AServerRoutesTest {
     private RoutingContext mockRoutingContext;
     private HttpServerRequest mockRequest;
     private HttpServerResponse mockResponse;
+    /** How many close handlers the route under test may arm: only the unary GetTask route arms one. */
+    private int maxCloseHandlers;
     private MultiMap mockHeaders;
     private MultiMap mockParams;
     private RequestBody mockRequestBody;
@@ -650,6 +652,8 @@ public class A2AServerRoutesTest {
         info.addProperty("reason", reason);
         info.add("metadata", metadata);
         assertEquals(expected, JsonParser.parseString(body.getValue()));
+        // P4-T08: only the unary GetTask route arms a disconnect watch (a close handler).
+        verify(mockResponse, org.mockito.Mockito.atMost(maxCloseHandlers)).closeHandler(any());
         verifyNoMoreInteractions(mockResponse);
         verifyNoInteractions(validationHandler);
     }
@@ -669,6 +673,7 @@ public class A2AServerRoutesTest {
 
     @Test
     public void testGetTaskRawInputValidationOrder() {
+        maxCloseHandlers = 1;
         assertBadTaskPath(rc -> routes.getTask(rc));
         for (String history : new String[] {"", "bad", "2147483648"}) {
             for (int conflict = 0; conflict < 3; conflict++) {
@@ -826,6 +831,7 @@ public class A2AServerRoutesTest {
     @MethodSource("taskAndRawValues")
     public void testGetTaskForwardsRawPathAndQueryValues(@Nullable String taskId, @Nullable String raw) {
         setUp();
+        maxCloseHandlers = 1;
         when(mockRoutingContext.pathParam("taskId")).thenReturn(taskId);
         if (raw != null) {
             mockParams.set("historyLength", raw).set("timelineLength", raw).set("currentGeneration", raw);
@@ -991,6 +997,8 @@ public class A2AServerRoutesTest {
         verify(mockResponse).setStatusCode(422);
         verify(mockResponse).putHeader(io.vertx.core.http.HttpHeaders.CONTENT_TYPE, APPLICATION_JSON);
         verify(mockResponse).end(error.getBody());
+        // P4-T08: only the unary GetTask route arms a disconnect watch (a close handler).
+        verify(mockResponse, org.mockito.Mockito.atMost(maxCloseHandlers)).closeHandler(any());
         verifyNoMoreInteractions(mockResponse);
     }
 

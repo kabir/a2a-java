@@ -115,8 +115,10 @@ class Phase2PublicClientTest {
             assertFalse(fullyKnown.taskEvidence().get(0).unknownSkipped());
             assertThrows(org.a2aproject.sdk.spec.A2AClientException.class,
                     () -> transport.getTaskDecoded(new TaskQueryParams("malformed"), null));
-            assertThrows(UnsupportedOperationException.class, () -> transport.getTaskDecoded(
-                    new TaskQueryParams("task-a", null, null, 7L, null), null));
+            // P4-T08: a selected 1.1 transport sends the generation floor instead of rejecting it locally.
+            transport.getTaskDecoded(new TaskQueryParams("task-a", null, null, 7L, null), null);
+            assertTrue(peer.getTaskRequest.get().hasCurrentGeneration());
+            assertEquals(7L, peer.getTaskRequest.get().getCurrentGeneration());
             assertTrue(peer.versions.stream().allMatch("1.1"::equals));
             transport.close();
         }
