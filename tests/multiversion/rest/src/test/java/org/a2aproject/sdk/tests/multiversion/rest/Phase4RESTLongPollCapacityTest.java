@@ -6,11 +6,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.OutputStream;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -27,7 +31,9 @@ import org.a2aproject.sdk.client.http.vertx.VertxA2AHttpClient;
 import org.a2aproject.sdk.client.transport.rest.RestTransport;
 import org.a2aproject.sdk.client.transport.rest.RestTransportConfigBuilder;
 import org.a2aproject.sdk.server.apps.common.Phase4ScenarioSupport;
+import org.a2aproject.sdk.server.apps.common.Phase5WaiterRegistrationProbe;
 import org.a2aproject.sdk.server.apps.common.TestUtilsBean;
+import org.a2aproject.sdk.server.common.quarkus.ReferenceLongPollAdmission;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TransportProtocol;
@@ -47,6 +53,13 @@ public class Phase4RESTLongPollCapacityTest extends Phase4ScenarioSupport {
     /** The Phase 3 REST profile with a registry that holds a single waiter. */
     public static class CapacityOneProfile extends Phase3RestTestProfile {
         @Override
+        protected List<String> extraAlternatives() {
+            List<String> alternatives = new ArrayList<>(super.extraAlternatives());
+            alternatives.add(Phase5MixedTransportAgentCardProducer.class.getName());
+            return alternatives;
+        }
+
+        @Override
         public Map<String, String> getConfigOverrides() {
             Map<String, String> overrides = new HashMap<>(super.getConfigOverrides());
             overrides.put("a2a.long-poll.max-waiters", "1");
@@ -62,6 +75,12 @@ public class Phase4RESTLongPollCapacityTest extends Phase4ScenarioSupport {
 
     @Inject
     RequestHandler requestHandler;
+
+    @Inject
+    ReferenceLongPollAdmission pollAdmission;
+
+    @Inject
+    Phase5BarrierTaskStore barrierTaskStore;
 
     @Override
     protected String transportProtocol() {
@@ -138,6 +157,153 @@ public class Phase4RESTLongPollCapacityTest extends Phase4ScenarioSupport {
         HttpResponse<String> unchanged = again.get(MAX_WAIT_MILLIS + 6000, TimeUnit.MILLISECONDS);
         assertEquals(200, unchanged.statusCode(), unchanged.body());
         assertTrue(awaitWaiters(0, 3000), "no waiter may be left behind");
+    }
+
+    @Test
+    public void blockedInitialReadUsesTheLaneAndDisconnectBeforeRegistrationPreservesWorkerContext() throws Exception {
+        Task base = createWorkingTask();
+        Phase5WaiterRegistrationProbe registrations = Phase5WaiterRegistrationProbe.install(requestHandler, base.id());
+        barrierTaskStore.blockNextSnapshot(base.id());
+        Socket disconnected = null;
+        try {
+            disconnected = new Socket("localhost", 8081);
+            OutputStream output = disconnected.getOutputStream();
+            output.write(("GET /tasks/" + base.id() + "?currentGeneration=" + base.generation()
+                    + " HTTP/1.1\r\nHost: localhost\r\nA2A-Version: 1.1\r\nConnection: close\r\n\r\n")
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            output.flush();
+            assertTrue(barrierTaskStore.awaitBlockedRead(5, TimeUnit.SECONDS), "the initial authority read is blocked");
+            assertEquals(1, pollAdmission.admittedCount());
+            assertEquals(0, longPollWaiterCount(), "the waiter is not registered until the blocked read returns");
+
+            int resolutionsBeforeInvalidHistory = Phase5MixedTransportAgentCardProducer.RESOLUTIONS.get();
+            HttpResponse<String> invalidHistory = HttpClient.newHttpClient().send(HttpRequest.newBuilder()
+                    .uri(URI.create(transportUrl() + "/tasks/" + base.id() + "?historyLength=-1&currentGeneration="
+                            + base.generation()))
+                    .header("A2A-Version", "1.1").GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(422, invalidHistory.statusCode(), invalidHistory.body());
+            assertTrue(invalidHistory.body().contains("Invalid history length"), invalidHistory.body());
+            assertEquals(resolutionsBeforeInvalidHistory + 1,
+                    Phase5MixedTransportAgentCardProducer.RESOLUTIONS.get(),
+                    "a dynamic card resolver is not retried after guarded validation fails");
+
+            HttpResponse<String> malformedHistory = HttpClient.newHttpClient().send(HttpRequest.newBuilder()
+                    .uri(URI.create(transportUrl() + "/tasks/" + base.id() + "?historyLength=abc&currentGeneration="
+                            + base.generation()))
+                    .header("A2A-Version", "1.1").GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(422, malformedHistory.statusCode(), malformedHistory.body());
+            assertTrue(malformedHistory.body().contains("bad historyLength"), malformedHistory.body());
+            assertEquals(resolutionsBeforeInvalidHistory + 1,
+                    Phase5MixedTransportAgentCardProducer.RESOLUTIONS.get(),
+                    "malformed history is rejected before card resolution");
+
+            HttpResponse<String> invalid = HttpClient.newHttpClient().send(poll(base.id(), -1),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(422, invalid.statusCode(), invalid.body());
+            assertTrue(invalid.body().contains("INVALID_PARAMS"), invalid.body());
+
+            HttpResponse<String> refused = HttpClient.newHttpClient().send(poll(base.id(), base.generation()),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(500, refused.statusCode(), refused.body());
+            assertTrue(refused.body().contains("Too many concurrent long-poll requests"), refused.body());
+
+            HttpResponse<String> ordinary = HttpClient.newHttpClient().send(HttpRequest.newBuilder()
+                    .uri(URI.create(transportUrl() + "/tasks/" + base.id()))
+                    .header("A2A-Version", "1.1").GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, ordinary.statusCode(), ordinary.body());
+
+            disconnected.close();
+            assertTrue(awaitBlockedCallDisconnect(5000),
+                    "this request's retained request-scoped evidence records its response close");
+            assertTrue(barrierTaskStore.blockedCallCancelled(), "cancellation reached this call before releasing its worker");
+            assertEquals(1, pollAdmission.admittedCount(), "the worker keeps its permit while the read is blocked");
+            assertEquals(0, longPollWaiterCount(), "the cancelled request has not registered a waiter");
+            assertEquals(0, barrierTaskStore.blockedCallDestructions(),
+                    "the request context remains alive while the initial read is blocked");
+            barrierTaskStore.releaseBlockedRead();
+            assertTrue(barrierTaskStore.awaitReadExit(5, TimeUnit.SECONDS),
+                    "the worker retains its request-scoped context through exit");
+            assertTrue(awaitAdmission(0, 5000), "the admission permit is released after the worker exits");
+            assertTrue(awaitWaiters(0, 3000), "a disconnect before waiter registration leaves no waiter");
+            assertTrue(barrierTaskStore.contextWasPreserved(), "request-scoped state remains valid through worker exit");
+            assertTrue(barrierTaskStore.disconnectWasObservedAtReadExit(),
+                    "the blocked poll worker sees close evidence for its own call");
+            assertEquals(0, registrations.registrations(), "no transient waiter registration occurred for this task");
+            assertEquals(1, barrierTaskStore.blockedCallSnapshotReads(),
+                    "the disconnected call performs no post-initial authority read");
+            assertEquals(1, barrierTaskStore.blockedCallDestructions(),
+                    "the request context is destroyed exactly once after worker exit");
+        } finally {
+            try {
+                if (disconnected != null) {
+                    disconnected.close();
+                }
+                barrierTaskStore.releaseBlockedRead();
+                if (barrierTaskStore.awaitBlockedRead(0, TimeUnit.MILLISECONDS)) {
+                    assertTrue(barrierTaskStore.awaitReadExit(5, TimeUnit.SECONDS), "blocked worker must exit");
+                    assertTrue(awaitAdmission(0, 5000), "blocked worker must release its permit");
+                }
+            } finally {
+                registrations.close();
+            }
+        }
+    }
+
+    @Test
+    public void restAndJsonRpcFrontDoorsShareTheSameProcessAdmissionLane() throws Exception {
+        Task base = createWorkingTask();
+        barrierTaskStore.blockNextSnapshot(base.id());
+        Socket heldRestPoll = new Socket("localhost", 8081);
+        try {
+            OutputStream output = heldRestPoll.getOutputStream();
+            output.write(("GET /tasks/" + base.id() + "?currentGeneration=" + base.generation()
+                    + " HTTP/1.1\r\nHost: localhost\r\nA2A-Version: 1.1\r\nConnection: close\r\n\r\n")
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            output.flush();
+            assertTrue(barrierTaskStore.awaitBlockedRead(5, TimeUnit.SECONDS), "the REST initial read is blocked");
+            assertEquals(1, pollAdmission.admittedCount());
+
+            String body = "{\"jsonrpc\":\"2.0\",\"id\":\"p5-mixed\",\"method\":\"GetTask\",\"params\":"
+                    + "{\"id\":\"" + base.id() + "\",\"currentGeneration\":" + base.generation() + "}}";
+            HttpResponse<String> refusedJsonRpc = HttpClient.newHttpClient().send(HttpRequest.newBuilder()
+                    .uri(URI.create(transportUrl() + "/"))
+                    .header("Content-Type", "application/json").header("A2A-Version", "1.1")
+                    .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+            JsonObject response = JsonParser.parseString(refusedJsonRpc.body()).getAsJsonObject();
+            assertEquals(-32603, response.getAsJsonObject("error").get("code").getAsInt(), response.toString());
+            assertTrue(response.getAsJsonObject("error").get("message").getAsString()
+                    .contains("Too many concurrent long-poll requests"), response.toString());
+            assertEquals(1, pollAdmission.admittedCount(), "the refused JSON-RPC request owns no permit");
+
+            HttpResponse<String> ordinary = HttpClient.newHttpClient().send(HttpRequest.newBuilder()
+                    .uri(URI.create(transportUrl() + "/tasks/" + base.id()))
+                    .header("A2A-Version", "1.1").GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, ordinary.statusCode(), ordinary.body());
+        } finally {
+            heldRestPoll.close();
+            barrierTaskStore.releaseBlockedRead();
+        }
+        assertTrue(barrierTaskStore.awaitReadExit(5, TimeUnit.SECONDS));
+        assertTrue(awaitAdmission(0, 5000));
+        assertTrue(awaitWaiters(0, 3000));
+        assertTrue(barrierTaskStore.contextWasPreserved());
+    }
+
+    private boolean awaitAdmission(int expected, long timeoutMillis) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (pollAdmission.admittedCount() != expected && System.nanoTime() < deadline) {
+            Thread.sleep(5);
+        }
+        return pollAdmission.admittedCount() == expected;
+    }
+
+    private boolean awaitBlockedCallDisconnect(long timeoutMillis) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while ((!barrierTaskStore.blockedCallDisconnected() || !barrierTaskStore.blockedCallCancelled())
+                && System.nanoTime() < deadline) {
+            Thread.sleep(5);
+        }
+        return barrierTaskStore.blockedCallDisconnected() && barrierTaskStore.blockedCallCancelled();
     }
 
     private HttpRequest poll(String taskId, long currentGeneration) {

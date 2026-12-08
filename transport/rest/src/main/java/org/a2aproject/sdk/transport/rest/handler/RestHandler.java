@@ -606,6 +606,91 @@ public class RestHandler {
     }
 
     /**
+     * Runs the existing GetTask parameter, card and version checks without reading the task authority. Reference
+     * routes use this before admitting a guarded poll so invalid requests keep their usual precedence when the lane
+     * is full. The normal handler repeats these inexpensive checks on the admitted worker.
+     */
+    public @Nullable GuardedGetTaskPreparation prepareGuardedGetTask(ServerCallContext context, String tenant,
+            @Nullable String taskId,
+            @Nullable String historyLength, @Nullable String timelineLength, @Nullable String currentGeneration) {
+        if (currentGeneration == null) {
+            return null;
+        }
+        String requiredTaskId = requireNonBlankParam(taskId);
+        if (requiredTaskId == null) {
+            return new GuardedGetTaskPreparation(null,
+                    createErrorResponse(new InvalidParamsError("bad task id"), context.getVersionPolicy()));
+        }
+        Integer parsedHistoryLength = null;
+        Integer parsedTimelineLength = null;
+        Long parsedCurrentGeneration;
+        try {
+            if (historyLength != null) {
+                parsedHistoryLength = Integer.valueOf(historyLength);
+            }
+        } catch (NumberFormatException e) {
+            return new GuardedGetTaskPreparation(null,
+                    createErrorResponse(new InvalidParamsError("bad historyLength"), context.getVersionPolicy()));
+        }
+        try {
+            if (timelineLength != null) {
+                parsedTimelineLength = Integer.valueOf(timelineLength);
+                if (parsedTimelineLength < 0) {
+                    throw new NumberFormatException("negative timelineLength");
+                }
+            }
+            parsedCurrentGeneration = Long.valueOf(currentGeneration);
+            if (parsedCurrentGeneration < 0) {
+                throw new NumberFormatException("negative currentGeneration");
+            }
+        } catch (NumberFormatException e) {
+            return new GuardedGetTaskPreparation(null,
+                    createErrorResponse(new InvalidParamsError("bad task query option"), context.getVersionPolicy()));
+        }
+        try {
+            EffectiveAgentCard effectiveCard = preflight(tenant, context, AgentCardOperation.none());
+            TaskQueryParams params = new TaskQueryParams(requiredTaskId, parsedHistoryLength, effectiveCard.tenant(),
+                    parsedCurrentGeneration, parsedTimelineLength);
+            rejectUnsupportedQuery(params, context);
+            return new GuardedGetTaskPreparation(new PreparedGuardedGetTask(params), null);
+        } catch (IllegalArgumentException e) {
+            return new GuardedGetTaskPreparation(null,
+                    createErrorResponse(new InvalidParamsError(e.getMessage()), context.getVersionPolicy()));
+        } catch (A2AError e) {
+            return new GuardedGetTaskPreparation(null, createErrorResponse(e, context.getVersionPolicy()));
+        } catch (Throwable t) {
+            return new GuardedGetTaskPreparation(null,
+                    createErrorResponse(internalError(t), context.getVersionPolicy()));
+        }
+    }
+
+    /** Executes a GetTask which passed {@link #prepareGuardedGetTask} without repeating card attachment. */
+    public HTTPRestResponse getTask(ServerCallContext context, PreparedGuardedGetTask prepared) {
+        try {
+            Task task = requestHandler.onGetTask(prepared.params(), context);
+            if (task != null) {
+                return createSuccessResponse(200, org.a2aproject.sdk.grpc.Task.newBuilder(ProtoUtils.ToProto.task(
+                        VersionedOutputProjector.projectTask(task, context.getVersionPolicy()))),
+                        context.getVersionPolicy());
+            }
+            throw new TaskNotFoundError();
+        } catch (IllegalArgumentException e) {
+            return createErrorResponse(new InvalidParamsError(e.getMessage()), context.getVersionPolicy());
+        } catch (A2AError e) {
+            return createErrorResponse(e, context.getVersionPolicy());
+        } catch (Throwable throwable) {
+            return createErrorResponse(internalError(throwable), context.getVersionPolicy());
+        }
+    }
+
+    public record GuardedGetTaskPreparation(@Nullable PreparedGuardedGetTask prepared,
+            @Nullable HTTPRestResponse failure) {
+    }
+
+    public record PreparedGuardedGetTask(TaskQueryParams params) {
+    }
+
+    /**
      * Lists tasks with optional filtering and pagination.
      *
      * <p>

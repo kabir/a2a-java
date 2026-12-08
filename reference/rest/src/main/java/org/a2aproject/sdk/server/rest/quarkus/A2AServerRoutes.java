@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Flow;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -205,7 +206,11 @@ public class A2AServerRoutes {
         // GET /{tenant}/tasks/{taskId} - Get specific task
         router.getWithRegex("^\\/(?<tenant>[^\\/]*\\/?)tasks\\/(?<taskId>[^:^/]+)$")
             .order(1)
-            .blockingHandler(authenticated(this::getTask), false);
+            .handler(ctx -> {
+                vertxSecurityHelper.installDeferredResponseLifecycle(ctx);
+                ctx.next();
+            })
+            .blockingHandler(authenticatedDeferred(this::getTask), false);
 
         // POST /{tenant}/tasks/{taskId}:cancel - Cancel task
         router.postWithRegex("^\\/(?<tenant>[^\\/]*\\/?)tasks\\/(?<taskId>[^/]+):cancel$")
@@ -287,6 +292,20 @@ public class A2AServerRoutes {
     }
 
     private Handler<RoutingContext> authenticatedStreaming(Consumer<RoutingContext> action) {
+        return ctx -> {
+            try {
+                vertxSecurityHelper.runInRequestContextDeferred(ctx, () -> action.accept(ctx));
+            } catch (UnauthorizedException | ForbiddenException e) {
+                vertxSecurityHelper.handleAuthError(ctx, e);
+            } catch (A2AError e) {
+                sendResponse(ctx, createVersionedErrorResponse(e, ctx));
+            } catch (Exception e) {
+                VertxSecurityHelper.handleGenericError(ctx);
+            }
+        };
+    }
+
+    private Handler<RoutingContext> authenticatedDeferred(Consumer<RoutingContext> action) {
         return ctx -> {
             try {
                 vertxSecurityHelper.runInRequestContextDeferred(ctx, () -> action.accept(ctx));
@@ -446,10 +465,69 @@ public class A2AServerRoutes {
         String taskId = rc.pathParam("taskId");
         ServerCallContext context = createCallContext(rc, GET_TASK_METHOD);
         HTTPRestResponse response = null;
-        // A blocked unary call (a GetTask long-poll) is released when the client goes away.
-        Runnable endDisconnectWatch = VertxSecurityHelper.watchUnaryDisconnect(rc, context);
+        // The deferred wrapper owns the close handler; this watch must not replace its context cleanup.
+        Runnable endDisconnectWatch = VertxSecurityHelper.watchUnaryRequestDisconnect(rc, context);
+        String tenant = extractTenant(rc);
+        RestHandler.GuardedGetTaskPreparation preparation = context.getVersionPolicy() == ServerVersionPolicy.V1_1
+                ? jsonRestHandler.prepareGuardedGetTask(context, tenant, taskId,
+                        rc.request().params().get(HISTORY_LENGTH_PARAM),
+                        rc.request().params().get("timelineLength"),
+                        rc.request().params().get("currentGeneration"))
+                : null;
+        if (preparation != null) {
+            if (preparation.failure() != null) {
+                endDisconnectWatch.run();
+                HTTPRestResponse failure = preparation.failure();
+                if (!VertxSecurityHelper.completeLongPollOnRequestContext(rc, () -> sendResponse(rc, failure))) {
+                    sendResponse(rc, failure);
+                }
+                return;
+            }
+            RestHandler.PreparedGuardedGetTask prepared = java.util.Objects.requireNonNull(preparation.prepared());
+            if (!VertxSecurityHelper.hasDeferredRequestContext(rc)) {
+                response = jsonRestHandler.getTask(context, prepared);
+                endDisconnectWatch.run();
+                sendResponse(rc, response);
+                return;
+            }
+            try {
+                vertxSecurityHelper.executeLongPoll(rc, () -> {
+                    HTTPRestResponse pollResponse;
+                    try {
+                        pollResponse = jsonRestHandler.getTask(context, prepared);
+                    } catch (Throwable t) {
+                        LOGGER.error("Internal error while processing request", t);
+                        pollResponse = jsonRestHandler.createErrorResponse(new InternalError("Internal error"));
+                    } finally {
+                        endDisconnectWatch.run();
+                    }
+                    HTTPRestResponse completedResponse = pollResponse;
+                    VertxSecurityHelper.completeLongPollOnRequestContext(rc,
+                            () -> sendResponse(rc, completedResponse));
+                }, failure -> {
+                    LOGGER.error("Request context failed while processing guarded GetTask", failure);
+                    endDisconnectWatch.run();
+                    HTTPRestResponse failed = jsonRestHandler.createErrorResponse(new InternalError("Internal error"));
+                    VertxSecurityHelper.completeLongPollOnRequestContext(rc, () -> sendResponse(rc, failed));
+                });
+            } catch (RejectedExecutionException e) {
+                endDisconnectWatch.run();
+                HTTPRestResponse failure = jsonRestHandler.createErrorResponse(new InternalError(
+                        "Too many concurrent long-poll requests; retry later or call GetTask without currentGeneration"));
+                if (!VertxSecurityHelper.completeLongPollOnRequestContext(rc, () -> sendResponse(rc, failure))) {
+                    sendResponse(rc, failure);
+                }
+            } catch (RuntimeException | Error e) {
+                endDisconnectWatch.run();
+                HTTPRestResponse failure = jsonRestHandler.createErrorResponse(new InternalError("Internal error"));
+                if (!VertxSecurityHelper.completeLongPollOnRequestContext(rc, () -> sendResponse(rc, failure))) {
+                    sendResponse(rc, failure);
+                }
+            }
+            return;
+        }
         try {
-            response = jsonRestHandler.getTask(context, extractTenant(rc), taskId,
+            response = jsonRestHandler.getTask(context, tenant, taskId,
                     rc.request().params().get(HISTORY_LENGTH_PARAM), rc.request().params().get("timelineLength"),
                     rc.request().params().get("currentGeneration"));
         } catch (Throwable t) {
@@ -503,6 +581,9 @@ public class A2AServerRoutes {
      * @param response the response to send, or null to end without body
      */
     private void sendResponse(RoutingContext rc, @Nullable HTTPRestResponse response) {
+        if (rc.response().ended() || rc.response().closed()) {
+            return;
+        }
         if (response != null) {
             var httpResponse = rc.response()
                     .setStatusCode(response.getStatusCode())

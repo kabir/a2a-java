@@ -34,6 +34,7 @@ import org.a2aproject.sdk.spec.TaskQueryParams;
 public abstract class RequestContextProbeDecorator implements RequestHandler {
 
     static final List<Boolean> GET_TASK_CONTEXT_ACTIVE = new CopyOnWriteArrayList<>();
+    static final List<ServerCallContext> GET_TASK_CONTEXTS = new CopyOnWriteArrayList<>();
 
     /** One entry per {@code onGetTask} return: {@code active:<principal>} or {@code inactive}. */
     static final List<String> GET_TASK_AFTER = new CopyOnWriteArrayList<>();
@@ -46,6 +47,7 @@ public abstract class RequestContextProbeDecorator implements RequestHandler {
     @Override
     public Task onGetTask(TaskQueryParams params, ServerCallContext context) throws A2AError {
         GET_TASK_CONTEXT_ACTIVE.add(Arc.container().requestContext().isActive());
+        GET_TASK_CONTEXTS.add(context);
         try {
             return delegate.onGetTask(params, context);
         } finally {

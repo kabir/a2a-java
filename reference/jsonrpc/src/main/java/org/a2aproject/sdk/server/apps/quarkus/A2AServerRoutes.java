@@ -84,6 +84,7 @@ import org.a2aproject.sdk.spec.A2AError;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.InternalError;
 import org.a2aproject.sdk.spec.JSONParseError;
+import org.a2aproject.sdk.spec.TaskQueryParams;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.a2aproject.sdk.spec.util.Utils;
@@ -228,6 +229,10 @@ public class A2AServerRoutes {
         router.post("/")
             .consumes(APPLICATION_JSON)
             .handler(BodyHandler.create())
+            .handler(ctx -> {
+                vertxSecurityHelper.installDeferredResponseLifecycle(ctx);
+                ctx.next();
+            })
             .blockingHandler(ctx -> {
                 try {
                     vertxSecurityHelper.runInRequestContextDeferred(ctx, () -> {
@@ -247,6 +252,10 @@ public class A2AServerRoutes {
             router.postWithRegex("^\\/(?<tenant>[^\\/]+)\\/?$")
                 .consumes(APPLICATION_JSON)
                 .handler(BodyHandler.create())
+                .handler(ctx -> {
+                    vertxSecurityHelper.installDeferredResponseLifecycle(ctx);
+                    ctx.next();
+                })
                 .blockingHandler(ctx -> {
                     try {
                         vertxSecurityHelper.runInRequestContextDeferred(ctx,
@@ -387,14 +396,93 @@ public class A2AServerRoutes {
         Multi<? extends A2AResponse<?>> streamingResponse = null;
         A2AErrorResponse error = null;
         A2ARequest<?> request = null;
+        boolean deferredLongPoll = false;
         try {
             request = JSONRPCUtils.parseRequestBody(body, extractTenant(rc), context.getVersionPolicy().protocolVersion());
             context.getState().put(METHOD_NAME_KEY, request.getMethod());
             if (request instanceof NonStreamingJSONRPCRequest nonStreamingRequest) {
                 // A blocked unary call (a GetTask long-poll) is released when the client goes away.
                 Runnable endDisconnectWatch = VertxSecurityHelper.watchDisconnect(rc, context);
+                var preparation = nonStreamingRequest instanceof GetTaskRequest getTaskRequest
+                        && context.getVersionPolicy() == ServerVersionPolicy.V1_1
+                                ? jsonRpcHandler.prepareGuardedGetTask(getTaskRequest, context)
+                                : null;
+                if (preparation != null) {
+                    if (preparation.failure() != null) {
+                        endDisconnectWatch.run();
+                        A2AResponse<?> failure = preparation.failure();
+                        if (VertxSecurityHelper.completeLongPollOnRequestContext(rc,
+                                () -> sendNonStreamingResponse(rc, failure,
+                                        context.getVersionPolicy().protocolVersion()))) {
+                            deferredLongPoll = true;
+                        } else {
+                            nonStreamingResponse = failure;
+                        }
+                    } else if (!VertxSecurityHelper.hasDeferredRequestContext(rc)) {
+                        // Direct route invocations used by embedding applications keep their synchronous behavior.
+                        nonStreamingResponse = processNonStreamingRequest(nonStreamingRequest, context,
+                                java.util.Objects.requireNonNull(preparation.params()));
+                        endDisconnectWatch.run();
+                    } else {
+                    try {
+                        TaskQueryParams preparedPoll = java.util.Objects.requireNonNull(preparation.params());
+                        vertxSecurityHelper.executeLongPoll(rc, () -> {
+                            A2AResponse<?> pollResponse;
+                            try {
+                                pollResponse = processNonStreamingRequest(nonStreamingRequest, context, preparedPoll);
+                            } catch (Throwable t) {
+                                LOGGER.error("Internal error while processing guarded GetTask", t);
+                                pollResponse = new A2AErrorResponse(nonStreamingRequest.getId(),
+                                        new InternalError("Internal error"));
+                            } finally {
+                                endDisconnectWatch.run();
+                            }
+                            A2AResponse<?> completedResponse = pollResponse;
+                            VertxSecurityHelper.completeLongPollOnRequestContext(rc,
+                                    () -> sendNonStreamingResponse(rc, completedResponse,
+                                            context.getVersionPolicy().protocolVersion()));
+                        }, failure -> {
+                            LOGGER.error("Request context failed while processing guarded GetTask", failure);
+                            endDisconnectWatch.run();
+                            A2AResponse<?> failed = new A2AErrorResponse(nonStreamingRequest.getId(),
+                                    new InternalError("Internal error"));
+                            VertxSecurityHelper.completeLongPollOnRequestContext(rc,
+                                    () -> sendNonStreamingResponse(rc, failed,
+                                            context.getVersionPolicy().protocolVersion()));
+                        });
+                        deferredLongPoll = true;
+                    } catch (java.util.concurrent.RejectedExecutionException e) {
+                        endDisconnectWatch.run();
+                        A2AResponse<?> failure = new A2AErrorResponse(nonStreamingRequest.getId(), new InternalError(
+                                "Too many concurrent long-poll requests; retry later or call GetTask without currentGeneration"));
+                        if (VertxSecurityHelper.completeLongPollOnRequestContext(rc,
+                                () -> sendNonStreamingResponse(rc, failure,
+                                        context.getVersionPolicy().protocolVersion()))) {
+                            deferredLongPoll = true;
+                        } else {
+                            nonStreamingResponse = failure;
+                        }
+                    } catch (RuntimeException | Error e) {
+                        endDisconnectWatch.run();
+                        A2AResponse<?> failure = new A2AErrorResponse(nonStreamingRequest.getId(),
+                                new InternalError("Internal error"));
+                        if (VertxSecurityHelper.completeLongPollOnRequestContext(rc,
+                                () -> sendNonStreamingResponse(rc, failure,
+                                        context.getVersionPolicy().protocolVersion()))) {
+                            deferredLongPoll = true;
+                        } else {
+                            nonStreamingResponse = failure;
+                        }
+                    }
+                    }
+                    if (deferredLongPoll) {
+                        return;
+                    }
+                }
                 try {
-                    nonStreamingResponse = processNonStreamingRequest(nonStreamingRequest, context);
+                    if (error == null && nonStreamingResponse == null) {
+                        nonStreamingResponse = processNonStreamingRequest(nonStreamingRequest, context);
+                    }
                 } finally {
                     endDisconnectWatch.run();
                 }
@@ -420,7 +508,9 @@ public class A2AServerRoutes {
             LOGGER.error("Internal error while processing request", t);
             error = new A2AErrorResponse(new InternalError("Internal error"));
         } finally {
-            if (error != null) {
+            if (deferredLongPoll) {
+                // The worker owns completion and releases the deferred context after it exits.
+            } else if (error != null) {
                 rc.response()
                         .setStatusCode(200)
                         .putHeader(CONTENT_TYPE, APPLICATION_JSON)
@@ -444,6 +534,24 @@ public class A2AServerRoutes {
                         .end(serializeResponse(nonStreamingResponse, context.getVersionPolicy().protocolVersion()));
             }
         }
+    }
+
+    private static void sendNonStreamingResponse(RoutingContext rc, A2AResponse<?> response, String version) {
+        if (rc.response().ended() || rc.response().closed()) {
+            return;
+        }
+        String serialized;
+        try {
+            serialized = serializeResponse(response, version);
+        } catch (RuntimeException failure) {
+            LOGGER.error("Failed to serialize JSON-RPC response", failure);
+            serialized = serializeResponse(new A2AErrorResponse(response.getId(), new InternalError("Internal error")),
+                    version);
+        }
+        rc.response()
+                .setStatusCode(200)
+                .putHeader(CONTENT_TYPE, APPLICATION_JSON)
+                .end(serialized);
     }
 
     /**
@@ -553,8 +661,14 @@ public class A2AServerRoutes {
      * @return the JSON-RPC response
      */
     private A2AResponse<?> processNonStreamingRequest(NonStreamingJSONRPCRequest<?> request, ServerCallContext context) {
+        return processNonStreamingRequest(request, context, null);
+    }
+
+    private A2AResponse<?> processNonStreamingRequest(NonStreamingJSONRPCRequest<?> request, ServerCallContext context,
+            @Nullable TaskQueryParams preparedPoll) {
         if (request instanceof GetTaskRequest req) {
-            return jsonRpcHandler.onGetTask(req, context);
+            return preparedPoll == null ? jsonRpcHandler.onGetTask(req, context)
+                    : jsonRpcHandler.onGetTask(req, context, preparedPoll);
         }
         if (request instanceof CancelTaskRequest req) {
             return jsonRpcHandler.onCancelTask(req, context);

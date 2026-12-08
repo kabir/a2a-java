@@ -40,6 +40,31 @@ public class Only11RestPackagingTest extends AbstractOnly11ServerTest {
     TestUtilsBean taskUtils;
 
     @Test
+    public void testStandaloneOrdinaryAndGuardedGetTaskRoutesOverTcp() throws Exception {
+        String taskId = "only11-rest-route-" + java.util.UUID.randomUUID();
+        taskUtils.saveTask(Task.builder().id(taskId).contextId("only11-rest-route-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).generation(2).build());
+        try {
+            HttpClient client = HttpClient.newHttpClient();
+            HttpResponse<String> ordinary = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://localhost:8081/tasks/" + taskId))
+                    .header("A2A-Version", "1.1")
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, ordinary.statusCode(), ordinary.body());
+            assertTrue(ordinary.body().contains(taskId), ordinary.body());
+
+            HttpResponse<String> guarded = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://localhost:8081/tasks/" + taskId + "?currentGeneration=0"))
+                    .header("A2A-Version", "1.1")
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, guarded.statusCode(), guarded.body());
+            assertTrue(guarded.body().contains(taskId), guarded.body());
+        } finally {
+            taskUtils.deleteTask(taskId);
+        }
+    }
+
+    @Test
     @Timeout(value = 30, unit = TimeUnit.SECONDS)
     public void testOneOneSubscribeToTaskWithGetOpensEventStream() throws Exception {
         String taskId = "rest-subscribe-get-test";

@@ -668,6 +668,49 @@ public class JSONRPCHandler {
         }
     }
 
+    /** Executes a request prepared by {@link #prepareGuardedGetTask} without repeating card attachment. */
+    public GetTaskResponse onGetTask(GetTaskRequest request, ServerCallContext context, TaskQueryParams preparedParams) {
+        try {
+            rejectUnsupportedQuery(preparedParams, context);
+            Task task = requestHandler.onGetTask(preparedParams, context);
+            return new GetTaskResponse(request.getId(), task == null ? null
+                    : VersionedOutputProjector.projectTask(task, context.getVersionPolicy()));
+        } catch (A2AError e) {
+            return new GetTaskResponse(request.getId(), e);
+        } catch (Throwable t) {
+            return new GetTaskResponse(request.getId(), internalError(t));
+        }
+    }
+
+    /** Runs the existing GetTask preflight and version checks without reading the task authority. */
+    public @Nullable GuardedGetTaskPreparation prepareGuardedGetTask(GetTaskRequest request, ServerCallContext context) {
+        if (request.getParams() == null || request.getParams().currentGeneration() == null) {
+            return null;
+        }
+        try {
+            TaskQueryParams params = request.getParams();
+            EffectiveAgentCard effective = preflight(params.tenant(), context, AgentCardOperation.none());
+            rejectUnsupportedQuery(params, context);
+            if (context.getEffectiveAgentCard() != null && params.id().isBlank()) {
+                return new GuardedGetTaskPreparation(null,
+                        new GetTaskResponse(request.getId(), new org.a2aproject.sdk.spec.InvalidParamsError(
+                                "id is required")));
+            }
+            TaskQueryParams preparedParams = new TaskQueryParams(params.id(), params.historyLength(), effective.tenant(),
+                    params.currentGeneration(), params.timelineLength());
+            return new GuardedGetTaskPreparation(preparedParams, null);
+        } catch (A2AError e) {
+            return new GuardedGetTaskPreparation(null, new GetTaskResponse(request.getId(), e));
+        } catch (Throwable t) {
+            return new GuardedGetTaskPreparation(null,
+                    new GetTaskResponse(request.getId(), internalError(t)));
+        }
+    }
+
+    public record GuardedGetTaskPreparation(@Nullable TaskQueryParams params,
+            @Nullable GetTaskResponse failure) {
+    }
+
     /**
      * Lists tasks with optional filtering and pagination.
      *

@@ -48,6 +48,10 @@ public class MultiVersionJSONRPCRoutes {
             .order(-1)
             .consumes("application/json")
             .handler(BodyHandler.create())
+            .handler(ctx -> {
+                vertxSecurityHelper.installDeferredResponseLifecycle(ctx);
+                ctx.next();
+            })
             .blockingHandler(ctx -> {
                 try {
                     // JSON-RPC multiplexes streaming and non-streaming methods over a single

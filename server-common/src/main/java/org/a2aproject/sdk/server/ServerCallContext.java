@@ -42,6 +42,7 @@ public class ServerCallContext {
     private final Set<String> activatedExtensions;
     private final @Nullable String requestedProtocolVersion;
     private volatile @Nullable Runnable eventConsumerCancelCallback;
+    private volatile boolean eventConsumerCancelled;
     private volatile @Nullable InterfaceRegistration interfaceRegistration;
 
     /** Attach the immutable endpoint registration, retaining the original requested version. */
@@ -158,8 +159,11 @@ public class ServerCallContext {
      * @param callback the callback to invoke on client disconnect, or null to clear any existing callback
      * @see #invokeEventConsumerCancelCallback()
      */
-    public void setEventConsumerCancelCallback(@Nullable Runnable callback) {
+    public synchronized void setEventConsumerCancelCallback(@Nullable Runnable callback) {
         this.eventConsumerCancelCallback = callback;
+        if (callback != null && eventConsumerCancelled) {
+            callback.run();
+        }
     }
 
     /**
@@ -190,10 +194,16 @@ public class ServerCallContext {
      * @see #setEventConsumerCancelCallback(Runnable)
      * @see org.a2aproject.sdk.server.events.EventConsumer#cancel()
      */
-    public void invokeEventConsumerCancelCallback() {
+    public synchronized void invokeEventConsumerCancelCallback() {
+        eventConsumerCancelled = true;
         Runnable callback = this.eventConsumerCancelCallback;
         if (callback != null) {
             callback.run();
         }
+    }
+
+    /** Returns whether a transport cancellation has reached this request context. */
+    public boolean isEventConsumerCancelled() {
+        return eventConsumerCancelled;
     }
 }

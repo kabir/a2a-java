@@ -1,6 +1,8 @@
 package org.a2aproject.sdk.server.grpc.quarkus;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import jakarta.annotation.security.PermitAll;
 import jakarta.enterprise.event.Observes;
@@ -16,6 +18,7 @@ import io.smallrye.common.annotation.Blocking;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
 import org.a2aproject.sdk.server.ExtendedAgentCard;
 import org.a2aproject.sdk.server.PublicAgentCard;
+import org.a2aproject.sdk.server.common.quarkus.ReferenceLongPollAdmission;
 import org.a2aproject.sdk.server.common.quarkus.VersionRouter;
 import org.a2aproject.sdk.server.multitenancy.AgentCardRouter;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
@@ -85,6 +88,9 @@ import org.jspecify.annotations.Nullable;
 @GrpcService
 @RegisterInterceptor(A2AExtensionsInterceptor.class)
 @RegisterInterceptor(BlockingOffloadInterceptor.class)
+@RegisterInterceptor(GrpcRequestContextLeaseInterceptor.class)
+@RegisterInterceptor(GrpcTerminalDeliveryInterceptor.class)
+@RegisterInterceptor(GrpcTerminalCallbackInterceptor.class)
 @Authenticated
 @Blocking
 public class QuarkusGrpcHandler extends GrpcHandler {
@@ -105,6 +111,12 @@ public class QuarkusGrpcHandler extends GrpcHandler {
 
     @Inject
     ThreadContext threadContext;
+
+    @Inject
+    GrpcWorkerHandoffObserver handoffObserver = new GrpcWorkerHandoffObserver();
+
+    @Inject
+    @Nullable ReferenceLongPollAdmission referenceLongPollAdmission;
 
     /**
      * Constructs a new QuarkusGrpcHandler with CDI-injected dependencies.
@@ -212,8 +224,45 @@ public class QuarkusGrpcHandler extends GrpcHandler {
      */
     @Override
     protected Executor getLongPollExecutor() {
-        Executor workers = Infrastructure.getDefaultWorkerPool();
-        return command -> workers.execute(threadContext.contextualRunnable(command));
+        Executor workers = referenceLongPollAdmission == null
+                ? Infrastructure.getDefaultWorkerPool()
+                : referenceLongPollAdmission::execute;
+        return command -> {
+            GrpcRequestContextLeaseInterceptor.WorkerReference requestContextReference =
+                    GrpcRequestContextLeaseInterceptor.retainForLongPoll();
+            CountDownLatch startGate = new CountDownLatch(1);
+            AtomicBoolean accepted = new AtomicBoolean();
+            try {
+                Runnable contextual = threadContext.contextualRunnable(() -> {
+                    handoffObserver.beforeInvocation(GrpcWorkerHandoffObserver.Handoff.LONG_POLL);
+                    if (requestContextReference.beginInvocation()) {
+                        command.run();
+                    }
+                });
+                workers.execute(() -> {
+                    try {
+                        startGate.await();
+                        if (accepted.get()) {
+                            contextual.run();
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                } catch (Throwable failure) {
+                    if (command instanceof LongPollTask pollTask) {
+                        pollTask.contextFailed(failure);
+                    }
+                    } finally {
+                        requestContextReference.run();
+                    }
+                });
+                accepted.set(true);
+            } catch (RuntimeException | Error failure) {
+                requestContextReference.run();
+                throw failure;
+            } finally {
+                startGate.countDown();
+            }
+        };
     }
 
     @Override

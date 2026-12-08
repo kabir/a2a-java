@@ -29,6 +29,14 @@
             <version>${project.version}</version>
         </dependency>
 
+        <!-- P5-T04 mixed-front-door test: REST and JSON-RPC share the process admission singleton. -->
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>a2a-java-sdk-reference-multiversion-jsonrpc</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+
         <!-- v1.0 test infrastructure (main jar needed for TestUtilsBean etc. at compile time) -->
         <dependency>
             <groupId>${project.groupId}</groupId>

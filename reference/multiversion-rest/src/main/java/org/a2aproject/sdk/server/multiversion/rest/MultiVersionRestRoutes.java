@@ -76,7 +76,11 @@ public class MultiVersionRestRoutes {
         // GET /v1/tasks/{taskId}
         router.getWithRegex("^\\/(?<tenant>[^\\/]+\\/)?tasks\\/(?<taskId>[^:^/]+)$")
             .order(-1)
-            .blockingHandler(versionDispatchNoBody(false,
+            .handler(ctx -> {
+                vertxSecurityHelper.installDeferredResponseLifecycle(ctx);
+                ctx.next();
+            })
+            .blockingHandler(versionDispatchNoBody(true,
                 ctx -> { bridgeTenant(ctx); bridgeTaskId(ctx); },
                 ctx -> v10Routes.getTask(ctx),
                 ctx -> v03Routes.get().getTask(ctx)), false);

@@ -116,6 +116,13 @@ public class Phase4GRPCLongPollCapacityTest extends Phase4ScenarioSupport {
             CompletableFuture<org.a2aproject.sdk.grpc.Task> held = CompletableFuture.supplyAsync(() -> stub.getTask(atHead));
             assertTrue(awaitWaiters(1, 3000), "the first poll must hold the only waiter slot");
 
+            StatusRuntimeException invalidId = assertThrows(StatusRuntimeException.class,
+                    () -> stub.getTask(GetTaskRequest.newBuilder().setId(" ").setCurrentGeneration(0).build()));
+            assertEquals(Status.Code.INVALID_ARGUMENT, invalidId.getStatus().getCode(), invalidId.toString());
+            assertTrue(String.valueOf(invalidId.getStatus().getDescription()).contains("id is required"),
+                    "task ID validation precedes the full-lane capacity error: " + invalidId);
+            assertEquals(1, longPollWaiterCount(), "invalid input does not consume or disturb the held waiter");
+
             long start = System.nanoTime();
             StatusRuntimeException full = assertThrows(StatusRuntimeException.class, () -> stub.getTask(atHead));
             long elapsed = elapsedSince(start);

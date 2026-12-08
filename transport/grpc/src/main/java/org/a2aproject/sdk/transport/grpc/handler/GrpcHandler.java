@@ -16,6 +16,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Flow;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
@@ -267,6 +269,9 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             ServerCallContext context = createCallContext(responseObserver, tenant);
             TaskQueryParams params = FromProto.taskQueryParams(
                     request.toBuilder().setTenant(canonicalTenant(context)).build());
+            if (context.getEffectiveAgentCard() != null && params.id().isBlank()) {
+                throw new InvalidParamsError("id is required");
+            }
             rejectUnsupportedQuery(params, context);
             // The cancel handler must be set while the service method is still running, so it is armed here.
             Runnable disarmDisconnectWatch = watchUnaryDisconnect(responseObserver, context);
@@ -275,8 +280,19 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             } else {
                 // A long-poll blocks its thread for up to the maximum wait: it must not hold the caller's thread.
                 try {
-                    getLongPollExecutor().execute(() -> readTask(params, context, responseObserver,
-                            disarmDisconnectWatch));
+                    LongPollTask pollTask = new LongPollTask(
+                            () -> readTask(params, context, responseObserver, disarmDisconnectWatch), failure -> {
+                                disarmDisconnectWatch.run();
+                                if (!(responseObserver instanceof ServerCallStreamObserver<?> callObserver)
+                                        || !callObserver.isCancelled()) {
+                                    handleInternalError(responseObserver, failure);
+                                }
+                            });
+                    getLongPollExecutor().execute(pollTask);
+                } catch (RejectedExecutionException e) {
+                    disarmDisconnectWatch.run();
+                    handleError(responseObserver, new InternalError(
+                            "Too many concurrent long-poll requests; retry later or call GetTask without currentGeneration"));
                 } catch (RuntimeException | Error e) {
                     disarmDisconnectWatch.run();
                     throw e;
@@ -348,6 +364,26 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
     /** The executor on which a possibly long-waiting read runs; it defaults to {@link #getExecutor()}. */
     protected Executor getLongPollExecutor() {
         return getExecutor();
+    }
+
+    /** Runnable handoff that lets reference executors report failures installing/restoring worker context. */
+    protected final class LongPollTask implements Runnable {
+        private final Runnable invocation;
+        private final Consumer<Throwable> contextFailure;
+
+        private LongPollTask(Runnable invocation, Consumer<Throwable> contextFailure) {
+            this.invocation = invocation;
+            this.contextFailure = contextFailure;
+        }
+
+        @Override
+        public void run() {
+            invocation.run();
+        }
+
+        public void contextFailed(Throwable failure) {
+            contextFailure.accept(failure);
+        }
     }
 
     @Override

@@ -1,21 +1,27 @@
 package org.a2aproject.sdk.server.common.quarkus;
 
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 
 import io.quarkus.arc.Arc;
+import io.quarkus.arc.ClientProxy;
 import io.quarkus.arc.InjectableContext;
 import io.quarkus.arc.ManagedContext;
 import io.quarkus.security.identity.CurrentIdentityAssociation;
 import io.quarkus.vertx.http.runtime.security.ChallengeData;
 import io.quarkus.vertx.http.runtime.security.HttpAuthenticator;
 import io.vertx.core.Context;
+import io.vertx.core.Vertx;
 import io.vertx.ext.web.RoutingContext;
 import org.a2aproject.sdk.server.ServerCallContext;
+import org.eclipse.microprofile.context.ThreadContext;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -75,12 +81,23 @@ public final class VertxSecurityHelper {
 
     /** Routing-context key of the disconnect hook that {@link #watchDisconnect} installs. */
     private static final String DISCONNECT_HOOK_KEY = VertxSecurityHelper.class.getName() + ".disconnectHook";
+    private static final String DEFERRED_CONTEXT_KEY = VertxSecurityHelper.class.getName() + ".deferredContext";
+    private static final String RESPONSE_LIFECYCLE_KEY = VertxSecurityHelper.class.getName() + ".responseLifecycle";
 
     @Inject
     Instance<HttpAuthenticator> httpAuthenticator;
 
     @Inject
     Instance<CurrentIdentityAssociation> currentIdentityAssociation;
+
+    @Inject
+    Instance<ReferenceLongPollAdmission> referenceLongPollAdmissions;
+
+    @Inject
+    Instance<ThreadContext> threadContexts;
+
+    @Inject
+    Instance<ReferenceHttpPollCall> referenceHttpPollCalls;
 
     public VertxSecurityHelper() {
         // CDI-managed constructor
@@ -185,6 +202,17 @@ public final class VertxSecurityHelper {
             throw new IllegalStateException(
                     "Cannot perform blocking authentication on event loop thread. Use blockingHandler().");
         }
+        ResponseLifecycle lifecycle = installDeferredResponseLifecycle(ctx);
+        if (ctx.response().ended()) {
+            lifecycle.markEnded();
+            ctx.remove(RESPONSE_LIFECYCLE_KEY);
+            return;
+        }
+        if (ctx.response().closed()) {
+            lifecycle.markClosed();
+            ctx.remove(RESPONSE_LIFECYCLE_KEY);
+            return;
+        }
         ManagedContext requestContext = Arc.container().requestContext();
         // If already active, capture the existing state; otherwise activate a fresh context.
         // Either way we take ownership of destruction — deactivate() in finally prevents any
@@ -195,30 +223,43 @@ public final class VertxSecurityHelper {
                 ? requestContext.getState()
                 : requestContext.activate();
 
-        AtomicBoolean destroyed = new AtomicBoolean(false);
-        Runnable cleanup = () -> {
-            if (destroyed.compareAndSet(false, true)) {
-                requestContext.destroy(state);
-            }
-        };
-
-        ctx.response().endHandler(v -> cleanup.run());
-        // A response has one close handler, so a client disconnect is delivered to a watch registered with
-        // watchDisconnect from here, ahead of the cleanup. A failing hook must not skip the cleanup.
-        ctx.response().closeHandler(v -> {
+        ReferenceHttpPollCall callEvidence = referenceHttpPollCalls == null || referenceHttpPollCalls.isUnsatisfied()
+                ? null : ClientProxy.unwrap(referenceHttpPollCalls.get());
+        DeferredRequestContext deferredContext = new DeferredRequestContext(requestContext, state, callEvidence,
+                Vertx.currentContext(), () -> {
+                    ctx.remove(DEFERRED_CONTEXT_KEY);
+                    ctx.remove(RESPONSE_LIFECYCLE_KEY);
+                });
+        ctx.put(DEFERRED_CONTEXT_KEY, deferredContext);
+        Runnable cleanup = deferredContext::finish;
+        lifecycle.attach(() -> {
             try {
+                deferredContext.disconnect();
+                deferredContext.markCallDisconnected();
                 fireDisconnect(ctx);
             } finally {
+                if (referenceLongPollAdmissions != null && !referenceLongPollAdmissions.isUnsatisfied()) {
+                    referenceLongPollAdmissions.get().recordObservedDisconnect();
+                }
                 cleanup.run();
             }
-        });
+        }, cleanup);
 
         try {
-            if (!httpAuthenticator.isUnsatisfied()) {
+            if (lifecycle.isClosed() || lifecycle.isEnded() || ctx.response().closed() || ctx.response().ended()) {
+                if (ctx.response().ended()) {
+                    lifecycle.markEnded();
+                } else {
+                    lifecycle.markClosed();
+                }
+                cleanup.run();
+            } else if (!httpAuthenticator.isUnsatisfied()) {
                 var identity = httpAuthenticator.get().attemptAuthentication(ctx).await().indefinitely();
                 currentIdentityAssociation.get().setIdentity(identity);
             }
-            task.run();
+            if (!lifecycle.isClosed() && !lifecycle.isEnded() && !ctx.response().closed() && !ctx.response().ended()) {
+                task.run();
+            }
         } catch (Throwable t) {
             // Destroy bean instances immediately on error. The subsequent deactivate() in the
             // finally block is still needed to detach the (now-empty) context from the worker
@@ -230,6 +271,289 @@ public final class VertxSecurityHelper {
             // lifecycle manager when this thread returns) sees isActive() == false and skips its
             // own destroy(). Destruction is handled exclusively by the cleanup registered above.
             requestContext.deactivate();
+            deferredContext.releaseSubmitter();
+        }
+    }
+
+    /** Installs response close ownership before a blocking route is dispatched when the route can do so. */
+    public ResponseLifecycle installDeferredResponseLifecycle(RoutingContext ctx) {
+        Object existing = ctx.get(RESPONSE_LIFECYCLE_KEY);
+        if (existing instanceof ResponseLifecycle lifecycle) {
+            // A blocking route can replace response handlers during dispatch; reassert this owner on worker entry,
+            // then reconcile states Vert.x does not replay to a later handler registration.
+            installResponseLifecycleHandlers(ctx, lifecycle);
+            return lifecycle;
+        }
+        ResponseLifecycle lifecycle = new ResponseLifecycle();
+        ctx.put(RESPONSE_LIFECYCLE_KEY, lifecycle);
+        installResponseLifecycleHandlers(ctx, lifecycle);
+        return lifecycle;
+    }
+
+    private static void installResponseLifecycleHandlers(RoutingContext ctx, ResponseLifecycle lifecycle) {
+        ctx.response().closeHandler(ignored -> lifecycle.close(ctx.response().ended()));
+        ctx.response().endHandler(ignored -> lifecycle.end(ctx.response().closed(), ctx.response().ended()));
+        reconcileResponseLifecycle(ctx, lifecycle);
+    }
+
+    private static void reconcileResponseLifecycle(RoutingContext ctx, ResponseLifecycle lifecycle) {
+        if (ctx.response().ended()) {
+            lifecycle.markEnded();
+        } else if (ctx.response().closed()) {
+            lifecycle.markClosed();
+        }
+    }
+
+    /**
+     * Submits a validated guarded GetTask to the shared reference poll lane. The request context is retained
+     * independently of the HTTP response so disconnect cleanup cannot destroy it while the worker is exiting.
+     */
+    public void executeLongPoll(RoutingContext ctx, Runnable task) {
+        executeLongPoll(ctx, task, failure -> {
+            LOGGER.error("Context failed while running guarded long poll", failure);
+            if (!completeLongPollOnRequestContext(ctx, () -> {
+                if (!ctx.response().ended() && !ctx.response().closed()) {
+                    ctx.response().setStatusCode(500).end();
+                }
+            })) {
+                if (!ctx.response().ended() && !ctx.response().closed()) {
+                    ctx.response().setStatusCode(500).end();
+                }
+            }
+        });
+    }
+
+    public void executeLongPoll(RoutingContext ctx, Runnable task, java.util.function.Consumer<Throwable> contextFailure) {
+        Object value = ctx.get(DEFERRED_CONTEXT_KEY);
+        if (!(value instanceof DeferredRequestContext deferredContext)) {
+            throw new IllegalStateException("Guarded reference polls require deferred request-context ownership");
+        }
+        if (deferredContext.requestVertxContext == null) {
+            throw new IllegalStateException("Guarded reference poll has no captured request Vert.x context");
+        }
+        Runnable release = deferredContext.retain();
+        CountDownLatch startGate = new CountDownLatch(1);
+        try {
+            Runnable contextualWorker = task;
+            if (threadContexts != null && !threadContexts.isUnsatisfied()) {
+                contextualWorker = threadContexts.get().contextualRunnable(task);
+            }
+            Runnable worker = contextualWorker;
+            referenceLongPollAdmissions.get().execute(() -> {
+                try {
+                    startGate.await();
+                    if (!deferredContext.beginWorker()) {
+                        return;
+                    }
+                    worker.run();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (Throwable failure) {
+                    contextFailure.accept(failure);
+                } finally {
+                    release.run();
+                }
+            });
+            deferredContext.commitSubmission();
+            startGate.countDown();
+        } catch (RuntimeException | Error failure) {
+            startGate.countDown();
+            release.run();
+            throw failure;
+        }
+    }
+
+    /** Completes an admitted response on the Vert.x context captured before worker submission. */
+    public static boolean completeLongPollOnRequestContext(RoutingContext ctx, Runnable completion) {
+        Object value = ctx.get(DEFERRED_CONTEXT_KEY);
+        if (value instanceof DeferredRequestContext deferredContext) {
+            return deferredContext.completeOnRequestContext(completion);
+        }
+        return false;
+    }
+
+    /** True when this request is owned by the deferred route wrapper. */
+    public static boolean hasDeferredRequestContext(RoutingContext ctx) {
+        return ctx.get(DEFERRED_CONTEXT_KEY) instanceof DeferredRequestContext;
+    }
+
+    public static final class ResponseLifecycle {
+        private final AtomicBoolean closed = new AtomicBoolean();
+        private final AtomicBoolean ended = new AtomicBoolean();
+        private final AtomicBoolean closeActionRun = new AtomicBoolean();
+        private volatile @Nullable Runnable closeAction;
+        private volatile @Nullable Runnable endAction;
+
+        private void attach(Runnable closeAction, Runnable endAction) {
+            this.closeAction = closeAction;
+            this.endAction = endAction;
+            if (ended.get()) {
+                runEndAction();
+            } else if (closed.get()) {
+                runCloseAction();
+            }
+        }
+
+        private void close(boolean responseEnded) {
+            if (responseEnded) {
+                markEnded();
+                return;
+            }
+            markClosed();
+        }
+
+        private void end(boolean responseClosed, boolean responseEnded) {
+            if (responseEnded) {
+                markEnded();
+            } else if (responseClosed) {
+                markClosed();
+            } else {
+                // Vert.x end notifications normally mean the response completed. A close notification
+                // that arrives first is distinguished by responseClosed above.
+                markEnded();
+            }
+        }
+
+        private void markClosed() {
+            closed.set(true);
+            if (!ended.get()) {
+                runCloseAction();
+            }
+        }
+
+        private void markEnded() {
+            ended.set(true);
+            runEndAction();
+        }
+
+        private boolean isClosed() {
+            return closed.get();
+        }
+
+        private boolean isEnded() {
+            return ended.get();
+        }
+
+        private void runEndAction() {
+            Runnable action = endAction;
+            if (action != null) {
+                action.run();
+            }
+        }
+
+        private void runCloseAction() {
+            Runnable action = closeAction;
+            if (action != null && !ended.get() && closeActionRun.compareAndSet(false, true) && !ended.get()) {
+                action.run();
+            }
+        }
+    }
+
+    private static final class DeferredRequestContext {
+        private final ManagedContext context;
+        private final InjectableContext.ContextState state;
+        private final @Nullable ReferenceHttpPollCall callEvidence;
+        private final Runnable onDestroyed;
+        private final AtomicInteger retainedWorkers = new AtomicInteger();
+        private final AtomicInteger retainedSubmitters = new AtomicInteger(1);
+        private final AtomicBoolean responseFinished = new AtomicBoolean();
+        private final AtomicBoolean destroyed = new AtomicBoolean();
+        private final AtomicBoolean disconnected = new AtomicBoolean();
+        private final AtomicBoolean handedOff = new AtomicBoolean();
+        private final AtomicBoolean responseScheduled = new AtomicBoolean();
+        private final @Nullable Context requestVertxContext;
+
+        private DeferredRequestContext(ManagedContext context, InjectableContext.ContextState state,
+                @Nullable ReferenceHttpPollCall callEvidence,
+                @Nullable Context requestVertxContext, Runnable onDestroyed) {
+            this.context = context;
+            this.state = state;
+            this.callEvidence = callEvidence;
+            this.requestVertxContext = requestVertxContext;
+            this.onDestroyed = onDestroyed;
+        }
+
+        private Runnable retain() {
+            synchronized (this) {
+            if (responseFinished.get()) {
+                throw new IllegalStateException("HTTP response finished before poll admission");
+            }
+            retainedWorkers.incrementAndGet();
+            AtomicBoolean released = new AtomicBoolean();
+            return () -> {
+                if (released.compareAndSet(false, true)) {
+                    release();
+                }
+            };
+            }
+        }
+
+        private synchronized void commitSubmission() {
+            handedOff.set(true);
+        }
+
+        private synchronized boolean disconnected() {
+            return disconnected.get();
+        }
+
+        private synchronized boolean beginWorker() {
+            return handedOff.get() && !disconnected.get() && !responseFinished.get();
+        }
+
+        private synchronized void disconnect() {
+            disconnected.set(true);
+        }
+
+        private void markCallDisconnected() {
+            if (callEvidence != null) {
+                callEvidence.markDisconnected();
+            }
+        }
+
+        private synchronized boolean completeOnRequestContext(Runnable completion) {
+            Context requestContext = requestVertxContext;
+            if (requestContext == null) {
+                return false;
+            }
+            if (disconnected.get() || responseFinished.get() || !responseScheduled.compareAndSet(false, true)) {
+                return true;
+            }
+            requestContext.runOnContext(ignored -> {
+                synchronized (DeferredRequestContext.this) {
+                    if (disconnected.get() || responseFinished.get()) {
+                        return;
+                    }
+                }
+                completion.run();
+            });
+            return true;
+        }
+
+        private void releaseSubmitter() {
+            if (retainedSubmitters.decrementAndGet() == 0) {
+                destroyIfFinished();
+            }
+        }
+
+        private void release() {
+            retainedWorkers.decrementAndGet();
+            destroyIfFinished();
+        }
+
+        private void finish() {
+            responseFinished.set(true);
+            destroyIfFinished();
+        }
+
+        private void destroyIfFinished() {
+            if (responseFinished.get() && retainedWorkers.get() == 0 && retainedSubmitters.get() == 0
+                    && destroyed.compareAndSet(false, true)) {
+                try {
+                    context.destroy(state);
+                } finally {
+                    onDestroyed.run();
+                }
+            }
         }
     }
 
@@ -296,6 +620,10 @@ public final class VertxSecurityHelper {
             }
         };
         ctx.put(DISCONNECT_HOOK_KEY, hook);
+        Object owner = ctx.get(DEFERRED_CONTEXT_KEY);
+        if (owner instanceof DeferredRequestContext deferredContext && deferredContext.disconnected()) {
+            hook.run();
+        }
         return () -> {
             armed.set(false);
             ctx.remove(DISCONNECT_HOOK_KEY);
@@ -317,6 +645,13 @@ public final class VertxSecurityHelper {
         Runnable disarm = watchDisconnect(ctx, callContext);
         ctx.response().closeHandler(v -> fireDisconnect(ctx));
         return disarm;
+    }
+
+    /** Installs a unary disconnect watch without replacing a deferred request-context cleanup handler. */
+    public static Runnable watchUnaryRequestDisconnect(RoutingContext ctx, ServerCallContext callContext) {
+        return ctx.get(DEFERRED_CONTEXT_KEY) instanceof DeferredRequestContext
+                ? watchDisconnect(ctx, callContext)
+                : watchUnaryDisconnect(ctx, callContext);
     }
 
     /**
