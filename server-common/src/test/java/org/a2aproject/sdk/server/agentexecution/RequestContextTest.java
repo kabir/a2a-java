@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -14,6 +15,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.UUID;
 
+import org.a2aproject.sdk.server.tasks.LiveInput;
+import org.a2aproject.sdk.server.tasks.PendingTaskInput;
 import org.a2aproject.sdk.spec.InvalidParamsError;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.MessageSendConfiguration;
@@ -44,6 +47,24 @@ public class RequestContextTest {
         assertNotNull(context.getContextId()); // Generated UUID
         assertNull(context.getTask());
         assertTrue(context.getRelatedTasks().isEmpty());
+    }
+
+    @Test
+    public void openingLiveInputIsRetainedExactlyOnceWhenContextIsCopied() {
+        String taskId = "live-task";
+        String contextId = "live-context";
+        Message message = Message.builder().messageId("live-opening").role(Message.Role.ROLE_USER)
+                .parts(List.of(new TextPart("opening"))).build();
+        PendingTaskInput pending = new PendingTaskInput(message, List.of(), null, null,
+                new PendingTaskInput.Admission(taskId, contextId, null, true, false));
+        LiveInput opening = new LiveInput(pending, "command-opening", new LiveInput.BatchRange(1, 1));
+
+        RequestContext original = new RequestContext.Builder().setTaskId(taskId).setContextId(contextId).build();
+        RequestContext copied = original.withOpeningLiveInput(opening).withOpeningTaskInput(null);
+
+        assertSame(opening, copied.getOpeningLiveInput());
+        assertSame(opening, copied.withOpeningLiveInput(null).withOpeningLiveInput(opening).getOpeningLiveInput());
+        assertNull(original.getOpeningLiveInput());
     }
 
     @Test

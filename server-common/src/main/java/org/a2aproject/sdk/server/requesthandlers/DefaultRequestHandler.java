@@ -19,6 +19,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import jakarta.annotation.PostConstruct;
@@ -34,6 +35,8 @@ import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
 import org.a2aproject.sdk.server.EffectiveAgentCard;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.agentexecution.AgentExecutor;
+import org.a2aproject.sdk.server.agentexecution.LiveAgentExecutor;
+import org.a2aproject.sdk.server.agentexecution.LiveInputSession;
 import org.a2aproject.sdk.server.agentexecution.RequestContext;
 import org.a2aproject.sdk.server.agentexecution.SimpleRequestContextBuilder;
 import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
@@ -358,6 +361,7 @@ public class DefaultRequestHandler implements RequestHandler {
     private volatile @Nullable TaskEnrollmentCoordinator enrollmentCoordinator;
 
     private final ConcurrentMap<String, CompletableFuture<Void>> runningAgents = new ConcurrentHashMap<>();
+    private final LiveExecutorRegistry liveExecutorRegistry = new LiveExecutorRegistry();
 
     /**
      * Per-task lock registry serializing {@link #onCancelTask} check-then-act sequences.
@@ -559,6 +563,7 @@ public class DefaultRequestHandler implements RequestHandler {
 
     @PreDestroy
     void closePublicationReconciler() {
+        liveExecutorRegistry.close();
         PublicationReconciler reconciler = publicationReconciler;
         if (reconciler != null) {
             reconciler.close();
@@ -1145,7 +1150,7 @@ public class DefaultRequestHandler implements RequestHandler {
                 emitter.fail(new InternalError("Agent cancellation failed: " + e.getMessage()));
             }
 
-            Optional.ofNullable(runningAgents.get(task.id())).ifPresent(cf -> cf.cancel(true));
+            cancelRunningAgent(task.id());
 
             // Cancellation ignores progress and returns from the matching terminal or
             // AUTH_REQUIRED committed event. It does not wait for the task's longer-lived stream.
@@ -2086,18 +2091,71 @@ public class DefaultRequestHandler implements RequestHandler {
      * @param doneCallback Callback to invoke when agent completes - MUST be added before starting CompletableFuture
      */
     private EnhancedRunnable registerAndExecuteAgentAsync(String taskId, RequestContext requestContext, EventQueue queue, EnhancedRunnable.DoneCallback doneCallback) {
+        return registerAndExecuteAgentAsync(taskId, requestContext, queue, doneCallback, null);
+    }
+
+    private EnhancedRunnable registerAndExecuteAgentAsync(String taskId, RequestContext requestContext, EventQueue queue,
+            EnhancedRunnable.DoneCallback doneCallback, @Nullable LiveInputSession liveInputSession) {
+        return registerAndExecuteAgentAsync(taskId, requestContext, queue, doneCallback, liveInputSession,
+                null, null, null, null);
+    }
+
+    LiveExecutorRegistry.Lease reserveLiveExecutor(String taskId, LiveAgentExecutor liveExecutor,
+            RequestContext context) {
+        return liveExecutorRegistry.reserve(taskId, liveExecutor, context);
+    }
+
+    LiveExecutorRegistry.@Nullable InputReservation tryReserveOpeningLiveInput(LiveExecutorRegistry.Lease lease,
+            PendingTaskInput input, String commandId) {
+        return liveExecutorRegistry.tryReserveOpeningInput(lease, input, commandId);
+    }
+
+    void removeTerminalLiveExecutor(LiveExecutorRegistry.Lease lease) {
+        liveExecutorRegistry.removeTerminal(lease);
+    }
+
+    boolean isAgentExecutionTracked(String taskId) {
+        return runningAgents.containsKey(taskId);
+    }
+
+    EnhancedRunnable registerAndExecuteLeasedAgentAsync(LiveExecutorRegistry.Lease lease, EventQueue queue,
+            EnhancedRunnable.DoneCallback doneCallback) {
+        LiveExecutorRegistry.Submission submission = liveExecutorRegistry.claimSubmission(lease);
+        try {
+            return registerAndExecuteAgentAsync(lease.taskId(), submission.context(), queue, doneCallback,
+                    submission.session(), submission.executor(), () -> liveExecutorRegistry.startExecution(lease),
+                    () -> liveExecutorRegistry.executorExited(lease), lease);
+        } catch (RuntimeException | Error failure) {
+            liveExecutorRegistry.executorExited(lease);
+            throw failure;
+        }
+    }
+
+    private EnhancedRunnable registerAndExecuteAgentAsync(String taskId, RequestContext requestContext, EventQueue queue,
+            EnhancedRunnable.DoneCallback doneCallback, @Nullable LiveInputSession liveInputSession,
+            @Nullable AgentExecutor fixedExecutor, @Nullable BooleanSupplier beforeExecution,
+            @Nullable Runnable afterExecution, LiveExecutorRegistry.@Nullable Lease liveLease) {
         LOGGER.debug("Registering agent execution for task {}, runningAgents.size() before: {}", taskId, runningAgents.size());
         logThreadStats("AGENT START");
-        AgentExecutor resolvedExecutor = resolveAgentExecutor(requestContext.getTenant());
+        AgentExecutor resolvedExecutor = fixedExecutor != null
+                ? fixedExecutor : resolveAgentExecutor(requestContext.getTenant());
         EnhancedRunnable runnable = new EnhancedRunnable() {
             @Override
             public void run() {
+                if (beforeExecution != null && !beforeExecution.getAsBoolean()) {
+                    LOGGER.debug("Skipping live executor start for task {} because its lease was closed", taskId);
+                    if (liveInputSession != null) {
+                        liveInputSession.stopAccepting();
+                    }
+                    Thread.interrupted();
+                    return;
+                }
                 LOGGER.debug("Agent execution starting for task {}", taskId);
                 AgentEmitter emitter = new AgentEmitter(requestContext, queue,
                         createExecutionProposalContext(requestContext));
                 try {
                     try {
-                        resolvedExecutor.execute(requestContext, emitter);
+                        invokeExecutor(resolvedExecutor, requestContext, emitter, liveInputSession);
                     } catch (A2AError e) {
                         // Log A2A errors at WARN level with full stack trace
                         // These are expected business errors but should be tracked
@@ -2117,6 +2175,10 @@ public class DefaultRequestHandler implements RequestHandler {
                                 new InternalError("Agent execution failed: " + e.getMessage()));
                     }
                 } finally {
+                    if (liveInputSession != null) {
+                        // Execution lifetime ends independently of any observation attached to the task.
+                        liveInputSession.stopAccepting();
+                    }
                     // Executor threads are reused. Do not return an agent's interrupt to the pool.
                     Thread.interrupted();
                 }
@@ -2133,30 +2195,132 @@ public class DefaultRequestHandler implements RequestHandler {
         // Mark as started to prevent further callback additions (enforced by runtime check)
         runnable.markStarted();
 
-        // Apply transport-provided execution wrapper (e.g. gRPC context fork for cancellation isolation)
-        @SuppressWarnings("unchecked")
-        java.util.function.UnaryOperator<Runnable> wrapper = requestContext.getCallContext() != null
-                ? (java.util.function.UnaryOperator<Runnable>) requestContext.getCallContext().getState().get(ServerCallContext.EXECUTION_WRAPPER_KEY)
-                : null;
-        Runnable wrappedRunnable = wrapper != null ? wrapper.apply(runnable) : runnable;
+        // Install a live tracking future before a fast worker can finish and remove it.
+        LiveExecutionControl liveControl = liveLease == null ? null : new LiveExecutionControl();
+        CompletableFuture<Void> liveTrackingFuture = afterExecution == null ? null
+                : liveControl == null ? new CompletableFuture<>() : new LiveWorkerCompletion(liveControl);
 
-        CompletableFuture<Void> cf = CompletableFuture.runAsync(wrappedRunnable, executor)
-                .whenComplete((v, err) -> {
-                    if (err != null) {
-                        LOGGER.error("Agent execution failed for task {}", taskId, err);
-                        runnable.setError(err);
-                        // Don't close queue here - let the consumer handle it via error callback
-                        // This ensures the consumer (which may not have started polling yet) gets the error
+        CompletableFuture<Void> cf;
+        try {
+            // Apply transport-provided execution wrapper (e.g. gRPC context fork for cancellation isolation).
+            @SuppressWarnings("unchecked")
+            java.util.function.UnaryOperator<Runnable> wrapper = requestContext.getCallContext() != null
+                    ? (java.util.function.UnaryOperator<Runnable>) requestContext.getCallContext().getState()
+                            .get(ServerCallContext.EXECUTION_WRAPPER_KEY)
+                    : null;
+            Runnable wrappedRunnable = wrapper != null ? wrapper.apply(runnable) : runnable;
+
+            if (liveTrackingFuture != null) {
+                CompletableFuture<Void> exactTrackingFuture = liveTrackingFuture;
+                exactTrackingFuture.whenComplete((v, err) -> finishAgentExecution(taskId, runnable, err,
+                        exactTrackingFuture, afterExecution));
+                boolean installed;
+                if (liveLease == null) {
+                    runningAgents.put(taskId, exactTrackingFuture);
+                    installed = true;
+                } else {
+                    installed = liveExecutorRegistry.installTracking(liveLease, runningAgents, exactTrackingFuture);
+                }
+                if (!installed) {
+                    if (liveInputSession != null) {
+                        liveInputSession.stopAccepting();
                     }
-                    // Queue lifecycle is managed by EventConsumer.consumeAll()
-                    // which closes the queue on final events.
-                    mainEventBusProcessor.clearInitialMessageAfterEvents(taskId);
-                    logThreadStats("AGENT COMPLETE END");
+                    if (afterExecution != null) {
+                        afterExecution.run();
+                    }
                     runnable.invokeDoneCallbacks();
+                    return runnable;
+                }
+                executor.execute(() -> {
+                    try {
+                        wrappedRunnable.run();
+                        exactTrackingFuture.complete(null);
+                    } catch (Throwable failure) {
+                        exactTrackingFuture.completeExceptionally(failure);
+                    }
                 });
-        runningAgents.put(taskId, cf);
+                cf = exactTrackingFuture;
+            } else {
+                cf = CompletableFuture.runAsync(wrappedRunnable, executor)
+                        .whenComplete((v, err) -> finishAgentExecution(taskId, runnable, err, null, null));
+                runningAgents.put(taskId, cf);
+            }
+        } catch (RuntimeException | Error failure) {
+            if (liveTrackingFuture != null) {
+                runningAgents.remove(taskId, liveTrackingFuture);
+                if (afterExecution != null) {
+                    afterExecution.run();
+                }
+            }
+            throw failure;
+        }
         LOGGER.debug("Registered agent for task {}, runningAgents.size() after: {}", taskId, runningAgents.size());
         return runnable;
+    }
+
+    void cancelRunningAgent(String taskId) {
+        Optional.ofNullable(runningAgents.get(taskId)).ifPresent(cf -> cf.cancel(true));
+    }
+
+    private void finishAgentExecution(String taskId, EnhancedRunnable runnable, @Nullable Throwable failure,
+            @Nullable CompletableFuture<Void> exactTrackingFuture, @Nullable Runnable afterExecution) {
+        if (failure != null) {
+            LOGGER.error("Agent execution failed for task {}", taskId, failure);
+            runnable.setError(failure);
+        }
+        try {
+            // Queue lifecycle is managed by EventConsumer.consumeAll(), which closes on final events.
+            mainEventBusProcessor.clearInitialMessageAfterEvents(taskId);
+            logThreadStats("AGENT COMPLETE END");
+        } finally {
+            if (exactTrackingFuture != null) {
+                runningAgents.remove(taskId, exactTrackingFuture);
+            }
+            try {
+                if (afterExecution != null) {
+                    afterExecution.run();
+                }
+            } catch (RuntimeException | Error cleanupFailure) {
+                LOGGER.error("Live executor cleanup failed for task {}", taskId, cleanupFailure);
+            } finally {
+                runnable.invokeDoneCallbacks();
+            }
+        }
+    }
+
+    /** The existing submission seam keeps ordinary dispatch legacy-shaped and enables explicit live opt-in. */
+    static void invokeExecutor(AgentExecutor resolvedExecutor, RequestContext requestContext, AgentEmitter emitter,
+            @Nullable LiveInputSession liveInputSession) throws A2AError {
+        if (liveInputSession == null) {
+            resolvedExecutor.execute(requestContext, emitter);
+        } else if (resolvedExecutor instanceof LiveAgentExecutor liveExecutor) {
+            liveExecutor.executeLive(requestContext, emitter, liveInputSession);
+        } else {
+            throw new IllegalStateException("live input requires a LiveAgentExecutor");
+        }
+    }
+
+    /** Cancellation notification is independent from completion of the actual worker. */
+    private static final class LiveExecutionControl {
+        private final CompletableFuture<Void> cancellationSignal = new CompletableFuture<>();
+
+        boolean signalCancellation() {
+            return cancellationSignal.complete(null);
+        }
+    }
+
+    /** A cancel request signals the live execution but cannot complete its worker-tracking future. */
+    private static final class LiveWorkerCompletion extends CompletableFuture<Void> {
+        private final LiveExecutionControl control;
+
+        LiveWorkerCompletion(LiveExecutionControl control) {
+            this.control = control;
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            return control.signalCancellation();
+        }
     }
 
     private void enqueueErrorPreservingInterrupt(AgentEmitter emitter, A2AError error) {

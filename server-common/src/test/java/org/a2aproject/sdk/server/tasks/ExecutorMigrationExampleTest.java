@@ -2,14 +2,23 @@ package org.a2aproject.sdk.server.tasks;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
 
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.a2aproject.sdk.server.agentexecution.AgentExecutor;
+import org.a2aproject.sdk.server.agentexecution.LiveAgentExecutor;
+import org.a2aproject.sdk.server.agentexecution.LiveInputSession;
 import org.a2aproject.sdk.server.agentexecution.RequestContext;
 import org.a2aproject.sdk.server.events.EventQueue;
 import org.a2aproject.sdk.server.events.EventQueueUtil;
@@ -96,6 +105,101 @@ class ExecutorMigrationExampleTest {
                 observer.dequeueEventItem(1_000).getEvent());
         assertEquals(4, syntheticStatus.generation());
         assertEquals("working-status", Objects.requireNonNull(syntheticStatus.status().message()).messageId());
+    }
+
+    @Test
+    void optInLiveExecutorMigrationKeepsOpeningInputSeparateFromMailboxReads() throws Exception {
+        Message openingMessage = Message.builder().messageId("live-opening").role(Message.Role.ROLE_USER)
+                .parts(List.of(new TextPart("opening"))).build();
+        PendingTaskInput pendingOpening = new PendingTaskInput(openingMessage, List.of(), null, null,
+                new PendingTaskInput.Admission(TASK_ID, CONTEXT_ID, null, true, false));
+        LiveInput opening = new LiveInput(pendingOpening, "opening-command", new LiveInput.BatchRange(1, 1));
+        RequestContext context = new RequestContext.Builder().setTaskId(TASK_ID).setContextId(CONTEXT_ID).build()
+                .withOpeningLiveInput(opening);
+        LiveInput later = new LiveInput(new PendingTaskInput(
+                Message.builder().messageId("later").role(Message.Role.ROLE_USER)
+                        .parts(List.of(new TextPart("later"))).build(), List.of(), null, null,
+                new PendingTaskInput.Admission(TASK_ID, CONTEXT_ID, null, true, false)),
+                "later-command", new LiveInput.BatchRange(2, 2));
+        AtomicInteger ordinaryCalls = new AtomicInteger();
+        AtomicInteger liveCalls = new AtomicInteger();
+        LiveAgentExecutor migrated = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext requestContext, AgentEmitter emitter) {
+                ordinaryCalls.incrementAndGet();
+            }
+
+            @Override
+            public void executeLive(RequestContext requestContext, AgentEmitter emitter, LiveInputSession session)
+                    throws org.a2aproject.sdk.spec.A2AError {
+                liveCalls.incrementAndGet();
+                assertSame(opening, requestContext.getOpeningLiveInput());
+                session.markReady();
+                assertEquals("later-command", session.read().toCompletableFuture().join().orElseThrow().commandId());
+                assertTrue(session.read().toCompletableFuture().join().isEmpty());
+            }
+        };
+        FixtureInputSession session = new FixtureInputSession(TASK_ID, later);
+
+        // Existing executors still compile and can be called through the legacy single-method API.
+        AgentExecutor legacy = (requestContext, emitter) -> ordinaryCalls.incrementAndGet();
+        legacy.execute(context, mock(AgentEmitter.class));
+        migrated.executeLive(context, mock(AgentEmitter.class), session);
+
+        assertEquals(1, ordinaryCalls.get());
+        assertEquals(1, liveCalls.get());
+        assertTrue(session.ready);
+    }
+
+    private static final class FixtureInputSession implements LiveInputSession {
+        private final String taskId;
+        private final LiveInput next;
+        private boolean ready;
+        private boolean consumed;
+        private boolean accepting = true;
+
+        private FixtureInputSession(String taskId, LiveInput next) {
+            this.taskId = taskId;
+            this.next = next;
+        }
+
+        @Override
+        public String taskId() {
+            return taskId;
+        }
+
+        @Override
+        public CompletionStage<Optional<LiveInput>> read() {
+            if (!ready) {
+                return CompletableFuture.failedFuture(new IllegalStateException("fixture is not ready"));
+            }
+            if (consumed) {
+                return CompletableFuture.completedFuture(Optional.empty());
+            }
+            consumed = true;
+            return CompletableFuture.completedFuture(Optional.of(next));
+        }
+
+        @Override
+        public void markReady() {
+            ready = true;
+        }
+
+        @Override
+        public CompletionStage<Void> readiness() {
+            return ready ? CompletableFuture.completedFuture(null)
+                    : CompletableFuture.failedFuture(new IllegalStateException("fixture is not ready"));
+        }
+
+        @Override
+        public void stopAccepting() {
+            accepting = false;
+        }
+
+        @Override
+        public boolean isAccepting() {
+            return accepting;
+        }
     }
 
     @Test

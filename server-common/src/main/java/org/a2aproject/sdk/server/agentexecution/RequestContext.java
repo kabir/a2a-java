@@ -8,6 +8,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 import org.a2aproject.sdk.server.ServerCallContext;
+import org.a2aproject.sdk.server.tasks.LiveInput;
 import org.a2aproject.sdk.server.tasks.OpeningTaskInput;
 import org.a2aproject.sdk.server.tasks.TaskSnapshot;
 import org.a2aproject.sdk.spec.InvalidParamsError;
@@ -84,6 +85,7 @@ public class RequestContext {
     private final @Nullable Task task;
     private final @Nullable TaskSnapshot taskSnapshot;
     private final @Nullable OpeningTaskInput openingTaskInput;
+    private final @Nullable LiveInput openingLiveInput;
     private final List<Task> relatedTasks;
     private final @Nullable ServerCallContext callContext;
 
@@ -110,6 +112,7 @@ public class RequestContext {
             @Nullable Task task,
             @Nullable TaskSnapshot taskSnapshot,
             @Nullable OpeningTaskInput openingTaskInput,
+            @Nullable LiveInput openingLiveInput,
             List<Task> relatedTasks,
             @Nullable ServerCallContext callContext) {
         this.params = params;
@@ -119,6 +122,7 @@ public class RequestContext {
         this.task = task;
         this.taskSnapshot = taskSnapshot;
         this.openingTaskInput = openingTaskInput;
+        this.openingLiveInput = openingLiveInput;
         this.relatedTasks = relatedTasks;
         this.callContext = callContext;
     }
@@ -185,10 +189,21 @@ public class RequestContext {
         return openingTaskInput;
     }
 
+    /** Returns the first committed live input for a task-opening execution, if present. */
+    public @Nullable LiveInput getOpeningLiveInput() {
+        return openingLiveInput;
+    }
+
     /** Returns a copy of this context that retains the given not-yet-materialized opening input. */
     public RequestContext withOpeningTaskInput(@Nullable OpeningTaskInput input) {
-        return new RequestContext(params, taskId, contextId, tenant, task, taskSnapshot, input, relatedTasks,
-                callContext);
+        return new RequestContext(params, taskId, contextId, tenant, task, taskSnapshot, input, openingLiveInput,
+                relatedTasks, callContext);
+    }
+
+    /** Returns a copy carrying the already-committed first input exactly once in executor context. */
+    public RequestContext withOpeningLiveInput(@Nullable LiveInput input) {
+        return new RequestContext(params, taskId, contextId, tenant, task, taskSnapshot, openingTaskInput, input,
+                relatedTasks, callContext);
     }
 
     /**
@@ -490,7 +505,7 @@ public class RequestContext {
 
             // 6. Call constructor with finalized values (IDs guaranteed non-null)
             return new RequestContext(finalParams, finalTaskId, finalContextId,
-                    tenant, task, taskSnapshot, null, finalRelatedTasks, serverCallContext);
+                    tenant, task, taskSnapshot, null, null, finalRelatedTasks, serverCallContext);
         }
     }
 

@@ -6,8 +6,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -16,23 +18,28 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.agentexecution.AgentExecutor;
+import org.a2aproject.sdk.server.agentexecution.LiveAgentExecutor;
+import org.a2aproject.sdk.server.agentexecution.LiveInputSession;
 import org.a2aproject.sdk.server.agentexecution.RequestContext;
 import org.a2aproject.sdk.server.auth.TaskOperation;
 import org.a2aproject.sdk.server.config.A2AConfigProvider;
@@ -45,8 +52,10 @@ import org.a2aproject.sdk.server.events.MainEventBusProcessor;
 import org.a2aproject.sdk.server.events.MainEventBusProcessorCallback;
 import org.a2aproject.sdk.server.multitenancy.AgentExecutorRouter;
 import org.a2aproject.sdk.server.tasks.AgentEmitter;
+import org.a2aproject.sdk.server.tasks.LiveInput;
 import org.a2aproject.sdk.server.tasks.InMemoryPushNotificationConfigStore;
 import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
+import org.a2aproject.sdk.server.tasks.PendingTaskInput;
 import org.a2aproject.sdk.server.tasks.PushNotificationConfigStore;
 import org.a2aproject.sdk.server.tasks.PushNotificationSender;
 import org.a2aproject.sdk.server.tasks.TaskStateProvider;
@@ -170,6 +179,445 @@ public class DefaultRequestHandlerTest {
     protected AgentExecutorMethod agentExecutorCancel;
 
     protected final Executor internalExecutor = Executors.newCachedThreadPool();
+
+    @Test
+    public void executorSubmissionPreservesLegacyDispatchAndRequiresLiveOptIn() throws Exception {
+        AtomicInteger legacyCalls = new AtomicInteger();
+        AtomicInteger liveCalls = new AtomicInteger();
+        AgentExecutor legacy = (context, emitter) -> legacyCalls.incrementAndGet();
+        LiveAgentExecutor optedIn = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext context, AgentEmitter emitter) {
+                legacyCalls.incrementAndGet();
+            }
+
+            @Override
+            public void executeLive(RequestContext context, AgentEmitter emitter, LiveInputSession session) {
+                liveCalls.incrementAndGet();
+            }
+        };
+        RequestContext context = new RequestContext.Builder().setTaskId("dispatch-task")
+                .setContextId("dispatch-context").build();
+        AgentEmitter emitter = mock(AgentEmitter.class);
+        LiveInputSession session = mock(LiveInputSession.class);
+
+        DefaultRequestHandler.invokeExecutor(legacy, context, emitter, null);
+        DefaultRequestHandler.invokeExecutor(optedIn, context, emitter, null);
+        DefaultRequestHandler.invokeExecutor(optedIn, context, emitter, session);
+
+        assertEquals(2, legacyCalls.get());
+        assertEquals(1, liveCalls.get());
+        assertThrows(IllegalStateException.class,
+                () -> DefaultRequestHandler.invokeExecutor(legacy, context, emitter, session));
+    }
+
+    @Test
+    public void internalLeasedSubmissionUsesTheExactExecutorContextAndMailbox() throws Exception {
+        AtomicInteger ordinaryDispatches = new AtomicInteger();
+        agentExecutorExecute = (context, emitter) -> ordinaryDispatches.incrementAndGet();
+        CountDownLatch liveExecution = new CountDownLatch(1);
+        CountDownLatch submissionDone = new CountDownLatch(1);
+        String taskId = "leased-submission-task";
+        String contextId = "leased-submission-context";
+        AtomicReference<RequestContext> executedContext = new AtomicReference<>();
+        AtomicReference<LiveInputSession> executedSession = new AtomicReference<>();
+        LiveAgentExecutor leasedExecutor = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext requestContext, AgentEmitter emitter) {
+                ordinaryDispatches.incrementAndGet();
+            }
+
+            @Override
+            public void executeLive(RequestContext requestContext, AgentEmitter emitter, LiveInputSession session) {
+                executedContext.set(requestContext);
+                executedSession.set(session);
+                session.readiness().toCompletableFuture().cancel(false);
+                session.markReady();
+                session.stopAccepting();
+                assertTrue(session.read().toCompletableFuture().join().isEmpty());
+                liveExecution.countDown();
+            }
+        };
+        RequestContext baseContext = new RequestContext.Builder().setTaskId(taskId).setContextId(contextId).build();
+        DefaultRequestHandler handler = (DefaultRequestHandler) requestHandler;
+        LiveExecutorRegistry.Lease lease = handler.reserveLiveExecutor(taskId, leasedExecutor, baseContext);
+        Message openingMessage = Message.builder().messageId("opening").role(Message.Role.ROLE_USER)
+                .parts(new TextPart("opening"))
+                .build();
+        PendingTaskInput pending = new PendingTaskInput(openingMessage, List.of(), null, Map.of(),
+                new PendingTaskInput.Admission(taskId, contextId, null, true, false));
+        LiveExecutorRegistry.InputReservation opening = handler.tryReserveOpeningLiveInput(lease, pending,
+                "leased-opening");
+        assertNotNull(opening);
+        assertTrue(opening.commit(new LiveInput.BatchRange(1, 1)));
+        RequestContext exactContext = lease.openingContext();
+        LiveInputSession exactSession = lease.session();
+
+        handler.registerAndExecuteLeasedAgentAsync(lease, queueManager.createOrTap(taskId), ignored ->
+                submissionDone.countDown());
+
+        assertTrue(liveExecution.await(2, TimeUnit.SECONDS));
+        assertTrue(submissionDone.await(2, TimeUnit.SECONDS));
+        assertSame(exactContext, executedContext.get());
+        assertSame(exactSession, executedSession.get());
+        assertSame(leasedExecutor, lease.executor());
+        assertEquals("leased-opening", executedContext.get().getOpeningLiveInput().commandId());
+        assertEquals(0, ordinaryDispatches.get(), "leased submission must not re-resolve the default executor");
+        assertThrows(IllegalStateException.class,
+                () -> handler.registerAndExecuteLeasedAgentAsync(lease, queueManager.createOrTap(taskId), ignored -> { }));
+        LiveAgentExecutor replacement = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext requestContext, AgentEmitter emitter) {
+                ordinaryDispatches.incrementAndGet();
+            }
+
+            @Override
+            public void executeLive(RequestContext requestContext, AgentEmitter emitter, LiveInputSession session) {
+                liveExecution.countDown();
+            }
+        };
+        assertSame(replacement, handler.reserveLiveExecutor(taskId, replacement, baseContext).executor());
+        handler.closePublicationReconciler();
+    }
+
+    @Test
+    public void cancelingLiveTrackingSignalsCancellationButWaitsForWorkerExit() throws Exception {
+        String taskId = "leased-cancel-waits-for-worker";
+        String contextId = taskId + "-context";
+        CountDownLatch workerStarted = new CountDownLatch(1);
+        CountDownLatch allowWorkerExit = new CountDownLatch(1);
+        CountDownLatch submissionDone = new CountDownLatch(1);
+        DefaultRequestHandler handler = (DefaultRequestHandler) requestHandler;
+        LiveAgentExecutor liveExecutor = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext context, AgentEmitter emitter) {
+                fail("the legacy executor must not run for a live lease");
+            }
+
+            @Override
+            public void executeLive(RequestContext context, AgentEmitter emitter, LiveInputSession session) {
+                session.markReady();
+                workerStarted.countDown();
+                awaitGateIgnoringInterrupt(allowWorkerExit);
+            }
+        };
+        RequestContext context = new RequestContext.Builder().setTaskId(taskId).setContextId(contextId).build();
+        LiveExecutorRegistry.Lease lease = reserveLiveLease(handler, taskId, contextId, liveExecutor, context);
+
+        try {
+            handler.registerAndExecuteLeasedAgentAsync(lease, queueManager.createOrTap(taskId), ignored ->
+                    submissionDone.countDown());
+            assertTrue(workerStarted.await(2, TimeUnit.SECONDS));
+
+            handler.cancelRunningAgent(taskId);
+
+            assertFalse(submissionDone.await(100, TimeUnit.MILLISECONDS),
+                    "cancellation signaling must not complete worker tracking or callbacks");
+            assertTrue(handler.isAgentExecutionTracked(taskId));
+            assertThrows(IllegalStateException.class,
+                    () -> handler.reserveLiveExecutor(taskId, noOpLiveExecutor(), context));
+
+            allowWorkerExit.countDown();
+            assertTrue(submissionDone.await(2, TimeUnit.SECONDS));
+            assertFalse(handler.isAgentExecutionTracked(taskId));
+            LiveAgentExecutor replacement = noOpLiveExecutor();
+            assertSame(replacement, handler.reserveLiveExecutor(taskId, replacement, context).executor());
+        } finally {
+            allowWorkerExit.countDown();
+            handler.closePublicationReconciler();
+        }
+    }
+
+    @Test
+    public void terminalRemovalClosesMailboxAndRetainsStartedWorkersLeaseUntilExit() throws Exception {
+        String taskId = "terminal-retains-started-lease";
+        String contextId = taskId + "-context";
+        CountDownLatch workerStarted = new CountDownLatch(1);
+        CountDownLatch allowWorkerExit = new CountDownLatch(1);
+        CountDownLatch submissionDone = new CountDownLatch(1);
+        DefaultRequestHandler handler = (DefaultRequestHandler) requestHandler;
+        LiveAgentExecutor liveExecutor = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext context, AgentEmitter emitter) {
+                fail("the legacy executor must not run for a live lease");
+            }
+
+            @Override
+            public void executeLive(RequestContext context, AgentEmitter emitter, LiveInputSession session) {
+                session.markReady();
+                workerStarted.countDown();
+                awaitGateIgnoringInterrupt(allowWorkerExit);
+            }
+        };
+        RequestContext context = new RequestContext.Builder().setTaskId(taskId).setContextId(contextId).build();
+        LiveExecutorRegistry.Lease lease = reserveLiveLease(handler, taskId, contextId, liveExecutor, context);
+
+        try {
+            handler.registerAndExecuteLeasedAgentAsync(lease, queueManager.createOrTap(taskId), ignored ->
+                    submissionDone.countDown());
+            assertTrue(workerStarted.await(2, TimeUnit.SECONDS));
+            CompletableFuture<Optional<LiveInput>> closedRead = lease.session().read().toCompletableFuture();
+
+            handler.removeTerminalLiveExecutor(lease);
+
+            assertFalse(lease.session().isAccepting());
+            assertTrue(closedRead.get(2, TimeUnit.SECONDS).isEmpty());
+            assertThrows(IllegalStateException.class,
+                    () -> handler.reserveLiveExecutor(taskId, noOpLiveExecutor(), context));
+            assertFalse(submissionDone.await(100, TimeUnit.MILLISECONDS));
+
+            allowWorkerExit.countDown();
+            assertTrue(submissionDone.await(2, TimeUnit.SECONDS));
+            LiveAgentExecutor replacement = noOpLiveExecutor();
+            assertSame(replacement, handler.reserveLiveExecutor(taskId, replacement, context).executor());
+        } finally {
+            allowWorkerExit.countDown();
+            handler.closePublicationReconciler();
+        }
+    }
+
+    @Test
+    public void staleSubmissionCannotReplaceTrackingForReplacementLease() throws Exception {
+        String taskId = "stale-live-tracking";
+        String contextId = taskId + "-context";
+        CountDownLatch staleWrapperEntered = new CountDownLatch(1);
+        CountDownLatch allowStalePublication = new CountDownLatch(1);
+        CountDownLatch replacementStarted = new CountDownLatch(1);
+        CountDownLatch allowReplacementExit = new CountDownLatch(1);
+        CountDownLatch staleDone = new CountDownLatch(1);
+        CountDownLatch replacementDone = new CountDownLatch(1);
+        AtomicInteger staleExecutions = new AtomicInteger();
+        DefaultRequestHandler handler = (DefaultRequestHandler) requestHandler;
+        ServerCallContext staleCallContext = contextWithEffectiveCard(true);
+        staleCallContext.getState().put(ServerCallContext.EXECUTION_WRAPPER_KEY,
+                (java.util.function.UnaryOperator<Runnable>) runnable -> {
+                    staleWrapperEntered.countDown();
+                    awaitGate(allowStalePublication);
+                    return runnable;
+                });
+        RequestContext staleContext = new RequestContext.Builder().setTaskId(taskId).setContextId(contextId)
+                .setServerCallContext(staleCallContext).build();
+        RequestContext replacementContext = new RequestContext.Builder().setTaskId(taskId).setContextId(contextId).build();
+        LiveAgentExecutor staleExecutor = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext context, AgentEmitter emitter) {
+                fail("the legacy executor must not run for a live lease");
+            }
+
+            @Override
+            public void executeLive(RequestContext context, AgentEmitter emitter, LiveInputSession session) {
+                staleExecutions.incrementAndGet();
+            }
+        };
+        LiveAgentExecutor replacementExecutor = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext context, AgentEmitter emitter) {
+                fail("the legacy executor must not run for a live lease");
+            }
+
+            @Override
+            public void executeLive(RequestContext context, AgentEmitter emitter, LiveInputSession session) {
+                replacementStarted.countDown();
+                awaitGateIgnoringInterrupt(allowReplacementExit);
+            }
+        };
+        LiveExecutorRegistry.Lease staleLease = reserveLiveLease(handler, taskId, contextId, staleExecutor, staleContext);
+        ExecutorService submitter = Executors.newSingleThreadExecutor();
+
+        try {
+            Future<?> staleSubmission = submitter.submit(() -> handler.registerAndExecuteLeasedAgentAsync(staleLease,
+                    queueManager.createOrTap(taskId), ignored -> staleDone.countDown()));
+            assertTrue(staleWrapperEntered.await(2, TimeUnit.SECONDS));
+
+            handler.removeTerminalLiveExecutor(staleLease);
+            LiveExecutorRegistry.Lease replacementLease = reserveLiveLease(handler, taskId, contextId,
+                    replacementExecutor, replacementContext);
+            handler.registerAndExecuteLeasedAgentAsync(replacementLease, queueManager.createOrTap(taskId), ignored ->
+                    replacementDone.countDown());
+            assertTrue(replacementStarted.await(2, TimeUnit.SECONDS));
+            assertTrue(handler.isAgentExecutionTracked(taskId));
+
+            allowStalePublication.countDown();
+            staleSubmission.get(2, TimeUnit.SECONDS);
+            assertTrue(staleDone.await(2, TimeUnit.SECONDS));
+            assertEquals(0, staleExecutions.get());
+            assertTrue(handler.isAgentExecutionTracked(taskId),
+                    "stale completion must not remove the replacement tracking entry");
+
+            allowReplacementExit.countDown();
+            assertTrue(replacementDone.await(2, TimeUnit.SECONDS));
+            assertFalse(handler.isAgentExecutionTracked(taskId));
+        } finally {
+            allowStalePublication.countDown();
+            allowReplacementExit.countDown();
+            submitter.shutdownNow();
+            handler.closePublicationReconciler();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    public void shutdownOrTerminalRemovalBeforeWorkerStartSkipsTheLeasedExecutor(boolean terminalRemoval)
+            throws Exception {
+        String taskId = terminalRemoval ? "terminal-before-start" : "shutdown-before-start";
+        String contextId = taskId + "-context";
+        CountDownLatch wrapperEntered = new CountDownLatch(1);
+        CountDownLatch allowWorkerStart = new CountDownLatch(1);
+        CountDownLatch submissionDone = new CountDownLatch(1);
+        AtomicInteger liveInvocations = new AtomicInteger();
+        DefaultRequestHandler handler = (DefaultRequestHandler) requestHandler;
+        ServerCallContext callContext = contextWithEffectiveCard(true);
+        callContext.getState().put(ServerCallContext.EXECUTION_WRAPPER_KEY,
+                (java.util.function.UnaryOperator<Runnable>) runnable -> () -> {
+                    wrapperEntered.countDown();
+                    awaitGate(allowWorkerStart);
+                    runnable.run();
+                });
+        RequestContext baseContext = new RequestContext.Builder().setTaskId(taskId).setContextId(contextId)
+                .setServerCallContext(callContext).build();
+        LiveAgentExecutor liveExecutor = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext context, AgentEmitter emitter) {
+                fail("the legacy executor must not run for a leased submission");
+            }
+
+            @Override
+            public void executeLive(RequestContext context, AgentEmitter emitter, LiveInputSession session) {
+                liveInvocations.incrementAndGet();
+            }
+        };
+        LiveExecutorRegistry.Lease lease = reserveLiveLease(handler, taskId, contextId, liveExecutor, baseContext);
+
+        try {
+            handler.registerAndExecuteLeasedAgentAsync(lease, queueManager.createOrTap(taskId), ignored ->
+                    submissionDone.countDown());
+            assertTrue(wrapperEntered.await(2, TimeUnit.SECONDS));
+            if (terminalRemoval) {
+                handler.removeTerminalLiveExecutor(lease);
+            } else {
+                handler.closePublicationReconciler();
+            }
+            allowWorkerStart.countDown();
+
+            assertTrue(submissionDone.await(2, TimeUnit.SECONDS));
+            assertEquals(0, liveInvocations.get());
+            assertFalse(handler.isAgentExecutionTracked(taskId));
+        } finally {
+            allowWorkerStart.countDown();
+            handler.closePublicationReconciler();
+        }
+    }
+
+    @Test
+    public void asynchronousWrapperFailureRemovesExactLiveTrackingEntry() throws Exception {
+        String taskId = "leased-async-wrapper-failure";
+        String contextId = taskId + "-context";
+        CountDownLatch submissionDone = new CountDownLatch(1);
+        AtomicBoolean trackingVisibleInsideWrapper = new AtomicBoolean();
+        DefaultRequestHandler handler = (DefaultRequestHandler) requestHandler;
+        ServerCallContext callContext = contextWithEffectiveCard(true);
+        callContext.getState().put(ServerCallContext.EXECUTION_WRAPPER_KEY,
+                (java.util.function.UnaryOperator<Runnable>) ignored -> () -> {
+                    trackingVisibleInsideWrapper.set(handler.isAgentExecutionTracked(taskId));
+                    throw new RejectedExecutionException("async wrapper probe");
+                });
+        RequestContext baseContext = new RequestContext.Builder().setTaskId(taskId).setContextId(contextId)
+                .setServerCallContext(callContext).build();
+        LiveExecutorRegistry.Lease lease = reserveLiveLease(handler, taskId, contextId, noOpLiveExecutor(), baseContext);
+
+        handler.registerAndExecuteLeasedAgentAsync(lease, queueManager.createOrTap(taskId), ignored ->
+                submissionDone.countDown());
+
+        assertTrue(submissionDone.await(2, TimeUnit.SECONDS));
+        assertTrue(trackingVisibleInsideWrapper.get(), "the tracking entry exists before asynchronous work starts");
+        assertFalse(handler.isAgentExecutionTracked(taskId), "completion removes its exact tracking entry");
+        LiveExecutorRegistry.Lease replacement = handler.reserveLiveExecutor(taskId, noOpLiveExecutor(), baseContext);
+        assertEquals(taskId, replacement.taskId());
+        handler.closePublicationReconciler();
+    }
+
+    @Test
+    public void synchronousWrapperFailureReleasesTheExactLiveLease() {
+        String taskId = "leased-sync-wrapper-failure";
+        String contextId = taskId + "-context";
+        DefaultRequestHandler handler = (DefaultRequestHandler) requestHandler;
+        ServerCallContext callContext = contextWithEffectiveCard(true);
+        callContext.getState().put(ServerCallContext.EXECUTION_WRAPPER_KEY,
+                (java.util.function.UnaryOperator<Runnable>) ignored -> {
+                    throw new RejectedExecutionException("sync wrapper probe");
+                });
+        RequestContext baseContext = new RequestContext.Builder().setTaskId(taskId).setContextId(contextId)
+                .setServerCallContext(callContext).build();
+        LiveExecutorRegistry.Lease lease = reserveLiveLease(handler, taskId, contextId, noOpLiveExecutor(), baseContext);
+
+        assertThrows(RejectedExecutionException.class, () -> handler.registerAndExecuteLeasedAgentAsync(lease,
+                queueManager.createOrTap(taskId), ignored -> { }));
+
+        assertFalse(handler.isAgentExecutionTracked(taskId));
+        LiveExecutorRegistry.Lease replacement = handler.reserveLiveExecutor(taskId, noOpLiveExecutor(), baseContext);
+        assertEquals(taskId, replacement.taskId());
+        handler.closePublicationReconciler();
+    }
+
+    private static LiveExecutorRegistry.Lease reserveLiveLease(DefaultRequestHandler handler, String taskId,
+            String contextId, LiveAgentExecutor executor, RequestContext context) {
+        LiveExecutorRegistry.Lease lease = handler.reserveLiveExecutor(taskId, executor, context);
+        Message opening = Message.builder().messageId(taskId + "-opening").role(Message.Role.ROLE_USER)
+                .parts(new TextPart("opening"))
+                .build();
+        PendingTaskInput pending = new PendingTaskInput(opening, List.of(), null, Map.of(),
+                new PendingTaskInput.Admission(taskId, contextId, context.getTenant(), true, false));
+        LiveExecutorRegistry.InputReservation reservation = handler.tryReserveOpeningLiveInput(lease, pending,
+                taskId + "-opening-command");
+        assertNotNull(reservation);
+        assertTrue(reservation.commit(new LiveInput.BatchRange(1, 1)));
+        return lease;
+    }
+
+    private static LiveAgentExecutor noOpLiveExecutor() {
+        return new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext context, AgentEmitter emitter) {
+                fail("the legacy executor must not be used by a live lease");
+            }
+
+            @Override
+            public void executeLive(RequestContext context, AgentEmitter emitter, LiveInputSession session) {
+                session.markReady();
+            }
+        };
+    }
+
+    private static void awaitGate(CountDownLatch gate) {
+        try {
+            if (!gate.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("worker-start barrier timed out");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("worker-start barrier interrupted", e);
+        }
+    }
+
+    private static void awaitGateIgnoringInterrupt(CountDownLatch gate) {
+        boolean interrupted = false;
+        try {
+            while (true) {
+                try {
+                    if (!gate.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("worker-exit barrier timed out");
+                    }
+                    return;
+                } catch (InterruptedException ignored) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
 
     @Test
     public void authorizeTaskAccessRejectsWhitespaceOnlyTaskId() {

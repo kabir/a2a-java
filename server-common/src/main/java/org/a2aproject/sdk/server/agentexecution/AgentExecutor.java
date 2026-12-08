@@ -12,6 +12,9 @@ import org.a2aproject.sdk.spec.TaskNotCancelableError;
  * {@link org.a2aproject.sdk.spec.AgentCard}, implementing this interface is the minimum requirement to
  * create a functioning A2A agent.
  * </p>
+ * <p>Executors that also support task-bound committed input can opt in by implementing
+ * {@link LiveAgentExecutor}; ordinary requests continue to call this interface's
+ * {@link #execute(RequestContext, AgentEmitter)} method.</p>
  *
  * <h2>Lifecycle</h2>
  * The {@link org.a2aproject.sdk.server.requesthandlers.DefaultRequestHandler} executes AgentExecutor methods
