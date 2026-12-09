@@ -144,6 +144,8 @@ public class ClientConfig {
     public static final String DEFAULT_CLIENT_PROTOCOL_VERSION = ClientProtocolVersion.DEFAULT;
 
     private final String protocolVersion;
+    private final int maxOutstandingReadinessNotifications;
+    private final int maxOutstandingHalfCloseNotifications;
     private final @Nullable String endpoint;
     private final @Nullable String tenant;
 
@@ -157,6 +159,8 @@ public class ClientConfig {
 
     private ClientConfig(Builder builder) {
         this.protocolVersion = ClientProtocolVersion.validate(builder.protocolVersion);
+        this.maxOutstandingReadinessNotifications = builder.maxOutstandingReadinessNotifications;
+        this.maxOutstandingHalfCloseNotifications = builder.maxOutstandingHalfCloseNotifications;
         this.endpoint = builder.endpoint;
         this.tenant = builder.tenant;
         this.streaming = builder.streaming == null ? true : builder.streaming;
@@ -171,6 +175,16 @@ public class ClientConfig {
     /** Exact immutable protocol version selected by this client (default 1.1). */
     public String getProtocolVersion() {
         return protocolVersion;
+    }
+
+    /** Maximum live readiness publications admitted concurrently by this client (default 16). */
+    public int getMaxOutstandingReadinessNotifications() {
+        return maxOutstandingReadinessNotifications;
+    }
+
+    /** Maximum outstanding half-close notifications for this client (default 16). */
+    public int getMaxOutstandingHalfCloseNotifications() {
+        return maxOutstandingHalfCloseNotifications;
     }
 
     /** Optional exact endpoint selector, applied before binding preferences. */
@@ -302,12 +316,32 @@ public class ClientConfig {
      */
     public static class Builder {
         private String protocolVersion = DEFAULT_CLIENT_PROTOCOL_VERSION;
+        private int maxOutstandingReadinessNotifications = 16;
+        private int maxOutstandingHalfCloseNotifications = 16;
         private @Nullable String endpoint;
         private @Nullable String tenant;
 
         /** Pin 1.0 before upgrading an application that needs its previous selection. */
         public Builder setProtocolVersion(String protocolVersion) {
             this.protocolVersion = ClientProtocolVersion.validate(protocolVersion);
+            return this;
+        }
+
+        /** Set the positive finite per-client live readiness reservation bound (default 16). */
+        public Builder setMaxOutstandingReadinessNotifications(int maximum) {
+            if (maximum <= 0) {
+                throw new IllegalArgumentException("Maximum outstanding readiness notifications must be positive");
+            }
+            this.maxOutstandingReadinessNotifications = maximum;
+            return this;
+        }
+
+        /** Set the positive per-client half-close notification limit (default 16). */
+        public Builder setMaxOutstandingHalfCloseNotifications(int maximum) {
+            if (maximum <= 0) {
+                throw new IllegalArgumentException("Maximum outstanding half-close notifications must be positive");
+            }
+            this.maxOutstandingHalfCloseNotifications = maximum;
             return this;
         }
 

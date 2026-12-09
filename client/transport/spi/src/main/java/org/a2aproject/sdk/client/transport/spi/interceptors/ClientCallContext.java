@@ -9,6 +9,10 @@ import java.util.Map;
  */
 public class ClientCallContext {
 
+    /** Reserved state key for the complete context active during one selected-wrapper invocation. */
+    public static final String ACTIVE_CALL_CONTEXT_STATE_KEY = ClientCallContext.class.getName()
+            + ".activeCallContext";
+
     private final Map<String, Object> state;
     private final Map<String, String> headers;
 

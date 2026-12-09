@@ -285,6 +285,30 @@ class OrdinaryInputObservationTest {
     }
 
     @Test
+    void ordinaryStreamingBuffersLargeFramesUntilDemandResumes() throws Exception {
+        TransportObservation source = source(new AtomicInteger());
+        source.markReady();
+        OrdinaryInputObservation observation = observe(source);
+        Collector collector = new Collector(0);
+        observation.updates().subscribe(collector);
+        long frameSize = 3L * 1024 * 1024;
+
+        assertTrue(source.publish(new TransportFrame(snapshot(1), false, List.of(), null, frameSize)));
+        assertTrue(source.publish(new TransportFrame(snapshot(2), false, List.of(), null, frameSize)));
+        source.complete();
+        assertTrue(observation.completion().toCompletableFuture().isDone());
+        assertEquals(0, collector.updates.size());
+
+        collector.subscription.request(2);
+
+        assertEquals(2, collector.updates.size());
+        assertEquals(1L, collector.updates.get(0).view().throughGeneration());
+        assertEquals(2L, collector.updates.get(1).view().throughGeneration());
+        assertEquals(1, collector.completions.get());
+        assertEquals(0, collector.errors.get());
+    }
+
+    @Test
     void localQueueAndUpstreamBuffersAreBoundedAndOverflowFailsTheObservation() throws Exception {
         AtomicInteger detached = new AtomicInteger();
         TransportObservation source = TransportObservation.create(
@@ -381,6 +405,30 @@ class OrdinaryInputObservationTest {
         assertSame(failure, end.cause());
         assertSame(failure, collector.error.get());
         assertTrue(observation.ready().toCompletableFuture().isCompletedExceptionally());
+    }
+
+    @Test
+    void largeOrdinaryUnaryResultDoesNotUseTheLiveReceiveQueueLimit() throws Exception {
+        String payload = "x".repeat(5 * 1024 * 1024);
+        Message largeMessage = Message.builder().role(Message.Role.ROLE_AGENT)
+                .parts(List.of(new TextPart(payload))).build();
+        Task largeTask = Task.builder().id(TASK).contextId(CTX)
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of(largeMessage))
+                .artifacts(List.of()).timeline(List.of()).build();
+        TransportCall<TransportResult<EventKind>> call = TransportCall.create(() -> { });
+        OrdinaryInputObservation observation = OrdinaryInputObservation.unary(call, new ClientTaskReducer(),
+                new GenerationReliability());
+        Collector collector = new Collector(0);
+        observation.updates().subscribe(collector);
+
+        call.complete(new TransportResult<>(largeTask,
+                List.of(new TaskDecodeEvidence(TASK, List.of(), false))));
+
+        assertEquals(ObservationEnd.Kind.COMPLETED, end(observation).kind());
+        collector.subscription.request(1);
+        assertEquals(1, collector.updates.size());
+        assertSame(largeTask, collector.updates.get(0).event());
+        assertSame(largeMessage, ((Task) collector.updates.get(0).event()).history().get(0));
     }
 
     @Test

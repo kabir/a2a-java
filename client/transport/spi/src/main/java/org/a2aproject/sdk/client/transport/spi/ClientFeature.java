@@ -9,5 +9,7 @@ public enum ClientFeature {
     /** Artifact input is encoded when the agent card enables userArtifacts. */
     ARTIFACT_INPUT,
     /** Unknown protocol variants are skipped with immutable decode evidence retained. */
-    UNKNOWN_VARIANT_SKIP
+    UNKNOWN_VARIANT_SKIP,
+    /** A task-bound live session with input and observation ownership. */
+    LIVE
 }

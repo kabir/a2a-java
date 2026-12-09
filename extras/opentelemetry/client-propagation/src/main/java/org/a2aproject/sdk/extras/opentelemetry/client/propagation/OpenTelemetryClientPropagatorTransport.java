@@ -2,17 +2,23 @@ package org.a2aproject.sdk.extras.opentelemetry.client.propagation;
 
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.context.Context;
+import io.opentelemetry.context.Scope;
 import io.opentelemetry.context.propagation.TextMapSetter;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.a2aproject.sdk.client.transport.spi.ClientFeature;
 import org.a2aproject.sdk.client.transport.spi.ClientProtocolVersion;
 import org.a2aproject.sdk.client.transport.spi.ClientTransport;
+import org.a2aproject.sdk.client.transport.spi.LiveOpenParams;
 import org.a2aproject.sdk.client.transport.spi.SpiCallOptions;
 import org.a2aproject.sdk.client.transport.spi.TransportCall;
+import org.a2aproject.sdk.client.transport.spi.TransportInput;
 import org.a2aproject.sdk.client.transport.spi.TransportObservation;
+import org.a2aproject.sdk.client.transport.spi.TransportLiveSession;
 import org.a2aproject.sdk.client.transport.spi.TransportResult;
 import org.a2aproject.sdk.client.transport.spi.VersionedClientTransport;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
@@ -39,6 +45,9 @@ import org.jspecify.annotations.Nullable;
 
 /** Retains the delegate's immutable protocol profile while propagating ordinary call context. */
 public class OpenTelemetryClientPropagatorTransport implements VersionedClientTransport {
+
+    private static final String CAPTURED_CONTEXT_KEY =
+            OpenTelemetryClientPropagatorTransport.class.getName() + ".capturedContext";
 
     private final String protocolVersion;
     private final Set<ClientFeature> capabilities;
@@ -111,6 +120,95 @@ public class OpenTelemetryClientPropagatorTransport implements VersionedClientTr
     public TransportObservation observe(ObserveTaskParams params, SpiCallOptions options,
             @Nullable ClientCallContext context) {
         return requireVersionedDelegate().observe(params, options, propagateContext(context));
+    }
+
+    @Override
+    public TransportLiveSession openLive(LiveOpenParams params, SpiCallOptions options,
+            @Nullable ClientCallContext context) {
+        TransportLiveSession live = requireVersionedDelegate().openLive(params, options, propagateContext(context));
+        return new TransportLiveSession() {
+            @Override
+            public @Nullable ClientCallContext captureCallContext(@Nullable ClientCallContext inputContext) {
+                ClientCallContext captured = live.captureCallContext(inputContext);
+                Map<String, Object> state = captured == null ? new HashMap<>() : new HashMap<>(captured.getState());
+                state.putIfAbsent(CAPTURED_CONTEXT_KEY, Context.current());
+                Map<String, String> headers = captured == null ? new HashMap<>()
+                        : new HashMap<>(captured.getHeaders());
+                return new ClientCallContext(state, headers);
+            }
+
+            @Override
+            public TransportObservation observation() {
+                return live.observation();
+            }
+
+            @Override
+            public @Nullable TransportInput openingInput() {
+                return live.openingInput();
+            }
+
+            @Override
+            public TransportInput submitInput(SendInputParams input,
+                    SpiCallOptions inputOptions, @Nullable ClientCallContext inputContext) {
+                return withCapturedContext(inputContext,
+                        () -> live.submitInput(input, inputOptions, propagateContext(inputContext)));
+            }
+
+            @Override
+            public TransportInput submitInput(SendInputParams input, SpiCallOptions inputOptions,
+                    @Nullable ClientCallContext inputContext, Duration remainingAdmissionDeadline,
+                    TransportInput.DispatchPermit dispatchPermit) {
+                return withCapturedContext(inputContext, () -> live.submitInput(input, inputOptions,
+                        propagateContext(inputContext), remainingAdmissionDeadline, dispatchPermit));
+            }
+
+            @Override
+            public void submitPreparedInput(SendInputParams params, SpiCallOptions inputOptions,
+                    @Nullable ClientCallContext inputContext, Duration remainingAdmissionDeadline,
+                    TransportInput input) {
+                withCapturedContext(inputContext, () -> {
+                    live.submitPreparedInput(params, inputOptions, propagateContext(inputContext),
+                            remainingAdmissionDeadline, input);
+                    return null;
+                });
+            }
+
+            @Override
+            public java.util.concurrent.CompletionStage<Void> halfCloseInput() {
+                return live.halfCloseInput();
+            }
+
+            @Override
+            public java.util.concurrent.CompletionStage<Void> halfCloseInput(
+                    @Nullable ClientCallContext inputContext) {
+                return withCapturedContext(inputContext, () -> live.halfCloseInput(inputContext));
+            }
+
+            @Override
+            public java.util.concurrent.CompletionStage<Void> halfCloseInput(
+                    @Nullable ClientCallContext inputContext,
+                    java.util.concurrent.CompletionStage<?> authoritativeOutcome) {
+                return withCapturedContext(inputContext,
+                        () -> live.halfCloseInput(inputContext, authoritativeOutcome));
+            }
+
+            @Override
+            public void close() {
+                live.close();
+            }
+        };
+    }
+
+    private <T> T withCapturedContext(@Nullable ClientCallContext callContext, Supplier<T> invocation) {
+        Object value = callContext == null ? null
+                : callContext.getState().get(ClientCallContext.ACTIVE_CALL_CONTEXT_STATE_KEY);
+        if (!(value instanceof Context)) {
+            value = callContext == null ? null : callContext.getState().get(CAPTURED_CONTEXT_KEY);
+        }
+        Context captured = value instanceof Context context ? context : Context.current();
+        try (Scope ignored = captured.makeCurrent()) {
+            return invocation.get();
+        }
     }
 
     @Override

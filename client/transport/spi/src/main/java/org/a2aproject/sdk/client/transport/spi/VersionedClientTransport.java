@@ -6,6 +6,7 @@ import java.util.Set;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
 import org.a2aproject.sdk.spec.EventKind;
+import org.a2aproject.sdk.client.transport.spi.LiveOpenParams;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
@@ -72,6 +73,12 @@ public interface VersionedClientTransport extends ClientTransport {
     default TransportObservation observe(ObserveTaskParams params, SpiCallOptions options,
             @Nullable ClientCallContext context) {
         throw unsupported("observe");
+    }
+
+    /** Opens a task-bound live session. Legacy providers remain source and binary compatible and fail closed. */
+    default TransportLiveSession openLive(LiveOpenParams params, SpiCallOptions options,
+            @Nullable ClientCallContext context) {
+        throw unsupported("openLive");
     }
 
     /** Starts an asynchronous get with its decoded timeline evidence. */

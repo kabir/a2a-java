@@ -2,21 +2,28 @@ package org.a2aproject.sdk.client;
 
 import static org.a2aproject.sdk.util.Assert.checkNotNullParam;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.a2aproject.sdk.client.config.ClientConfig;
 import org.a2aproject.sdk.client.transport.spi.ClientFeature;
 import org.a2aproject.sdk.client.transport.spi.ClientTransport;
+import org.a2aproject.sdk.client.transport.spi.LiveOpenParams;
 import org.a2aproject.sdk.client.transport.spi.SpiCallOptions;
 import org.a2aproject.sdk.client.transport.spi.TransportCall;
 import org.a2aproject.sdk.client.transport.spi.TransportObservation;
+import org.a2aproject.sdk.client.transport.spi.TransportLiveSession;
 import org.a2aproject.sdk.client.transport.spi.TransportResult;
 import org.a2aproject.sdk.client.transport.spi.VersionedClientTransport;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
@@ -201,6 +208,13 @@ public class Client extends AbstractClient {
     private final ClientConfig clientConfig;
     private final ClientTransport clientTransport;
     private final GenerationReliability reliability = new GenerationReliability();
+    private final ReadinessNotifier readinessNotifier;
+    private final ReadinessNotifier halfCloseNotifier;
+    private final Object liveRegistryLock = new Object();
+    private final Set<LiveSessionImpl> liveSessions = Collections.newSetFromMap(new IdentityHashMap<>());
+    private boolean liveAdmissionClosed;
+    private final @Nullable ScheduledExecutorService liveSessionTimer;
+    private final Runnable beforeOpeningOutcomePublication;
     private AgentCard agentCard;
 
     /**
@@ -214,12 +228,47 @@ public class Client extends AbstractClient {
      */
     Client(AgentCard agentCard, ClientConfig clientConfig, ClientTransport clientTransport,
                   List<BiConsumer<ClientEvent, AgentCard>> consumers, @Nullable Consumer<Throwable> streamingErrorHandler) {
+        this(agentCard, clientConfig, clientTransport, consumers, streamingErrorHandler,
+                new ReadinessNotifier(clientConfig.getMaxOutstandingReadinessNotifications()));
+    }
+
+    Client(AgentCard agentCard, ClientConfig clientConfig, ClientTransport clientTransport,
+            List<BiConsumer<ClientEvent, AgentCard>> consumers, @Nullable Consumer<Throwable> streamingErrorHandler,
+            ReadinessNotifier readinessNotifier) {
+        this(agentCard, clientConfig, clientTransport, consumers, streamingErrorHandler, readinessNotifier, null,
+                () -> { });
+    }
+
+    Client(AgentCard agentCard, ClientConfig clientConfig, ClientTransport clientTransport,
+            List<BiConsumer<ClientEvent, AgentCard>> consumers, @Nullable Consumer<Throwable> streamingErrorHandler,
+            ReadinessNotifier readinessNotifier, @Nullable ScheduledExecutorService liveSessionTimer) {
+        this(agentCard, clientConfig, clientTransport, consumers, streamingErrorHandler, readinessNotifier,
+                liveSessionTimer, () -> { });
+    }
+
+    Client(AgentCard agentCard, ClientConfig clientConfig, ClientTransport clientTransport,
+            List<BiConsumer<ClientEvent, AgentCard>> consumers, @Nullable Consumer<Throwable> streamingErrorHandler,
+            ReadinessNotifier readinessNotifier, @Nullable ScheduledExecutorService liveSessionTimer,
+            Runnable beforeOpeningOutcomePublication) {
+        this(agentCard, clientConfig, clientTransport, consumers, streamingErrorHandler, readinessNotifier,
+                liveSessionTimer, beforeOpeningOutcomePublication,
+                new ReadinessNotifier(clientConfig.getMaxOutstandingHalfCloseNotifications(), "half-close"));
+    }
+
+    Client(AgentCard agentCard, ClientConfig clientConfig, ClientTransport clientTransport,
+            List<BiConsumer<ClientEvent, AgentCard>> consumers, @Nullable Consumer<Throwable> streamingErrorHandler,
+            ReadinessNotifier readinessNotifier, @Nullable ScheduledExecutorService liveSessionTimer,
+            Runnable beforeOpeningOutcomePublication, ReadinessNotifier halfCloseNotifier) {
         super(consumers, streamingErrorHandler);
         checkNotNullParam("agentCard", agentCard);
 
         this.agentCard = agentCard;
         this.clientConfig = clientConfig;
         this.clientTransport = clientTransport;
+        this.readinessNotifier = readinessNotifier;
+        this.halfCloseNotifier = halfCloseNotifier;
+        this.liveSessionTimer = liveSessionTimer;
+        this.beforeOpeningOutcomePublication = beforeOpeningOutcomePublication;
     }
 
     /**
@@ -849,6 +898,105 @@ public class Client extends AbstractClient {
     }
 
     /**
+     * Opens one selected-1.1 live exchange. Readiness means the transport is established and a task identity is
+     * available for routing input; it does not assert server attachment acceptance, executor readiness or commit.
+     * Input outcomes use only exact evidence, and unresolved dispatched input remains INDETERMINATE after close.
+     *
+     * @param params exactly one live input or subscribe opener
+     * @param context custom call context for request interceptors (optional)
+     * @return the exchange-owned live session
+     * @throws A2AClientException if selected version, streaming exposure or transport capability is unsupported
+     */
+    public LiveSession openLive(@NonNull LiveOpenParams params, @Nullable ClientCallContext context)
+            throws A2AClientException {
+        return openLive(params, context, LiveSessionOptions.defaults());
+    }
+
+    /** Opens one live exchange with explicit call context and local capacity and deadline limits. */
+    public LiveSession openLive(@NonNull LiveOpenParams params, @Nullable ClientCallContext context,
+            LiveSessionOptions options) throws A2AClientException {
+        checkNotNullParam("params", params);
+        checkNotNullParam("options", options);
+        if (!isSelectedOneOne()) {
+            throw new A2AClientException("Live sessions require protocol version 1.1");
+        }
+        if (!clientConfig.isStreaming() || !agentCard.capabilities().streaming()) {
+            throw new A2AClientException("Live sessions require streaming to be enabled by the client and agent card");
+        }
+        if (!(clientTransport instanceof VersionedClientTransport versioned)) {
+            throw new A2AClientException("Selected transport does not support live sessions");
+        }
+        if (!clientConfig.getProtocolVersion().equals(versioned.protocolVersion())) {
+            throw new A2AClientException("Selected transport reports protocol version " + versioned.protocolVersion()
+                    + ", expected " + clientConfig.getProtocolVersion());
+        }
+        if (!versioned.capabilities().contains(ClientFeature.LIVE)) {
+            throw new A2AClientException("Selected transport or wrapper does not support live sessions");
+        }
+        if (params.input() != null) {
+            ClientInputPolicy.validateSend(clientConfig.getProtocolVersion(), params.input(), agentCard, reliability);
+        }
+        if (params.subscription() != null) {
+            ClientInputPolicy.validateObserve(clientConfig.getProtocolVersion(), params.subscription(), reliability);
+        }
+        ReadinessNotifier.Reservation reservation = readinessNotifier.reserve();
+        LiveSessionImpl.OpeningInputReservation openingReservation;
+        try {
+            openingReservation = LiveSessionImpl.reserveOpeningInput(params, options);
+        } catch (RuntimeException | Error invalidOpening) {
+            reservation.abort();
+            throw invalidOpening;
+        }
+        synchronized (liveRegistryLock) {
+            if (liveAdmissionClosed) {
+                reservation.abort();
+                openingReservation.release();
+                throw new A2AClientException("Client is closed to new live sessions");
+            }
+        }
+        TransportLiveSession live = null;
+        LiveSessionImpl.@Nullable ExchangeClose exchangeClose = null;
+        boolean handedToSession = false;
+        try {
+            live = versioned.openLive(params, options.openingCallOptions(), context);
+            exchangeClose = new LiveSessionImpl.ExchangeClose(live);
+            LiveSessionImpl session = new LiveSessionImpl(live, params, reliability, agentCard,
+                    clientConfig.getProtocolVersion(), options, openingReservation, liveSessionTimer,
+                    beforeOpeningOutcomePublication, () -> { }, () -> { }, reservation, exchangeClose,
+                    halfCloseNotifier);
+            boolean shutdown;
+            synchronized (liveRegistryLock) {
+                shutdown = liveAdmissionClosed;
+                if (!shutdown && session.setOwnerRemoval(this::removeLiveSession)) {
+                    liveSessions.add(session);
+                }
+            }
+            if (shutdown) {
+                session.close();
+                throw new A2AClientException("Client closed while opening live session");
+            }
+            handedToSession = true;
+            return session;
+        } catch (UnsupportedOperationException unsupported) {
+            throw new A2AClientException("Selected transport does not support live sessions", unsupported);
+        } catch (A2AClientException clientFailure) {
+            throw clientFailure;
+        } catch (RuntimeException failure) {
+            throw new A2AClientException("Selected transport returned an invalid live session", failure);
+        } finally {
+            openingReservation.release();
+            if (!handedToSession) {
+                reservation.abort();
+                if (exchangeClose != null) {
+                    exchangeClose.close();
+                } else if (live != null) {
+                    live.close();
+                }
+            }
+        }
+    }
+
+    /**
      * List tasks for the current session or context.
      * <p>
      * This method retrieves multiple tasks based on filter criteria. Useful for:
@@ -1196,7 +1344,80 @@ public class Client extends AbstractClient {
      */
     @Override
     public void close() {
-        clientTransport.close();
+        List<LiveSessionImpl> snapshot;
+        synchronized (liveRegistryLock) {
+            if (liveAdmissionClosed) {
+                return;
+            }
+            liveAdmissionClosed = true;
+            readinessNotifier.closeAdmission();
+            halfCloseNotifier.closeAdmission();
+            snapshot = new ArrayList<>(liveSessions);
+            liveSessions.clear();
+        }
+        List<LiveSessionImpl.Termination> terminations = new ArrayList<>();
+        List<LiveSessionImpl> alreadyTerminating = new ArrayList<>();
+        for (LiveSessionImpl session : snapshot) {
+            LiveSessionImpl.Termination termination = session.claimTermination(ObservationEnd.Kind.CANCELLED, null);
+            if (termination != null) {
+                terminations.add(termination);
+            } else {
+                alreadyTerminating.add(session);
+            }
+        }
+        Throwable first = null;
+        for (LiveSessionImpl.Termination termination : terminations) {
+            try {
+                termination.detach();
+            } catch (RuntimeException | Error failure) {
+                if (first == null) {
+                    first = failure;
+                } else if (first != failure) {
+                    first.addSuppressed(failure);
+                }
+            }
+        }
+        for (LiveSessionImpl session : alreadyTerminating) {
+            try {
+                session.detachExchange();
+            } catch (RuntimeException | Error failure) {
+                if (first == null) {
+                    first = failure;
+                } else if (first != failure) {
+                    first.addSuppressed(failure);
+                }
+            }
+        }
+        try {
+            clientTransport.close();
+        } catch (RuntimeException | Error failure) {
+            if (first == null) {
+                first = failure;
+            } else if (first != failure) {
+                first.addSuppressed(failure);
+            }
+        }
+        for (LiveSessionImpl.Termination termination : terminations) {
+            termination.publishIndependentNotifications();
+        }
+        for (LiveSessionImpl.Termination termination : terminations) {
+            termination.publishInputOutcomes();
+        }
+        for (LiveSessionImpl.Termination termination : terminations) {
+            termination.publish();
+        }
+        if (first instanceof Error error) {
+            throw error;
+        }
+        if (first instanceof RuntimeException failure) {
+            throw failure;
+        }
+    }
+
+    private void removeLiveSession(LiveSessionImpl session) {
+        synchronized (liveRegistryLock) {
+            liveSessions.remove(session);
+        }
     }
 
     private ClientEvent getClientEvent(StreamingEventKind event, ClientTaskManager taskManager) throws A2AClientError {

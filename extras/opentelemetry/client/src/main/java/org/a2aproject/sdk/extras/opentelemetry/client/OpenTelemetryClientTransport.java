@@ -26,22 +26,28 @@ import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.a2aproject.sdk.client.transport.spi.ClientFeature;
 import org.a2aproject.sdk.client.transport.spi.ClientProtocolVersion;
 import org.a2aproject.sdk.client.transport.spi.ClientTransport;
+import org.a2aproject.sdk.client.transport.spi.LiveOpenParams;
 import org.a2aproject.sdk.client.transport.spi.SpiCallOptions;
 import org.a2aproject.sdk.client.transport.spi.TransportCall;
+import org.a2aproject.sdk.client.transport.spi.TransportInput;
 import org.a2aproject.sdk.client.transport.spi.TransportEnd;
 import org.a2aproject.sdk.client.transport.spi.TransportObservation;
+import org.a2aproject.sdk.client.transport.spi.TransportLiveSession;
 import org.a2aproject.sdk.client.transport.spi.TransportResult;
 import org.a2aproject.sdk.client.transport.spi.VersionedClientTransport;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
@@ -70,6 +76,9 @@ import org.jspecify.annotations.Nullable;
 
 /** Retains the delegate's immutable protocol profile while tracing ordinary operations. */
 public class OpenTelemetryClientTransport implements VersionedClientTransport {
+
+    private static final String CAPTURED_CONTEXT_KEY =
+            OpenTelemetryClientTransport.class.getName() + ".capturedContext";
 
     private final String protocolVersion;
     private final Set<ClientFeature> capabilities;
@@ -547,6 +556,206 @@ public class OpenTelemetryClientTransport implements VersionedClientTransport {
         String operation = "ObserveTask";
         return traceObservation(operation, params, params.id(), () -> requireVersionedDelegate()
                 .observe(params, options, createContext(context)));
+    }
+
+    @Override
+    public TransportLiveSession openLive(LiveOpenParams params, SpiCallOptions options,
+            @Nullable ClientCallContext context) {
+        String taskId = params.subscription() != null ? params.subscription().id()
+                : params.input() != null && params.input().message() != null
+                        ? params.input().message().taskId() : null;
+        TransportLiveSession live = traceSynchronous("OpenLive", params, taskId,
+                () -> requireVersionedDelegate().openLive(params, options, createContext(context)));
+        TransportObservation tracedObservation = traceObservation("LiveObservation", params, taskId,
+                live::observation);
+        return new TransportLiveSession() {
+            @Override
+            public @Nullable ClientCallContext captureCallContext(@Nullable ClientCallContext inputContext) {
+                return captureLiveContext(live, inputContext);
+            }
+
+            @Override
+            public TransportObservation observation() {
+                return tracedObservation;
+            }
+
+            @Override
+            public @Nullable TransportInput openingInput() {
+                return live.openingInput();
+            }
+
+            @Override
+            public TransportInput submitInput(SendInputParams input,
+                    SpiCallOptions inputOptions, @Nullable ClientCallContext inputContext) {
+                return traceLiveInput("LiveSendInput", input, taskId, inputContext,
+                        invocationContext -> live.submitInput(input, inputOptions, createContext(invocationContext)));
+            }
+
+            @Override
+            public TransportInput submitInput(SendInputParams input, SpiCallOptions inputOptions,
+                    @Nullable ClientCallContext inputContext, Duration remainingAdmissionDeadline,
+                    TransportInput.DispatchPermit dispatchPermit) {
+                return traceLiveInput("LiveSendInput", input, taskId, inputContext,
+                        invocationContext -> live.submitInput(input, inputOptions, createContext(invocationContext),
+                                remainingAdmissionDeadline, dispatchPermit));
+            }
+
+            @Override
+            public void submitPreparedInput(SendInputParams params, SpiCallOptions inputOptions,
+                    @Nullable ClientCallContext inputContext, Duration remainingAdmissionDeadline,
+                    TransportInput input) {
+                traceLiveInput("LiveSendInput", params, taskId, inputContext, invocationContext -> {
+                    live.submitPreparedInput(params, inputOptions, createContext(invocationContext),
+                            remainingAdmissionDeadline, input);
+                    return input;
+                }, input.authoritativeOutcome());
+            }
+
+            @Override
+            public CompletionStage<Void> halfCloseInput() {
+                return traceLiveStage("LiveHalfClose", params, taskId, null, null,
+                        ignoredContext -> live.halfCloseInput());
+            }
+
+            @Override
+            public CompletionStage<Void> halfCloseInput(@Nullable ClientCallContext inputContext) {
+                return traceLiveStage("LiveHalfClose", params, taskId, inputContext, null,
+                        invocationContext -> live.halfCloseInput(createContext(invocationContext)));
+            }
+
+            @Override
+            public CompletionStage<Void> halfCloseInput(@Nullable ClientCallContext inputContext,
+                    CompletionStage<?> authoritativeOutcome) {
+                return traceLiveStage("LiveHalfClose", params, taskId, inputContext, authoritativeOutcome,
+                        invocationContext -> live.halfCloseInput(createContext(invocationContext),
+                                authoritativeOutcome));
+            }
+
+            @Override
+            public void close() {
+                live.close();
+            }
+        };
+    }
+
+    private @Nullable ClientCallContext captureLiveContext(TransportLiveSession live,
+            @Nullable ClientCallContext context) {
+        ClientCallContext captured = live.captureCallContext(context);
+        Map<String, Object> state = captured == null ? new HashMap<>() : new HashMap<>(captured.getState());
+        state.putIfAbsent(CAPTURED_CONTEXT_KEY, Context.current());
+        Map<String, String> headers = captured == null ? new HashMap<>() : new HashMap<>(captured.getHeaders());
+        return new ClientCallContext(state, headers);
+    }
+
+    private Context capturedContext(@Nullable ClientCallContext context) {
+        if (context != null && context.getState().get(CAPTURED_CONTEXT_KEY) instanceof Context captured) {
+            return captured;
+        }
+        return Context.current();
+    }
+
+    private Span startLiveOperationSpan(String operation, Object request, @Nullable String taskId,
+            @Nullable ClientCallContext context) {
+        SpanBuilder builder = tracer.spanBuilder(operation).setSpanKind(SpanKind.CLIENT)
+                .setAttribute(GENAI_OPERATION_NAME, operation).setParent(capturedContext(context));
+        if (taskId != null) {
+            builder.setAttribute(GENAI_TASK_ID, taskId);
+        }
+        if (extractRequest()) {
+            builder.setAttribute(GENAI_REQUEST, request.toString());
+        }
+        return builder.startSpan();
+    }
+
+    private TransportInput traceLiveInput(String operation, Object request, @Nullable String taskId,
+            @Nullable ClientCallContext context, Function<ClientCallContext, TransportInput> invocation) {
+        return traceLiveInput(operation, request, taskId, context, invocation, null);
+    }
+
+    private TransportInput traceLiveInput(String operation, Object request, @Nullable String taskId,
+            @Nullable ClientCallContext context, Function<ClientCallContext, TransportInput> invocation,
+            @Nullable CompletionStage<Boolean> invocationFailureOutcome) {
+        long startNanos = System.nanoTime();
+        Span span = startLiveOperationSpan(operation, request, taskId, context);
+        AtomicBoolean ended = new AtomicBoolean();
+        TransportInput input;
+        Context invocationContext = capturedContext(context).with(span);
+        ClientCallContext scopedContext = withActiveContext(context, invocationContext);
+        try (Scope ignored = invocationContext.makeCurrent()) {
+            input = invocation.apply(scopedContext);
+        } catch (RuntimeException | Error failure) {
+            if (invocationFailureOutcome == null) {
+                finishOperationSpan(span, operation, startNanos, false, failure);
+            } else {
+                invocationFailureOutcome.whenComplete((success, outcomeFailure) -> finishLiveInputSpan(span,
+                        operation, startNanos, Boolean.TRUE.equals(success), outcomeFailure, ended));
+            }
+            throw failure;
+        }
+        CompletionStage<Boolean> publicOutcome = invocationFailureOutcome == null
+                ? input.authoritativeOutcome() : invocationFailureOutcome;
+        if (publicOutcome != null) {
+            publicOutcome.whenComplete((success, failure) -> finishLiveInputSpan(span, operation, startNanos,
+                    Boolean.TRUE.equals(success), failure, ended));
+        } else {
+            input.result().whenComplete((result, failure) -> {
+                boolean success = failure == null && result != null
+                        && result.kind() == org.a2aproject.sdk.client.transport.spi.TransportInputResult.Kind.COMMITTED;
+                Throwable cause = failure != null ? failure
+                        : success ? null : result == null ? null : result.cause();
+                finishLiveInputSpan(span, operation, startNanos, success, cause, ended);
+            });
+        }
+        return input;
+    }
+
+    private void finishLiveInputSpan(Span span, String operation, long startNanos, boolean success,
+            @Nullable Throwable failure, AtomicBoolean ended) {
+        if (!ended.compareAndSet(false, true)) {
+            return;
+        }
+        Throwable cause = failure;
+        if (!success && cause == null) {
+            cause = new IllegalStateException("Live input was not committed by the public client");
+        }
+        finishOperationSpan(span, operation, startNanos, success, cause);
+    }
+
+    private CompletionStage<Void> traceLiveStage(String operation, Object request, @Nullable String taskId,
+            @Nullable ClientCallContext context, @Nullable CompletionStage<?> authoritativeOutcome,
+            Function<ClientCallContext, CompletionStage<Void>> invocation) {
+        long startNanos = System.nanoTime();
+        Span span = startLiveOperationSpan(operation, request, taskId, context);
+        Context invocationContext = capturedContext(context).with(span);
+        ClientCallContext scopedContext = withActiveContext(context, invocationContext);
+        CompletionStage<Void> stage;
+        try (Scope ignored = invocationContext.makeCurrent()) {
+            stage = invocation.apply(scopedContext);
+        } catch (RuntimeException | Error failure) {
+            finishOperationSpan(span, operation, startNanos, false, failure);
+            throw failure;
+        }
+        AtomicBoolean ended = new AtomicBoolean();
+        CompletionStage<?> observedOutcome = authoritativeOutcome == null ? stage : authoritativeOutcome;
+        observedOutcome.whenComplete((outcome, failure) -> {
+            if (!ended.compareAndSet(false, true)) {
+                return;
+            }
+            boolean success = failure == null && (!(outcome instanceof Boolean booleanOutcome) || booleanOutcome);
+            Throwable cause = failure;
+            if (!success && cause == null) {
+                cause = new IllegalStateException("Live half-close was not accepted by the public client");
+            }
+            finishOperationSpan(span, operation, startNanos, success, cause);
+        });
+        return stage;
+    }
+
+    private ClientCallContext withActiveContext(@Nullable ClientCallContext context, Context invocationContext) {
+        Map<String, Object> state = context == null ? new HashMap<>() : new HashMap<>(context.getState());
+        state.put(ClientCallContext.ACTIVE_CALL_CONTEXT_STATE_KEY, invocationContext);
+        Map<String, String> headers = context == null ? new HashMap<>() : new HashMap<>(context.getHeaders());
+        return new ClientCallContext(state, headers);
     }
 
     @Override

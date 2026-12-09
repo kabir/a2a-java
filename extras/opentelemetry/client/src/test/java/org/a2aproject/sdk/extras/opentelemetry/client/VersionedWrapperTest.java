@@ -15,18 +15,35 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanContext;
+import io.opentelemetry.api.trace.TraceFlags;
+import io.opentelemetry.api.trace.TraceState;
+import io.opentelemetry.api.baggage.Baggage;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.ContextKey;
+import io.opentelemetry.context.Scope;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Flow;
+import java.util.concurrent.CompletableFuture;
 import org.a2aproject.sdk.client.transport.spi.ClientFeature;
+import org.a2aproject.sdk.client.transport.spi.LiveOpenParams;
 import org.a2aproject.sdk.client.transport.spi.ClientTransport;
 import org.a2aproject.sdk.client.transport.spi.ClientTransportConfig;
 import org.a2aproject.sdk.client.transport.spi.SpiCallOptions;
 import org.a2aproject.sdk.client.transport.spi.TaskDecodeEvidence;
 import org.a2aproject.sdk.client.transport.spi.TransportCall;
+import org.a2aproject.sdk.client.transport.spi.TransportInput;
+import org.a2aproject.sdk.client.transport.spi.TransportInputResult;
+import org.a2aproject.sdk.client.transport.spi.TransportLiveSession;
 import org.a2aproject.sdk.client.transport.spi.TransportFrame;
 import org.a2aproject.sdk.client.transport.spi.TransportObservation;
 import org.a2aproject.sdk.client.transport.spi.TransportResult;
@@ -64,6 +81,204 @@ class VersionedWrapperTest {
         assertEquals("1.1", profile.protocolVersion());
         assertEquals(Set.of(ClientFeature.ORDINARY), profile.capabilities());
         assertThrows(UnsupportedOperationException.class, () -> profile.capabilities().clear());
+    }
+
+    @Test
+    void tracingWrapperForwardsLiveObservationInputAndHalfClose() {
+        VersionedClientTransport delegate = mock(VersionedClientTransport.class);
+        when(delegate.protocolVersion()).thenReturn("1.1");
+        when(delegate.capabilities()).thenReturn(Set.of(ClientFeature.ORDINARY, ClientFeature.LIVE));
+        LiveOpenParams params = LiveOpenParams.subscribe(new ObserveTaskParams("task", null, null));
+        SpiCallOptions options = SpiCallOptions.defaults();
+        TransportObservation observation = TransportObservation.create(options, () -> { });
+        TransportLiveSession live = mock(TransportLiveSession.class);
+        when(live.observation()).thenReturn(observation);
+        when(live.halfCloseInput()).thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
+        when(delegate.openLive(eq(params), eq(options), any())).thenReturn(live);
+        TransportInput input = TransportInput.create("input", () -> { });
+        SendInputParams send = SendInputParams.builder().message(Message.builder().role(Message.Role.ROLE_USER)
+                .parts(new TextPart("go")).build()).build();
+        when(live.submitInput(eq(send), eq(options), any())).thenReturn(input);
+        java.time.Duration deadline = java.time.Duration.ofSeconds(3);
+        TransportInput.DispatchPermit permit = () -> TransportInput.DispatchDecision.PERMITTED;
+        when(live.submitInput(eq(send), eq(options), any(), eq(deadline), same(permit))).thenReturn(input);
+        VersionedClientTransport wrapper = new OpenTelemetryClientTransport(delegate,
+                OpenTelemetry.noop().getTracer("test"));
+
+        TransportLiveSession traced = wrapper.openLive(params, options, null);
+        assertSame(observation, traced.observation());
+        assertSame(input, traced.submitInput(send, options, null));
+        assertSame(input, traced.submitInput(send, options, null, deadline, permit));
+        traced.submitPreparedInput(send, options, null, deadline, input);
+        traced.halfCloseInput();
+        traced.close();
+
+        verify(delegate).openLive(eq(params), eq(options), any());
+        verify(live).submitInput(eq(send), eq(options), any());
+        verify(live).submitInput(eq(send), eq(options), any(), eq(deadline), same(permit));
+        verify(live).submitPreparedInput(eq(send), eq(options), any(), eq(deadline), same(input));
+        verify(live).halfCloseInput();
+        verify(live).close();
+    }
+
+    @Test
+    void deferredLiveOperationsUseAdmissionContextAndEndSpansOnResults() throws Exception {
+        InMemorySpanExporter exporter = InMemorySpanExporter.create();
+        SdkTracerProvider provider = SdkTracerProvider.builder()
+                .addSpanProcessor(SimpleSpanProcessor.create(exporter)).build();
+        try {
+            VersionedClientTransport delegate = mock(VersionedClientTransport.class);
+            when(delegate.protocolVersion()).thenReturn("1.1");
+            when(delegate.capabilities()).thenReturn(Set.of(ClientFeature.ORDINARY, ClientFeature.LIVE));
+            LiveOpenParams params = LiveOpenParams.subscribe(new ObserveTaskParams("task", null, null));
+            SpiCallOptions options = SpiCallOptions.defaults();
+            TransportLiveSession live = mock(TransportLiveSession.class);
+            when(live.observation()).thenReturn(TransportObservation.create(options, () -> { }));
+            when(delegate.openLive(eq(params), eq(options), any())).thenReturn(live);
+            OpenTelemetry telemetry = OpenTelemetrySdk.builder().setTracerProvider(provider).build();
+            OpenTelemetryClientTransport wrapper = new OpenTelemetryClientTransport(delegate,
+                    telemetry.getTracer("test"));
+            TransportLiveSession traced = wrapper.openLive(params, options, null);
+
+            SpanContext admission = spanContext("1111111111111111");
+            SpanContext dispatch = spanContext("2222222222222222");
+            ContextKey<String> admissionValue = ContextKey.named("test.admission.value");
+            Context admissionContext = Baggage.builder().put("tenant", "A").build()
+                    .storeInContext(Context.root().with(Span.wrap(admission)).with(admissionValue, "A"));
+            Context dispatchContext = Baggage.builder().put("tenant", "B").build()
+                    .storeInContext(Context.root().with(Span.wrap(dispatch)).with(admissionValue, "B"));
+            ClientCallContext captured;
+            try (Scope ignored = admissionContext.makeCurrent()) {
+                captured = traced.captureCallContext(null);
+            }
+
+            SendInputParams send = SendInputParams.builder().message(Message.builder()
+                    .role(Message.Role.ROLE_USER).parts(new TextPart("deferred")).build()).build();
+            TransportInput successInput = TransportInput.create("success", () -> { },
+                    () -> TransportInput.DispatchDecision.PERMITTED);
+            CompletableFuture<Boolean> publicSuccess = new CompletableFuture<>();
+            successInput.setAuthoritativeOutcome(publicSuccess);
+            java.util.concurrent.atomic.AtomicReference<SpanContext> invokedSpan =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.concurrent.atomic.AtomicReference<Context> invokedContext =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                invokedSpan.set(Span.current().getSpanContext());
+                invokedContext.set(Context.current());
+                return null;
+            }).when(live).submitPreparedInput(eq(send), eq(options), any(), any(), same(successInput));
+            try (Scope ignored = dispatchContext.makeCurrent()) {
+                traced.submitPreparedInput(send, options, captured, java.time.Duration.ofSeconds(2), successInput);
+                assertEquals(dispatch.getSpanId(), Span.current().getSpanContext().getSpanId());
+                assertEquals("B", Baggage.current().getEntryValue("tenant"));
+                assertEquals("B", Context.current().get(admissionValue));
+            }
+            assertEquals(admission.getTraceId(), invokedSpan.get().getTraceId());
+            assertEquals("A", Baggage.fromContext(invokedContext.get()).getEntryValue("tenant"));
+            assertEquals("A", invokedContext.get().get(admissionValue));
+            successInput.markDispatched();
+            successInput.complete(TransportInputResult.committed("task", "success",
+                    TransportInputResult.Evidence.EXACT_MESSAGE_UPDATE));
+            successInput.result().toCompletableFuture().get(3, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(0, exporter.getFinishedSpanItems().stream()
+                    .filter(span -> span.getName().equals("LiveSendInput")).count());
+            publicSuccess.complete(true);
+            awaitNamedSpanCount(exporter, "LiveSendInput", 1);
+
+            TransportInput failureInput = TransportInput.create("failure", () -> { },
+                    () -> TransportInput.DispatchDecision.PERMITTED);
+            CompletableFuture<Boolean> publicFailure = new CompletableFuture<>();
+            failureInput.setAuthoritativeOutcome(publicFailure);
+            try (Scope ignored = dispatchContext.makeCurrent()) {
+                traced.submitPreparedInput(send, options, captured, java.time.Duration.ofSeconds(2), failureInput);
+                assertEquals(dispatch.getSpanId(), Span.current().getSpanContext().getSpanId());
+            }
+            failureInput.markDispatched();
+            failureInput.complete(TransportInputResult.rejected("task", "failure",
+                    new IllegalStateException("rejected")));
+            failureInput.result().toCompletableFuture().get(3, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(1, exporter.getFinishedSpanItems().stream()
+                    .filter(span -> span.getName().equals("LiveSendInput")).count());
+            publicFailure.complete(false);
+            awaitNamedSpanCount(exporter, "LiveSendInput", 2);
+
+            CompletableFuture<Void> halfClose = new CompletableFuture<>();
+            CompletableFuture<Boolean> publicHalfClose = new CompletableFuture<>();
+            when(live.halfCloseInput(any())).thenReturn(halfClose);
+            when(live.halfCloseInput(any(), any())).thenReturn(halfClose);
+            try (Scope ignored = dispatchContext.makeCurrent()) {
+                traced.halfCloseInput(captured, publicHalfClose);
+                assertEquals(dispatch.getSpanId(), Span.current().getSpanContext().getSpanId());
+            }
+            halfClose.complete(null);
+            halfClose.thenApply(ignored -> null).toCompletableFuture().get(3, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(0, exporter.getFinishedSpanItems().stream()
+                    .filter(span -> span.getName().equals("LiveHalfClose")).count());
+            publicHalfClose.complete(true);
+            awaitNamedSpanCount(exporter, "LiveHalfClose", 1);
+
+            CompletableFuture<Void> failedHalfClose = new CompletableFuture<>();
+            CompletableFuture<Boolean> publicHalfCloseFailure = new CompletableFuture<>();
+            when(live.halfCloseInput(any())).thenReturn(failedHalfClose);
+            when(live.halfCloseInput(any(), any())).thenReturn(failedHalfClose);
+            try (Scope ignored = dispatchContext.makeCurrent()) {
+                traced.halfCloseInput(captured, publicHalfCloseFailure);
+                assertEquals(dispatch.getSpanId(), Span.current().getSpanContext().getSpanId());
+            }
+            failedHalfClose.completeExceptionally(new IllegalStateException("half-close failed"));
+            try {
+                failedHalfClose.get(3, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (java.util.concurrent.ExecutionException expected) {
+                // The exported span records the failed asynchronous operation.
+            }
+            assertEquals(1, exporter.getFinishedSpanItems().stream()
+                    .filter(span -> span.getName().equals("LiveHalfClose")).count());
+            publicHalfCloseFailure.complete(false);
+
+            awaitLiveOperationSpans(exporter);
+
+            var spans = exporter.getFinishedSpanItems();
+            var sends = spans.stream().filter(span -> span.getName().equals("LiveSendInput")).toList();
+            assertEquals(2, sends.size());
+            assertEquals(admission.getTraceId(), sends.get(0).getParentSpanContext().getTraceId());
+            assertEquals(admission.getSpanId(), sends.get(0).getParentSpanContext().getSpanId());
+            assertEquals(io.opentelemetry.api.trace.StatusCode.OK, sends.get(0).getStatus().getStatusCode());
+            assertEquals(io.opentelemetry.api.trace.StatusCode.ERROR, sends.get(1).getStatus().getStatusCode());
+            var closes = spans.stream().filter(span -> span.getName().equals("LiveHalfClose")).toList();
+            assertEquals(2, closes.size());
+            assertEquals(io.opentelemetry.api.trace.StatusCode.OK, closes.get(0).getStatus().getStatusCode());
+            assertEquals(io.opentelemetry.api.trace.StatusCode.ERROR, closes.get(1).getStatus().getStatusCode());
+        } finally {
+            provider.close();
+        }
+    }
+
+    private static SpanContext spanContext(String spanId) {
+        return SpanContext.create("0123456789abcdef0123456789abcdef", spanId,
+                TraceFlags.getSampled(), TraceState.getDefault());
+    }
+
+    private static void awaitNamedSpanCount(InMemorySpanExporter exporter, String name, int expected)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3);
+        while (exporter.getFinishedSpanItems().stream().filter(span -> span.getName().equals(name)).count() < expected
+                && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertEquals(expected, exporter.getFinishedSpanItems().stream()
+                .filter(span -> span.getName().equals(name)).count());
+    }
+
+    private static void awaitLiveOperationSpans(InMemorySpanExporter exporter) throws InterruptedException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3);
+        while (exporter.getFinishedSpanItems().stream()
+                .filter(span -> span.getName().equals("LiveSendInput") || span.getName().equals("LiveHalfClose"))
+                .count() < 4 && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertEquals(4, exporter.getFinishedSpanItems().stream()
+                .filter(span -> span.getName().equals("LiveSendInput") || span.getName().equals("LiveHalfClose"))
+                .count());
     }
 
     @Test

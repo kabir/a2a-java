@@ -5,10 +5,12 @@ import java.util.function.Consumer;
 
 import org.a2aproject.sdk.client.transport.spi.ClientFeature;
 import org.a2aproject.sdk.client.transport.spi.ClientTransport;
+import org.a2aproject.sdk.client.transport.spi.LiveOpenParams;
 import org.a2aproject.sdk.client.transport.spi.VersionedClientTransport;
 import org.a2aproject.sdk.client.transport.spi.SpiCallOptions;
 import org.a2aproject.sdk.client.transport.spi.TransportCall;
 import org.a2aproject.sdk.client.transport.spi.TransportObservation;
+import org.a2aproject.sdk.client.transport.spi.TransportLiveSession;
 import org.a2aproject.sdk.client.transport.spi.TransportResult;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
@@ -70,6 +72,12 @@ final class SelectedClientTransport implements VersionedClientTransport {
     public TransportObservation observe(ObserveTaskParams params, SpiCallOptions options,
             @Nullable ClientCallContext context) {
         return delegateVersioned().observe(params, options, context);
+    }
+
+    @Override
+    public TransportLiveSession openLive(LiveOpenParams params, SpiCallOptions options,
+            @Nullable ClientCallContext context) {
+        return delegateVersioned().openLive(params, options, context);
     }
 
     @Override

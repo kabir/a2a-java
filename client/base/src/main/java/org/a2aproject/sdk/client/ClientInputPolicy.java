@@ -20,9 +20,14 @@ final class ClientInputPolicy {
      */
     static void validateSend(String version, SendInputParams params, AgentCard card, GenerationReliability reliability)
             throws A2AClientException {
+        validateSend(version, params, card, reliability, null);
+    }
+
+    static void validateSend(String version, SendInputParams params, AgentCard card, GenerationReliability reliability,
+            @Nullable String boundTaskId) throws A2AClientException {
         validateSend(version, params, card);
         if ("1.1".equals(version)) {
-            reliability.requireGuardAllowed(params);
+            reliability.requireGuardAllowed(params, boundTaskId);
         }
     }
 

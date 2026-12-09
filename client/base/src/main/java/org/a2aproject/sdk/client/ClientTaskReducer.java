@@ -60,6 +60,7 @@ final class ClientTaskReducer {
     private boolean tainted;
     private boolean legacyGaps;
     private boolean evidenceUnavailable;
+    private @Nullable TaskMessageUpdateEvent lastAppliedMessageUpdate;
     private @Nullable Integer historyLimit;
     private @Nullable Integer timelineLimit;
     private final Set<HistoryCoverage.Flag> historyFlags = EnumSet.noneOf(HistoryCoverage.Flag.class);
@@ -92,6 +93,20 @@ final class ClientTaskReducer {
         tainted = true;
     }
 
+    /** Pins a live exchange to its known task before any frame can establish a different identity. */
+    synchronized void expectIdentity(String expectedTaskId, @Nullable String expectedContextId) {
+        if (taskId != null && !taskId.equals(expectedTaskId)) {
+            throw new IllegalArgumentException("Task identity conflicts with the live exchange");
+        }
+        if (contextId != null && expectedContextId != null && !contextId.equals(expectedContextId)) {
+            throw new IllegalArgumentException("Task context conflicts with the live exchange");
+        }
+        taskId = expectedTaskId;
+        if (expectedContextId != null) {
+            contextId = expectedContextId;
+        }
+    }
+
     /**
      * Records that the event source cannot supply skipped-variant evidence, so coverage is not asserted and a
      * baseline-bearing view is incomplete. Known events are still reduced; this is not a generation gap.
@@ -115,6 +130,7 @@ final class ClientTaskReducer {
      */
     synchronized TaskView applySnapshot(Task snapshot, @Nullable TaskDecodeEvidence evidence,
             @Nullable Integer requestedHistoryLimit, @Nullable Integer requestedTimelineLimit) {
+        lastAppliedMessageUpdate = null;
         checkIdentity(snapshot.id(), snapshot.contextId());
         boolean unknown = evidence != null
                 && (evidence.unknownSkipped() || !evidence.skippedTimelineGenerations().isEmpty());
@@ -124,6 +140,7 @@ final class ClientTaskReducer {
 
     /** Applies one decoded stream frame including its skipped-variant evidence. */
     synchronized TaskView applyFrame(TransportFrame frame) {
+        lastAppliedMessageUpdate = null;
         if (frame.streamError() != null) {
             return buildView();
         }
@@ -136,7 +153,13 @@ final class ClientTaskReducer {
 
     /** Applies one known event without skipped-variant evidence. */
     synchronized TaskView apply(StreamingEventKind event) {
+        lastAppliedMessageUpdate = null;
         return applyEventLocked(event, false, List.of());
+    }
+
+    /** Returns whether this exact message update was applied by the most recent reduction. */
+    synchronized boolean appliedMessageUpdate(TaskMessageUpdateEvent update) {
+        return update.equals(lastAppliedMessageUpdate);
     }
 
     /**
@@ -220,6 +243,9 @@ final class ClientTaskReducer {
             return buildView();
         }
         task = updated;
+        if (event instanceof TaskMessageUpdateEvent message) {
+            lastAppliedMessageUpdate = message;
+        }
         if (baseline) {
             through = generation;
         }

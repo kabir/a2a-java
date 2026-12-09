@@ -4,6 +4,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 
 import org.a2aproject.sdk.client.transport.spi.TaskDecodeEvidence;
 import org.a2aproject.sdk.client.transport.spi.TransportFrame;
@@ -45,15 +46,32 @@ final class GenerationReliability {
         record(taskId).taint();
     }
 
+    /** Serializes a dispatch permit with all generation evidence updates for this task. */
+    boolean whileTaskLocked(String taskId, BooleanSupplier action) {
+        TaskRecord record = record(taskId);
+        synchronized (record) {
+            return action.getAsBoolean();
+        }
+    }
+
     /**
      * Rejects an explicit generation guard against a tainted task before any request is dispatched. The guard is
      * never dropped or rewritten.
      */
     void requireGuardAllowed(SendInputParams params) throws A2AClientException {
+        requireGuardAllowed(params, null);
+    }
+
+    /** Includes the live exchange's bound identity when the request omits an explicit task ID. */
+    void requireGuardAllowed(SendInputParams params, @Nullable String boundTaskId) throws A2AClientException {
         if (params.configuration() == null || params.configuration().ifGenerationMatch() == null) {
             return;
         }
-        for (String taskId : targetTaskIds(params)) {
+        Set<String> taskIds = targetTaskIds(params);
+        if (taskIds.isEmpty() && boundTaskId != null) {
+            taskIds.add(boundTaskId);
+        }
+        for (String taskId : taskIds) {
             if (isTainted(taskId)) {
                 throw new A2AClientException("Generation guard rejected locally: generations observed for task "
                         + taskId + " are not reliable (zero or consecutive equal generation)");
@@ -80,33 +98,49 @@ final class GenerationReliability {
     TaskView reduceRead(ClientTaskReducer reducer, TransportResult<Task> result,
             @Nullable Integer historyLimit, @Nullable Integer timelineLimit) {
         Task task = result.value();
-        carryTaintIn(reducer, task.id());
-        if (task.generation() == 0) {
-            record(task.id()).taint();
-            reducer.taint();
+        TaskRecord record = record(task.id());
+        synchronized (record) {
+            carryTaintIn(reducer, task.id());
+            if (task.generation() == 0) {
+                record.taint();
+                reducer.taint();
+            }
+            TaskView view = reducer.applySnapshot(task, result.taskEvidence().get(0), historyLimit, timelineLimit);
+            carryTaintOut(reducer, task.id());
+            return view;
         }
-        TaskView view = reducer.applySnapshot(task, result.taskEvidence().get(0), historyLimit, timelineLimit);
-        carryTaintOut(reducer, task.id());
-        return view;
     }
 
     /** Reduces one decoded stream frame, carrying taint into and out of the registry. */
     TaskView reduceFrame(ClientTaskReducer reducer, TransportFrame frame) {
         String taskId = taskIdOf(frame.event());
-        carryTaintIn(reducer, taskId);
-        TaskView view = reducer.applyFrame(frame);
-        carryTaintOut(reducer, taskId);
-        return view;
+        if (taskId == null) {
+            return reducer.applyFrame(frame);
+        }
+        TaskRecord record = record(taskId);
+        synchronized (record) {
+            carryTaintIn(reducer, taskId);
+            TaskView view = reducer.applyFrame(frame);
+            carryTaintOut(reducer, taskId);
+            return view;
+        }
     }
 
     /** Reduces a known event from a source that cannot supply skipped-variant evidence. */
     TaskView reduceEventWithoutEvidence(ClientTaskReducer reducer, StreamingEventKind event) {
         String taskId = taskIdOf(event);
-        carryTaintIn(reducer, taskId);
-        reducer.markSkippedEvidenceUnavailable();
-        TaskView view = reducer.apply(event);
-        carryTaintOut(reducer, taskId);
-        return view;
+        if (taskId == null) {
+            reducer.markSkippedEvidenceUnavailable();
+            return reducer.apply(event);
+        }
+        TaskRecord record = record(taskId);
+        synchronized (record) {
+            carryTaintIn(reducer, taskId);
+            reducer.markSkippedEvidenceUnavailable();
+            TaskView view = reducer.apply(event);
+            carryTaintOut(reducer, taskId);
+            return view;
+        }
     }
 
     /**

@@ -13,8 +13,9 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
@@ -26,6 +27,150 @@ import org.a2aproject.sdk.spec.StreamError;
 import org.junit.jupiter.api.Test;
 
 class TransportObservationTest {
+    @Test
+    void terminalPreDispatchResultAndWritePermitShareOneOrdering() {
+        AtomicInteger writes = new AtomicInteger();
+        TransportInput terminalFirst = TransportInput.create("terminal-first", () -> { },
+                () -> TransportInput.DispatchDecision.PERMITTED);
+        assertTrue(terminalFirst.complete(TransportInputResult.notSent("task", null)));
+        if (terminalFirst.markDispatched()) {
+            writes.incrementAndGet();
+        }
+        assertFalse(terminalFirst.wasDispatched());
+        assertEquals(0, writes.get(), "a terminal pre-dispatch result must forbid the write");
+
+        TransportInput permitFirst = TransportInput.create("permit-first", () -> { },
+                () -> TransportInput.DispatchDecision.PERMITTED);
+        if (permitFirst.markDispatched()) {
+            writes.incrementAndGet();
+        }
+        assertTrue(permitFirst.complete(TransportInputResult.notSent("task", null)));
+        assertTrue(permitFirst.wasDispatched(), "a later terminal result cannot reverse an acquired permit");
+        assertEquals(1, writes.get(), "the permit-first ordering authorizes only its already-started write");
+    }
+
+    @Test
+    void reentrantTerminalCompletionInsidePermitCallbackCannotBeOverwritten() throws Exception {
+        AtomicReference<TransportInput> inputReference = new AtomicReference<>();
+        TransportInput input = TransportInput.create("reentrant-terminal", () -> { }, () -> {
+            assertTrue(inputReference.get().complete(TransportInputResult.notSent("task", null)));
+            return TransportInput.DispatchDecision.PERMITTED;
+        });
+        inputReference.set(input);
+
+        assertFalse(input.markDispatched());
+        assertEquals(TransportInput.DispatchDecision.INVALID,
+                input.dispatchDecision().toCompletableFuture().get(1, TimeUnit.SECONDS));
+        assertEquals(TransportInput.DispatchDecision.INVALID, input.currentDispatchDecision());
+        assertEquals(TransportInputResult.Kind.NOT_SENT,
+                input.result().toCompletableFuture().get(1, TimeUnit.SECONDS).kind());
+        assertFalse(input.wasDispatched());
+    }
+
+    @Test
+    void terminalStageContinuationsCanWaitOnEachOtherWithoutBlockingPublication() throws Exception {
+        TransportInput input = TransportInput.create("cross-stage-terminal", () -> { },
+                () -> TransportInput.DispatchDecision.PERMITTED);
+        CountDownLatch continuationsEntered = new CountDownLatch(2);
+        var awaitedDecision = input.dispatchDecision().toCompletableFuture();
+        var awaitedResult = input.result().toCompletableFuture();
+        var resultContinuation = input.result().thenRun(() -> {
+            continuationsEntered.countDown();
+            awaitedDecision.join();
+        }).toCompletableFuture();
+        var decisionContinuation = input.dispatchDecision().thenRun(() -> {
+            continuationsEntered.countDown();
+            awaitedResult.join();
+        }).toCompletableFuture();
+
+        Thread publisher = new Thread(() -> input.complete(TransportInputResult.notSent("task", null)),
+                "p5-cross-stage-terminal-publisher");
+        publisher.setDaemon(true);
+        publisher.start();
+
+        try {
+            assertTrue(continuationsEntered.await(1, TimeUnit.SECONDS),
+                    "both cross-stage continuations should start without blocking terminal publication");
+            publisher.join(1000);
+            assertFalse(publisher.isAlive(), "terminal publication must not wait for inline continuations");
+            resultContinuation.get(1, TimeUnit.SECONDS);
+            decisionContinuation.get(1, TimeUnit.SECONDS);
+        } finally {
+            awaitedDecision.cancel(false);
+            awaitedResult.cancel(false);
+        }
+        assertEquals(TransportInput.DispatchDecision.INVALID, input.currentDispatchDecision());
+    }
+
+    @Test
+    void preparedPermitAndFailureShareOneTerminalSnapshot() throws Exception {
+        for (boolean permitFirst : List.of(false, true)) {
+            TransportInput input = TransportInput.prepare("prepared-failure",
+                    recorder -> recorder.record(TransportInput.DispatchDecision.PERMITTED, null));
+            Throwable failure = new IllegalStateException("Write failed");
+            if (permitFirst) {
+                assertTrue(input.markDispatched());
+            }
+            assertTrue(input.fail(failure));
+            assertFalse(input.markDispatched());
+            assertFalse(input.fail(failure));
+
+            TransportInputResult result = input.result().toCompletableFuture().get(1, TimeUnit.SECONDS);
+            assertEquals(permitFirst ? TransportInputResult.Kind.INDETERMINATE : TransportInputResult.Kind.NOT_SENT,
+                    result.kind());
+            assertSame(failure, result.cause());
+            assertEquals(permitFirst ? TransportInput.DispatchDecision.PERMITTED : TransportInput.DispatchDecision.INVALID,
+                    input.dispatchDecision().toCompletableFuture().get(1, TimeUnit.SECONDS));
+            if (permitFirst) {
+                input.dispatched().toCompletableFuture().get(1, TimeUnit.SECONDS);
+            } else {
+                assertSame(failure, assertThrows(ExecutionException.class,
+                        () -> input.dispatched().toCompletableFuture().get(1, TimeUnit.SECONDS)).getCause());
+            }
+        }
+    }
+
+    @Test
+    void sealPublishesTheResultAndDeliversLateCancellationHookOnce() throws Exception {
+        TransportInput input = TransportInput.prepare("sealed-input",
+                recorder -> recorder.record(TransportInput.DispatchDecision.PERMITTED, null));
+        TransportInput.TerminalSnapshot sealed = input.claimTerminalSnapshot();
+        assertEquals(TransportInput.DispatchDecision.INVALID, sealed.dispatchDecision());
+        assertSame(sealed.result(), input.result().toCompletableFuture().get(1, TimeUnit.SECONDS));
+        assertEquals(TransportInputResult.Kind.NOT_SENT, input.result().toCompletableFuture().join().kind());
+        assertFalse(input.markDispatched());
+        assertFalse(input.complete(TransportInputResult.notSent(null, null)));
+
+        input.cancel();
+        AtomicInteger calls = new AtomicInteger();
+        CountDownLatch cancelled = new CountDownLatch(1);
+        input.onCancel(() -> {
+            calls.incrementAndGet();
+            cancelled.countDown();
+        });
+        assertTrue(cancelled.await(1, TimeUnit.SECONDS));
+        input.cancel();
+        assertThrows(IllegalStateException.class, () -> input.onCancel(() -> { }));
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    void permitNotificationCanWaitForAResultThatThePublisherHasYetToRecord() throws Exception {
+        TransportInput input = TransportInput.prepare("permitted-cross-stage",
+                recorder -> recorder.record(TransportInput.DispatchDecision.PERMITTED, null));
+        CountDownLatch waiting = new CountDownLatch(1);
+        var continuation = input.dispatchDecision().thenApply(decision -> {
+            waiting.countDown();
+            return input.result().toCompletableFuture().join();
+        });
+        assertTrue(input.markDispatched());
+        assertTrue(waiting.await(1, TimeUnit.SECONDS));
+        assertFalse(continuation.toCompletableFuture().isDone());
+        assertTrue(input.fail(new IllegalStateException("Write failed")));
+        assertEquals(TransportInputResult.Kind.INDETERMINATE,
+                continuation.toCompletableFuture().get(1, TimeUnit.SECONDS).kind());
+    }
+
     @Test
     void versionedDefaultsRejectNewOperationsWithoutCallingTransport() {
         VersionedClientTransport transport = (VersionedClientTransport) Proxy.newProxyInstance(

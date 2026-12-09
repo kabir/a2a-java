@@ -7,6 +7,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
+import java.util.function.Consumer;
 
 import org.a2aproject.sdk.client.transport.spi.SpiCallOptions;
 import org.a2aproject.sdk.client.transport.spi.TransportCall;
@@ -17,6 +18,7 @@ import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.EventKind;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.StreamingEventKind;
+import org.a2aproject.sdk.spec.StreamError;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskMessageUpdateEvent;
@@ -38,14 +40,15 @@ import org.jspecify.annotations.Nullable;
  */
 final class OrdinaryInputObservation implements TaskObservation {
 
-    private static final int MAX_QUEUED_UPDATES = SpiCallOptions.DEFAULT_MAX_BUFFERED_FRAMES;
-
     private final ClientTaskReducer reducer;
     private final GenerationReliability reliability;
     private final Runnable detach;
+    private final boolean readinessOwnedBySession;
+    private final int maxQueuedUpdates;
+    private final long maxQueuedBytes;
     private final Object lock = new Object();
-    private final Queue<ObservationUpdate> queue = new ArrayDeque<>();
-    private final CompletableFuture<Void> ready = new CompletableFuture<>();
+    private final Queue<PendingUpdate> queue = new ArrayDeque<>();
+    private final CompletableFuture<Void> ready;
     private final CompletableFuture<ObservationEnd> completion = new CompletableFuture<>();
     private final Flow.Publisher<ObservationUpdate> publisher = this::subscribeDownstream;
 
@@ -56,27 +59,102 @@ final class OrdinaryInputObservation implements TaskObservation {
     private boolean terminalSignalled;
     private boolean wantMore;
     private long demand;
+    private long queuedBytes;
     private @Nullable ObservationEnd end;
     private @Nullable Throwable terminalFailure;
+    private @Nullable LiveLifecycle liveLifecycle;
+
+    interface LiveLifecycle {
+        void terminate(ObservationEnd.Kind kind, @Nullable Throwable cause);
+        @Nullable ObservationUpdate frame(TransportFrame frame);
+    }
 
     private OrdinaryInputObservation(ClientTaskReducer reducer, GenerationReliability reliability, Runnable detach) {
+        this(reducer, reliability, detach, false, null, SpiCallOptions.DEFAULT_MAX_BUFFERED_FRAMES,
+                Long.MAX_VALUE);
+    }
+
+    private OrdinaryInputObservation(ClientTaskReducer reducer, GenerationReliability reliability, Runnable detach,
+            boolean readinessOwnedBySession, @Nullable CompletableFuture<Void> sharedReadiness) {
+        this(reducer, reliability, detach, readinessOwnedBySession, sharedReadiness,
+                SpiCallOptions.DEFAULT_MAX_BUFFERED_FRAMES, Long.MAX_VALUE);
+    }
+
+    private OrdinaryInputObservation(ClientTaskReducer reducer, GenerationReliability reliability, Runnable detach,
+            boolean readinessOwnedBySession, @Nullable CompletableFuture<Void> sharedReadiness,
+            int maxQueuedUpdates, long maxQueuedBytes) {
         this.reducer = reducer;
         this.reliability = reliability;
         this.detach = detach;
+        this.readinessOwnedBySession = readinessOwnedBySession;
+        this.maxQueuedUpdates = maxQueuedUpdates;
+        this.maxQueuedBytes = maxQueuedBytes;
+        this.ready = sharedReadiness == null ? new CompletableFuture<>() : sharedReadiness;
     }
 
     /** Observes a streaming transport observation, taking one frame at a time. */
     static OrdinaryInputObservation stream(TransportObservation source, ClientTaskReducer reducer,
             GenerationReliability reliability) {
-        OrdinaryInputObservation observation = new OrdinaryInputObservation(reducer, reliability, source::cancel);
-        source.ready().whenComplete((ignored, failure) -> {
+        return stream(source, reducer, reliability, ignored -> { }, false);
+    }
+
+    /** Live request-local errors are handled by input correlation, separate from task reduction. */
+    static OrdinaryInputObservation stream(TransportObservation source, ClientTaskReducer reducer,
+            GenerationReliability reliability, Consumer<TransportFrame> frameConsumer, boolean keepStreamErrors) {
+        return stream(source, reducer, reliability, frameConsumer, keepStreamErrors, source::cancel);
+    }
+
+    static OrdinaryInputObservation stream(TransportObservation source, ClientTaskReducer reducer,
+            GenerationReliability reliability, Consumer<TransportFrame> frameConsumer, boolean keepStreamErrors,
+            Runnable detach) {
+        return stream(source, reducer, reliability, ignored -> { }, frameConsumer, keepStreamErrors, detach);
+    }
+
+    static OrdinaryInputObservation stream(TransportObservation source, ClientTaskReducer reducer,
+            GenerationReliability reliability, Consumer<TransportFrame> beforeFrame,
+            Consumer<TransportFrame> frameConsumer, boolean keepStreamErrors, Runnable detach) {
+        return stream(source, reducer, reliability, beforeFrame, frameConsumer, keepStreamErrors, detach,
+                source.ready());
+    }
+
+    static OrdinaryInputObservation stream(TransportObservation source, ClientTaskReducer reducer,
+            GenerationReliability reliability, Consumer<TransportFrame> beforeFrame,
+            Consumer<TransportFrame> frameConsumer, boolean keepStreamErrors, Runnable detach,
+            CompletionStage<Void> publicReadiness) {
+        OrdinaryInputObservation observation = new OrdinaryInputObservation(reducer, reliability, detach);
+        publicReadiness.whenComplete((ignored, failure) -> {
             if (failure == null) {
                 observation.ready.complete(null);
             } else {
                 observation.ready.completeExceptionally(unwrap(failure));
             }
         });
-        source.frames().subscribe(observation.new UpstreamSubscriber(source));
+        source.frames().subscribe(observation.new UpstreamSubscriber(source, beforeFrame, frameConsumer,
+                keepStreamErrors));
+        return observation;
+    }
+
+    static OrdinaryInputObservation live(ClientTaskReducer reducer, GenerationReliability reliability,
+            CompletableFuture<Void> publicReadiness, LiveLifecycle lifecycle, int maxQueuedUpdates,
+            long maxQueuedBytes) {
+        OrdinaryInputObservation observation = new OrdinaryInputObservation(reducer, reliability, () -> { }, true,
+                publicReadiness, maxQueuedUpdates, maxQueuedBytes);
+        observation.liveLifecycle = lifecycle;
+        return observation;
+    }
+
+    void startLive(TransportObservation source) {
+        source.frames().subscribe(new UpstreamSubscriber(source, ignored -> { }, ignored -> { }, true));
+    }
+
+    static OrdinaryInputObservation stream(TransportObservation source, ClientTaskReducer reducer,
+            GenerationReliability reliability, Consumer<TransportFrame> beforeFrame,
+            Consumer<TransportFrame> frameConsumer, boolean keepStreamErrors, Runnable detach,
+            CompletableFuture<Void> publicReadiness) {
+        OrdinaryInputObservation observation = new OrdinaryInputObservation(reducer, reliability, detach, true,
+                publicReadiness);
+        source.frames().subscribe(observation.new UpstreamSubscriber(source, beforeFrame, frameConsumer,
+                keepStreamErrors));
         return observation;
     }
 
@@ -129,7 +207,7 @@ final class OrdinaryInputObservation implements TaskObservation {
             try {
                 ObservationUpdate update = singleResult.reduce(result);
                 observation.ready.complete(null);
-                observation.enqueue(update);
+                observation.enqueueSingle(update);
                 observation.terminate(ObservationEnd.Kind.COMPLETED, null);
             } catch (Throwable decodeFailure) {
                 observation.terminate(ObservationEnd.Kind.FAILED, decodeFailure);
@@ -160,9 +238,7 @@ final class OrdinaryInputObservation implements TaskObservation {
 
     @Override
     public void cancel() {
-        if (terminate(ObservationEnd.Kind.CANCELLED, null)) {
-            detach.run();
-        }
+        terminate(ObservationEnd.Kind.CANCELLED, null, detach);
     }
 
     @Override
@@ -209,25 +285,50 @@ final class OrdinaryInputObservation implements TaskObservation {
     }
 
     private boolean terminate(ObservationEnd.Kind kind, @Nullable Throwable cause) {
+        return terminate(kind, cause, () -> { });
+    }
+
+    private boolean terminate(ObservationEnd.Kind kind, @Nullable Throwable cause, Runnable beforeCompletion) {
+        if (liveLifecycle != null) {
+            liveLifecycle.terminate(kind, cause);
+            return true;
+        }
+        ObservationEnd terminal = claimEnd(kind, cause);
+        if (terminal == null) {
+            return false;
+        }
+        if (!readinessOwnedBySession && !ready.isDone()) {
+            ready.completeExceptionally(cause != null ? cause
+                    : new CancellationException("Observation ended before it was ready"));
+        }
+        try {
+            beforeCompletion.run();
+        } finally {
+            publishEnd(terminal);
+        }
+        return true;
+    }
+
+    @Nullable ObservationEnd claimEnd(ObservationEnd.Kind kind, @Nullable Throwable cause) {
         ObservationEnd terminal;
         synchronized (lock) {
             if (end != null) {
-                return false;
+                return null;
             }
             terminal = new ObservationEnd(kind, cause, reducer.view());
             end = terminal;
             terminalFailure = kind == ObservationEnd.Kind.FAILED || kind == ObservationEnd.Kind.DEADLINE ? cause : null;
             if (kind != ObservationEnd.Kind.COMPLETED) {
                 queue.clear();
+                queuedBytes = 0;
             }
         }
-        if (!ready.isDone()) {
-            ready.completeExceptionally(cause != null ? cause
-                    : new CancellationException("Observation ended before it was ready"));
-        }
+        return terminal;
+    }
+
+    void publishEnd(ObservationEnd terminal) {
         completion.complete(terminal);
         drain();
-        return true;
     }
 
     private void fail(Throwable failure) {
@@ -236,12 +337,34 @@ final class OrdinaryInputObservation implements TaskObservation {
         }
     }
 
-    private void enqueue(ObservationUpdate update) {
+    private void enqueue(ObservationUpdate update, long bytes) {
+        boolean overflow;
         synchronized (lock) {
             if (end != null) {
                 return;
             }
-            queue.add(update);
+            overflow = queue.size() >= maxQueuedUpdates || bytes > maxQueuedBytes - queuedBytes;
+            if (!overflow) {
+                queue.add(new PendingUpdate(update, bytes));
+                queuedBytes += bytes;
+            }
+        }
+        if (overflow) {
+            fail(new A2AClientException("Observation receive buffer limit exceeded"));
+            return;
+        }
+        drain();
+    }
+
+    private record PendingUpdate(ObservationUpdate update, long bytes) { }
+
+    /** A unary response is one already-decoded object, not a live receive-buffer entry. */
+    private void enqueueSingle(ObservationUpdate update) {
+        synchronized (lock) {
+            if (end != null) {
+                return;
+            }
+            queue.add(new PendingUpdate(update, 0));
         }
         drain();
     }
@@ -250,7 +373,8 @@ final class OrdinaryInputObservation implements TaskObservation {
         Flow.Subscription source;
         synchronized (lock) {
             source = upstream;
-            if (source == null || !wantMore || end != null || queue.size() >= MAX_QUEUED_UPDATES) {
+            if (source == null || !wantMore || end != null || queue.size() >= maxQueuedUpdates
+                    || queuedBytes >= maxQueuedBytes) {
                 return;
             }
             wantMore = false;
@@ -303,7 +427,9 @@ final class OrdinaryInputObservation implements TaskObservation {
                     return;
                 }
                 if (demand > 0 && !queue.isEmpty()) {
-                    update = queue.remove();
+                    PendingUpdate pending = queue.remove();
+                    update = pending.update();
+                    queuedBytes -= pending.bytes();
                     demand--;
                 } else if (queue.isEmpty() && end != null && !terminalSignalled) {
                     terminalSignalled = true;
@@ -378,9 +504,16 @@ final class OrdinaryInputObservation implements TaskObservation {
 
     private final class UpstreamSubscriber implements Flow.Subscriber<TransportFrame> {
         private final TransportObservation source;
+        private final Consumer<TransportFrame> beforeFrame;
+        private final Consumer<TransportFrame> frameConsumer;
+        private final boolean keepStreamErrors;
 
-        private UpstreamSubscriber(TransportObservation source) {
+        private UpstreamSubscriber(TransportObservation source, Consumer<TransportFrame> beforeFrame,
+                Consumer<TransportFrame> frameConsumer, boolean keepStreamErrors) {
             this.source = source;
+            this.beforeFrame = beforeFrame;
+            this.frameConsumer = frameConsumer;
+            this.keepStreamErrors = keepStreamErrors;
         }
 
         @Override
@@ -394,15 +527,47 @@ final class OrdinaryInputObservation implements TaskObservation {
 
         @Override
         public void onNext(TransportFrame frame) {
+            if (liveLifecycle != null) {
+                try {
+                    ObservationUpdate update = liveLifecycle.frame(frame);
+                    if (update != null) {
+                        enqueue(update, Math.max(1, frame.encodedSizeBytes()));
+                    }
+                } catch (Throwable failure) {
+                    fail(failure);
+                    return;
+                }
+                synchronized (lock) {
+                    wantMore = true;
+                }
+                requestMoreIfRoom();
+                return;
+            }
             if (frame.streamError() != null) {
-                var rejection = frame.streamError();
-                fail(new A2AClientException("Input stream rejected (" + rejection.code() + "): "
-                        + (rejection.message() == null ? "" : rejection.message())));
+                StreamError rejection = frame.streamError();
+                try {
+                    beforeFrame.accept(frame);
+                    frameConsumer.accept(frame);
+                } catch (Throwable correlationFailure) {
+                    fail(correlationFailure);
+                    return;
+                }
+                if (keepStreamErrors) {
+                    synchronized (lock) {
+                        wantMore = true;
+                    }
+                    requestMoreIfRoom();
+                } else {
+                    fail(new A2AClientException("Input stream rejected (" + rejection.code() + "): "
+                            + (rejection.message() == null ? "" : rejection.message())));
+                }
                 return;
             }
             try {
+                beforeFrame.accept(frame);
                 TaskView view = reliability.reduceFrame(reducer, frame);
-                enqueue(new ObservationUpdate(frame.event(), view));
+                frameConsumer.accept(frame);
+                enqueue(new ObservationUpdate(frame.event(), view), Math.max(1, frame.encodedSizeBytes()));
             } catch (Throwable reduceFailure) {
                 fail(reduceFailure);
                 return;
