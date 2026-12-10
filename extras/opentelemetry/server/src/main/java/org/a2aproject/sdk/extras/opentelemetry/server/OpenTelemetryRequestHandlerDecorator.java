@@ -133,6 +133,12 @@ public abstract class OpenTelemetryRequestHandlerDecorator implements RequestHan
         this.streamingDurationHistogram = buildStreamingDurationHistogram(meter);
     }
 
+    @Override
+    public org.a2aproject.sdk.server.requesthandlers.LiveRequestExchange onOpenLiveExchange(
+            ServerCallContext context) throws A2AError {
+        return delegate.onOpenLiveExchange(context);
+    }
+
     @Nullable
     private DoubleHistogram streamingDurationHistogram() {
         if (streamingDurationHistogram == null && meterInstance != null && meterInstance.isResolvable()) {

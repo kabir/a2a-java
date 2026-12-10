@@ -3,16 +3,23 @@ package org.a2aproject.sdk.server.events;
 import java.lang.ref.WeakReference;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import jakarta.annotation.Nullable;
 import jakarta.annotation.PostConstruct;
@@ -23,12 +30,16 @@ import jakarta.inject.Inject;
 import org.a2aproject.sdk.server.tasks.AtomicTaskStore;
 import org.a2aproject.sdk.server.tasks.CommittedMutation;
 import org.a2aproject.sdk.server.tasks.ExecutorSubmissionService;
+import org.a2aproject.sdk.server.tasks.ExecutionClaim;
+import org.a2aproject.sdk.server.tasks.ExecutionClaimAuthority;
+import org.a2aproject.sdk.server.tasks.ProcessLocalExecutionRecovery;
 import org.a2aproject.sdk.server.tasks.OrderedWebhookDispatcher;
 import org.a2aproject.sdk.server.tasks.OpeningTaskInput;
 import org.a2aproject.sdk.server.tasks.TaskEnrollmentCoordinator;
 import org.a2aproject.sdk.server.tasks.PushNotificationSender;
 import org.a2aproject.sdk.server.tasks.TaskAuthorityCapabilities;
 import org.a2aproject.sdk.server.tasks.TaskCommitSlot;
+import org.a2aproject.sdk.server.tasks.TaskCommitSlotCallback;
 import org.a2aproject.sdk.server.tasks.TaskManager;
 import org.a2aproject.sdk.server.tasks.TaskMutation;
 import org.a2aproject.sdk.server.tasks.TaskMutationAuthority;
@@ -86,8 +97,50 @@ import org.slf4j.LoggerFactory;
 @ApplicationScoped
 public class MainEventBusProcessor implements Runnable {
 
+    /** Claim-scoped callbacks for request data that must settle with the corresponding fenced write. */
+    public interface ClaimedWriteLifecycle {
+        void beforeMutation();
+
+        void committed();
+
+        void notCommitted(Throwable failure);
+
+        void outcomeUnknown(TaskMutationOutcomeUnknownException failure);
+    }
+
     private static final long ORDERED_WEBHOOK_REPORT_INTERVAL_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(1);
     private static final Logger LOGGER = LoggerFactory.getLogger(MainEventBusProcessor.class);
+    private static final Executor SHUTDOWN_FINALIZER_EXECUTOR = Executors.newCachedThreadPool(task -> {
+        Thread thread = new Thread(task, "MainEventBusProposalFinalizer");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final Executor SHUTDOWN_FINALIZER_RESERVE = startShutdownFinalizerReserve();
+    private static final Executor SHUTDOWN_RECOVERY_WORKER = startShutdownRecoveryWorker();
+
+    private static Executor startShutdownFinalizerReserve() {
+        ThreadPoolExecutor reserve = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(), task -> {
+                    Thread thread = new Thread(task, "MainEventBusProposalFinalizerReserve");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        // Reserve a worker before the bus admits any work. Its queue remains available even when
+        // the normal shutdown executor cannot create a thread, and survives processor stop/start.
+        reserve.prestartCoreThread();
+        return reserve;
+    }
+
+    private static Executor startShutdownRecoveryWorker() {
+        ThreadPoolExecutor recovery = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(), task -> {
+                    Thread thread = new Thread(task, "MainEventBusShutdownRecovery");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        recovery.prestartCoreThread();
+        return recovery;
+    }
 
     private record UpdateResult(boolean isFinal, @Nullable Task taskSnapshot,
             @Nullable TaskSnapshot committedSnapshot,
@@ -132,8 +185,14 @@ public class MainEventBusProcessor implements Runnable {
             new CopyOnWriteArrayList<>();
     private final AtomicLong lastOrderedWebhookReportNanos = new AtomicLong(Long.MIN_VALUE);
     private final AtomicBoolean orderedWebhookReportInFlight = new AtomicBoolean();
+    private final Object lifecycleLock = new Object();
+    // Protected by lifecycleLock. A pending finalizer may already have been taken from the bus.
+    private final Set<ProposalSettlementContinuation> pendingProposalSettlements = new LinkedHashSet<>();
+    private boolean finalizingProposal;
+    private boolean restartRequested;
 
-    private final OrderedTaskPublisher orderedTaskPublisher = new OrderedTaskPublisher();
+    private final OrderedTaskPublisher orderedTaskPublisher;
+    private final Executor shutdownFinalizerExecutor;
     /**
      * Initial client messages for tasks that have not emitted their first event yet. Event
      * persistence creates its own TaskManager, so this preserves the message that opened a task
@@ -160,7 +219,6 @@ public class MainEventBusProcessor implements Runnable {
 
     private volatile boolean running = true;
     private @Nullable Thread processorThread;
-
     /**
      * No-arg constructor for CDI proxying.
      * CDI requires this for @ApplicationScoped beans.
@@ -168,23 +226,34 @@ public class MainEventBusProcessor implements Runnable {
      */
     @SuppressWarnings("NullAway")
     protected MainEventBusProcessor() {
+        this.orderedTaskPublisher = new OrderedTaskPublisher();
+        this.shutdownFinalizerExecutor = SHUTDOWN_FINALIZER_EXECUTOR;
     }
 
     public MainEventBusProcessor(MainEventBus eventBus, TaskStore taskStore, PushNotificationSender pushSender, QueueManager queueManager) {
+        this(eventBus, taskStore, pushSender, queueManager, new OrderedTaskPublisher());
+    }
+
+    MainEventBusProcessor(MainEventBus eventBus, TaskStore taskStore, PushNotificationSender pushSender,
+            QueueManager queueManager, OrderedTaskPublisher orderedTaskPublisher) {
+        this(eventBus, taskStore, pushSender, queueManager, orderedTaskPublisher, SHUTDOWN_FINALIZER_EXECUTOR);
+    }
+
+    MainEventBusProcessor(MainEventBus eventBus, TaskStore taskStore, PushNotificationSender pushSender,
+            QueueManager queueManager, OrderedTaskPublisher orderedTaskPublisher, Executor shutdownFinalizerExecutor) {
         this.eventBus = eventBus;
         this.taskStore = taskStore;
         this.pushSender = pushSender;
         this.queueManager = queueManager;
         this.orderedWebhookDispatcher = null;
+        this.orderedTaskPublisher = orderedTaskPublisher;
+        this.shutdownFinalizerExecutor = shutdownFinalizerExecutor;
     }
 
     @Inject
     public MainEventBusProcessor(MainEventBus eventBus, TaskStore taskStore, PushNotificationSender pushSender,
             QueueManager queueManager, OrderedWebhookDispatcher orderedWebhookDispatcher) {
-        this.eventBus = eventBus;
-        this.taskStore = taskStore;
-        this.pushSender = pushSender;
-        this.queueManager = queueManager;
+        this(eventBus, taskStore, pushSender, queueManager, new OrderedTaskPublisher());
         this.orderedWebhookDispatcher = orderedWebhookDispatcher;
     }
 
@@ -285,31 +354,55 @@ public class MainEventBusProcessor implements Runnable {
     /**
      * Starts the background processor thread if it is not already running.
      */
-    @SuppressWarnings("NullAway.Init")
     @PostConstruct
-    public synchronized void start() {
-        if (processorThread != null && processorThread.isAlive()) {
-            LOGGER.debug("MainEventBusProcessor already started");
-            return;
+    public void start() {
+        synchronized (lifecycleLock) {
+            if (processorThread == null) {
+                startConsumer();
+            } else if (!running) {
+                restartRequested = true;
+            }
         }
+    }
+
+    // Requires lifecycleLock. The outgoing consumer has finished its loop before it can start a successor.
+    private void startConsumer() {
+        Thread thread = new Thread(this, "MainEventBusProcessor");
+        thread.setDaemon(true);
+        processorThread = thread;
         running = true;
-        processorThread = new Thread(this, "MainEventBusProcessor");
-        processorThread.setDaemon(true); // Allow JVM to exit even if this thread is running
-        processorThread.start();
+        try {
+            thread.start();
+        } catch (RuntimeException | Error failure) {
+            processorThread = null;
+            running = false;
+            throw failure;
+        }
         LOGGER.info("MainEventBusProcessor started");
     }
 
     @PreDestroy
-    synchronized void stop() {
+    void stop() {
         LOGGER.info("MainEventBusProcessor stopping...");
-        running = false;
-        if (processorThread != null) {
-            processorThread.interrupt();
+        @Nullable Thread thread;
+        List<ProposalSettlementContinuation> shutdownSettlements;
+        synchronized (lifecycleLock) {
+            running = false;
+            restartRequested = false;
+            thread = processorThread;
+            shutdownSettlements = List.copyOf(pendingProposalSettlements);
+            pendingProposalSettlements.clear();
+            if (thread != null && !finalizingProposal) {
+                thread.interrupt();
+            }
+        }
+        for (ProposalSettlementContinuation continuation : shutdownSettlements) {
+            eventBus.remove(continuation);
+            handOffShutdownSettlement(continuation);
+        }
+        if (thread != null && thread != Thread.currentThread()) {
             try {
-                long start = System.currentTimeMillis();
-                processorThread.join(5000); // Wait up to 5 seconds
-                long elapsed = System.currentTimeMillis() - start;
-                LOGGER.info("MainEventBusProcessor thread stopped in {}ms", elapsed);
+                thread.join(5000); // Wait up to 5 seconds
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 LOGGER.warn("Interrupted while waiting for MainEventBusProcessor thread to stop");
@@ -318,28 +411,151 @@ public class MainEventBusProcessor implements Runnable {
         LOGGER.info("MainEventBusProcessor stopped");
     }
 
+    private void handOffShutdownSettlement(ProposalSettlementContinuation continuation) {
+        Runnable finalization = () -> {
+            try {
+                continuation.finish();
+            } catch (RuntimeException | Error failure) {
+                LOGGER.error("Could not finalize a settled proposal during event-bus shutdown", failure);
+            }
+        };
+        try {
+            shutdownFinalizerExecutor.execute(finalization);
+        } catch (RuntimeException | Error submissionFailure) {
+            SHUTDOWN_FINALIZER_RESERVE.execute(() -> {
+                try {
+                    continuation.finish(true);
+                } catch (RuntimeException | Error failure) {
+                    LOGGER.error("Could not finalize a settled proposal during event-bus shutdown", failure);
+                }
+            });
+            LOGGER.warn("Transferred a rejected shutdown finalizer to the reserve worker", submissionFailure);
+        }
+    }
+
     @Override
     public void run() {
-        LOGGER.info("MainEventBusProcessor processing loop started");
-        while (running) {
-            try {
-                LOGGER.debug("MainEventBusProcessor: Waiting for event from MainEventBus...");
-                Object item = eventBus.take();
-                if (item instanceof MainEventBusContext context) {
-                    processEvent(context);
-                } else if (item instanceof Runnable action) {
-                    action.run();
+        Thread current = Thread.currentThread();
+        synchronized (lifecycleLock) {
+            if (processorThread != current) {
+                if (processorThread != null || !running) {
+                    return;
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                LOGGER.info("MainEventBusProcessor interrupted, shutting down");
-                break;
-            } catch (Exception e) {
-                LOGGER.error("Error processing event from MainEventBus", e);
-                // Continue processing despite errors
+                processorThread = current;
             }
         }
-        LOGGER.info("MainEventBusProcessor processing loop ended");
+        try {
+            LOGGER.info("MainEventBusProcessor processing loop started");
+            while (running) {
+                try {
+                    LOGGER.debug("MainEventBusProcessor: Waiting for event from MainEventBus...");
+                    Object item = eventBus.take();
+                    if (item instanceof MainEventBusContext context) {
+                        processEvent(context);
+                    } else if (item instanceof Runnable action) {
+                        action.run();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    LOGGER.info("MainEventBusProcessor interrupted, shutting down");
+                    break;
+                } catch (Exception e) {
+                    LOGGER.error("Error processing event from MainEventBus", e);
+                }
+            }
+        } finally {
+            LOGGER.info("MainEventBusProcessor processing loop ended");
+            synchronized (lifecycleLock) {
+                running = false;
+                processorThread = null;
+                if (restartRequested) {
+                    restartRequested = false;
+                    startConsumer();
+                }
+            }
+        }
+    }
+
+    private void finishProposalProcessing(EventQueue.MainQueue mainQueue,
+            ExecutorSubmissionService.ProposalAdmission proposalItem, @Nullable EventQueue.ChildQueue origin,
+            @Nullable ExecutionClaim recoveryClaim, boolean dispatchRecoveryToWorker) {
+        try {
+            mainQueue.resolveProposalDelivery(proposalItem, origin);
+        } finally {
+            try {
+                mainQueue.releaseSemaphore();
+            } finally {
+                if (recoveryClaim != null && taskStore instanceof ExecutionClaimAuthority claimAuthority) {
+                    Runnable recovery = () -> ProcessLocalExecutionRecovery
+                            .recoverAfterUnknownOutcome(claimAuthority, recoveryClaim);
+                    if (dispatchRecoveryToWorker) {
+                        SHUTDOWN_RECOVERY_WORKER.execute(recovery);
+                    } else {
+                        recovery.run();
+                    }
+                }
+            }
+        }
+    }
+
+    private final class ProposalSettlementContinuation implements Runnable {
+        private final java.util.function.Consumer<Boolean> finalization;
+        private final AtomicBoolean invoked = new AtomicBoolean();
+
+        private ProposalSettlementContinuation(java.util.function.Consumer<Boolean> finalization) {
+            this.finalization = finalization;
+        }
+
+        @Override
+        public void run() {
+            synchronized (lifecycleLock) {
+                // Taking an item from the bus does not claim it. If stop detached it in the meantime,
+                // its shutdown runner owns settlement. A claimed finalizer is allowed to finish.
+                if (!pendingProposalSettlements.remove(this)) {
+                    return;
+                }
+                finalizingProposal = true;
+            }
+            try {
+                finish();
+            } finally {
+                synchronized (lifecycleLock) {
+                    finalizingProposal = false;
+                }
+            }
+        }
+
+        private void finish() {
+            finish(false);
+        }
+
+        private void finish(boolean dispatchRecoveryToWorker) {
+            if (invoked.compareAndSet(false, true)) {
+                finalization.accept(dispatchRecoveryToWorker);
+            }
+        }
+    }
+
+    private void dispatchProposalSettlement(ProposalSettlementContinuation continuation) {
+        boolean enqueued = false;
+        synchronized (lifecycleLock) {
+            Thread thread = processorThread;
+            if (running && thread != null) {
+                pendingProposalSettlements.add(continuation);
+                try {
+                    // Admission and the running check share lifecycleLock with stop(), so shutdown either
+                    // observes this registered action and drains it, or this method runs it inline.
+                    eventBus.submit(continuation);
+                    enqueued = true;
+                } catch (RuntimeException | Error enqueueFailure) {
+                    pendingProposalSettlements.remove(continuation);
+                    LOGGER.error("Could not enqueue settled proposal finalization; running it inline", enqueueFailure);
+                }
+            }
+        }
+        if (!enqueued) {
+            continuation.finish();
+        }
     }
 
     private void processEvent(MainEventBusContext context) {
@@ -351,6 +567,7 @@ public class MainEventBusProcessor implements Runnable {
         if (context.eventQueueItem() instanceof ExecutorSubmissionService.ProposalAdmission proposalItem) {
             EventQueue.ProposalProcessingCapability capability =
                     mainQueue.claimProposalProcessing(proposalItem);
+            @Nullable ExecutionClaim recoverProposalAfterSettlement = null;
             try {
                 if (capability == null) {
                     LOGGER.warn("Ignoring proposal without an owning MainQueue processing capability for task {}",
@@ -359,13 +576,23 @@ public class MainEventBusProcessor implements Runnable {
                     EventQueue.ChildQueue origin = context.origin();
                     boolean directResponseAlreadySelected = origin != null
                             && origin.hasSelectedDirectMessageResponse() && proposalItem.isInitialProposal();
-                    processProposal(mainQueue, origin, proposalItem, capability, directResponseAlreadySelected);
+                    recoverProposalAfterSettlement = processProposal(mainQueue, origin, proposalItem, capability,
+                            directResponseAlreadySelected);
                 }
             } finally {
-                try {
-                    mainQueue.resolveProposalDelivery(proposalItem, context.origin());
-                } finally {
-                    mainQueue.releaseSemaphore();
+                if (recoverProposalAfterSettlement == null) {
+                    finishProposalProcessing(mainQueue, proposalItem, context.origin(), null, false);
+                } else {
+                    ExecutionClaim recoveryClaim = recoverProposalAfterSettlement;
+                    proposalItem.completionSettlement().whenComplete((ignored, settlementFailure) -> {
+                        if (settlementFailure != null) {
+                            LOGGER.error("Proposal completion settlement failed for task {}", taskId,
+                                    settlementFailure);
+                        }
+                        dispatchProposalSettlement(new ProposalSettlementContinuation(
+                                dispatchRecoveryToWorker -> finishProposalProcessing(mainQueue, proposalItem,
+                                        context.origin(), recoveryClaim, dispatchRecoveryToWorker)));
+                    });
                 }
             }
             return;
@@ -394,13 +621,16 @@ public class MainEventBusProcessor implements Runnable {
         UpdateResult updateResult = null;
         boolean eventRoutedLocally = false;
         boolean isReplicated = context.eventQueueItem().isReplicated();
+        ExecutionClaim claimedOutput = context.eventQueueItem() instanceof ClaimedEventQueueItem claimed
+                ? claimed.claim() : null;
+        @Nullable ExecutionClaim recoverAfterSettlement = null;
         try {
             // Step 1: Update TaskStore FIRST (persistence before clients see it)
             // If this throws, we distribute an error to ensure "persist before client visibility"
 
             try {
                 rejectTaskOutputAfterDirectResponse(context, event, isReplicated);
-                updateResult = updateTaskStore(taskId, event, isReplicated, context.origin());
+                updateResult = updateTaskStore(taskId, event, isReplicated, context.origin(), claimedOutput);
                 if (!isReplicated && (event instanceof Task || event instanceof TaskStatusUpdateEvent
                         || event instanceof TaskArtifactUpdateEvent || event instanceof A2AError)) {
                     initialMessages.remove(taskId);
@@ -440,11 +670,27 @@ public class MainEventBusProcessor implements Runnable {
                     }
                 }
                 persisted = true;
+            } catch (TaskMutationOutcomeUnknownException unknown) {
+                if (claimedOutput != null && taskStore instanceof ExecutionClaimAuthority) {
+                    LOGGER.info("Suppressing speculative output after unknown claimed mutation on task {}", taskId);
+                    recoverAfterSettlement = claimedOutput;
+                    eventToDistribute = null;
+                } else {
+                    LOGGER.error("Failed to persist event for task {}, distributing error to clients", taskId, unknown);
+                    eventToDistribute = new InternalError("Storage outcome is unknown for task " + taskId);
+                }
             } catch (InternalError e) {
                 // Persistence failed - create error event to distribute instead
                 LOGGER.error("Failed to persist event for task {}, distributing error to clients", taskId, e);
                 String errorMessage = "Failed to persist event: " + e.getMessage();
                 eventToDistribute = e;
+            } catch (TaskMutationNotCommittedException staleClaim) {
+                if (claimedOutput != null) {
+                    LOGGER.info("Discarding queued executor output for stale claim on task {}", taskId);
+                    eventToDistribute = null;
+                } else {
+                    throw staleClaim;
+                }
             } catch (A2AError e) {
                 // Planner rejection is typed and non-mutating; it is not a storage failure or a
                 // reason to create a fresh task-failure mutation or fail unrelated consumers.
@@ -534,16 +780,26 @@ public class MainEventBusProcessor implements Runnable {
             } finally {
                  // ALWAYS release semaphore, even if processing fails
                 // Balances the acquire() in MainQueue.enqueueEvent()
-                mainQueue.releaseSemaphore();
+                try {
+                    mainQueue.releaseSemaphore();
+                } finally {
+                    if (recoverAfterSettlement != null
+                            && taskStore instanceof ExecutionClaimAuthority claimAuthority) {
+                        ProcessLocalExecutionRecovery.recoverAfterUnknownOutcome(claimAuthority,
+                                recoverAfterSettlement);
+                    }
+                }
             }
         }
     }
 
-    private void processProposal(EventQueue.MainQueue mainQueue, @Nullable EventQueue.ChildQueue origin,
+    private @Nullable ExecutionClaim processProposal(EventQueue.MainQueue mainQueue,
+            @Nullable EventQueue.ChildQueue origin,
             ExecutorSubmissionService.ProposalAdmission proposalItem,
             EventQueue.ProposalProcessingCapability capability, boolean directResponseAlreadySelected) {
         AtomicReference<TaskCommitSlot> reservedSlot = new AtomicReference<>();
         AtomicBoolean published = new AtomicBoolean();
+        @Nullable ExecutionClaim recoverAfterSettlement = null;
         try {
             ExecutorSubmissionService.ProposalExecution execution = proposalItem.process(capability,
                     directResponseAlreadySelected,
@@ -551,8 +807,15 @@ public class MainEventBusProcessor implements Runnable {
                 orderedTaskPublisher.reserve(slot);
                 reservedSlot.set(slot);
             });
-            if (execution == null || execution.mutation() == null) {
-                return;
+            if (execution == null) {
+                return null;
+            }
+            if (execution.result() instanceof org.a2aproject.sdk.server.tasks.ProposalResult.Failed failed
+                    && failed.cause() instanceof TaskMutationOutcomeUnknownException) {
+                recoverAfterSettlement = proposalItem.executionClaim();
+            }
+            if (execution.mutation() == null) {
+                return recoverAfterSettlement;
             }
             CommittedMutation mutation = execution.mutation();
             if (mutation.changed() && !mutation.events().isEmpty()) {
@@ -566,13 +829,13 @@ public class MainEventBusProcessor implements Runnable {
                                 mutation.writerEpoch()))
                         .toCompletableFuture().join();
                 published.set(true);
-                return;
+                return recoverAfterSettlement;
             }
 
             Task task = mutation.snapshot().task();
             if (task.status().state().isFinal()
                     || task.status().state() == TaskState.TASK_STATE_UNSPECIFIED) {
-                return;
+                return recoverAfterSettlement;
             }
             if (origin != null && proposalItem.hasLegacyTaskSummaryRequest()) {
                 origin.enqueueLocalOnly(new LocalEventQueueItem(task, mutation.snapshot(), false, task, false, true));
@@ -591,6 +854,7 @@ public class MainEventBusProcessor implements Runnable {
                 }
             }
         }
+        return recoverAfterSettlement;
     }
 
     /**
@@ -612,7 +876,7 @@ public class MainEventBusProcessor implements Runnable {
      * @throws InternalError if persistence fails
      */
     private UpdateResult updateTaskStore(String taskId, Event event, boolean isReplicated,
-            @Nullable EventQueue.ChildQueue origin) throws InternalError {
+            @Nullable EventQueue.ChildQueue origin, @Nullable ExecutionClaim executionClaim) throws InternalError {
         try {
             // A new task opened by a status or artifact update: create it as registered (see
             // registerInitialTask); TaskManager then finds it in the TaskStore and applies the update
@@ -630,56 +894,74 @@ public class MainEventBusProcessor implements Runnable {
             TaskManager taskManager = new TaskManager(taskId, contextId, taskStore, isReplicated ? null : initialMessages.get(taskId));
 
             if (!isReplicated && taskStore instanceof AtomicTaskStore atomicStore) {
-                AtomicReference<TaskCommitSlot> reservedSlot = new AtomicReference<>();
-                OpeningTaskInput opening = pendingOpeningInput(origin, event);
-                TaskEnrollmentCoordinator.Enrollment enrollment = null;
-                boolean openingRetained = false;
-                try {
-                    if (opening != null && atomicStore.readSnapshot(taskId) == null) {
-                        // Enrollment precedes the task mutation that may notify it; nothing is
-                        // persisted for the task itself unless this succeeds.
-                        enrollment = opening.enroll();
-                        taskManager.retainOpeningInput(opening.input());
-                        openingRetained = true;
-                    }
-                    TaskManager.CommittedProcessingResult result = taskManager.processCommitted(event,
-                            (slot, mutation) -> {
-                                orderedTaskPublisher.reserve(slot);
-                                reservedSlot.set(slot);
-                            });
-                    CommittedMutation mutation = result.mutation();
-                    if (opening != null && openingRetained && mutation != null) {
-                        opening.markMaterialized();
-                        if (enrollment != null) {
-                            enrollment.taskCommitted();
+                AtomicReference<TaskCommitSlot> discardAfterClaim = new AtomicReference<>();
+                java.util.function.Supplier<UpdateResult> processAtomic = () -> {
+                    AtomicReference<TaskCommitSlot> reservedSlot = new AtomicReference<>();
+                    OpeningTaskInput opening = pendingOpeningInput(origin, event);
+                    TaskEnrollmentCoordinator.Enrollment enrollment = null;
+                    boolean openingRetained = false;
+                    try {
+                        if (opening != null && atomicStore.readSnapshot(taskId) == null) {
+                            // Enrollment, settlement and the task mutation share the exact claim exclusion.
+                            enrollment = opening.enroll();
+                            taskManager.retainOpeningInput(opening.input());
+                            openingRetained = true;
                         }
+                        TaskManager.CommittedProcessingResult result = taskManager.processCommitted(event,
+                                (slot, mutation) -> {
+                                    orderedTaskPublisher.reserve(slot);
+                                    reservedSlot.set(slot);
+                                }, executionClaim);
+                        CommittedMutation mutation = result.mutation();
+                        if (opening != null && openingRetained && mutation != null) {
+                            opening.markMaterialized();
+                            if (enrollment != null) {
+                                enrollment.taskCommitted();
+                            }
+                        }
+                        CommittedTaskBatch batch = mutation != null && mutation.changed()
+                                && !mutation.events().isEmpty()
+                                        ? new CommittedTaskBatch(mutation.snapshot(), mutation.events())
+                                        : null;
+                        TaskCommitSlot slot = reservedSlot.get();
+                        if (batch == null && slot != null) {
+                            discardAfterClaim.set(slot);
+                            slot = null;
+                        }
+                        LOGGER.debug("TaskStore committed canonical result for task {}: {} (final: {})",
+                                taskId, event.getClass().getSimpleName(), result.isFinal());
+                        return new UpdateResult(result.isFinal(),
+                                mutation == null ? null : mutation.snapshot().task(),
+                                mutation == null ? null : mutation.snapshot(),
+                                mutation != null && mutation.changed() && mutation.events().isEmpty(), batch, slot,
+                                mutation == null ? null : mutation.writerEpoch());
+                    } catch (RuntimeException | Error failure) {
+                        discardAfterClaim.set(reservedSlot.get());
+                        settleEnrollment(enrollment, failure);
+                        throw failure;
+                    } catch (Exception failure) {
+                        discardAfterClaim.set(reservedSlot.get());
+                        settleEnrollment(enrollment, failure);
+                        throw new java.util.concurrent.CompletionException(failure);
                     }
-                    CommittedTaskBatch batch = mutation != null && mutation.changed()
-                            && !mutation.events().isEmpty()
-                                    ? new CommittedTaskBatch(mutation.snapshot(), mutation.events())
-                                    : null;
-                    TaskCommitSlot slot = reservedSlot.get();
-                    if (batch == null && slot != null) {
-                        orderedTaskPublisher.discard(slot);
-                        slot = null;
+                };
+                if (executionClaim != null && taskStore instanceof ExecutionClaimAuthority claimAuthority) {
+                    try {
+                        java.util.Optional<UpdateResult> result = claimAuthority.underExecutionClaim(
+                                executionClaim, processAtomic);
+                        if (result.isEmpty()) {
+                            throw new TaskMutationNotCommittedException(taskId,
+                                    "execution claim is stale or expired");
+                        }
+                        return result.get();
+                    } finally {
+                        discardAfterClaim(discardAfterClaim.get());
                     }
-                    LOGGER.debug("TaskStore committed canonical result for task {}: {} (final: {})",
-                            taskId, event.getClass().getSimpleName(), result.isFinal());
-                    return new UpdateResult(result.isFinal(),
-                            mutation == null ? null : mutation.snapshot().task(),
-                            mutation == null ? null : mutation.snapshot(),
-                            mutation != null && mutation.changed() && mutation.events().isEmpty(), batch, slot,
-                            mutation == null ? null : mutation.writerEpoch());
-                } catch (RuntimeException | Error failure) {
-                    TaskCommitSlot slot = reservedSlot.get();
-                    if (slot != null) {
-                        orderedTaskPublisher.discard(slot);
-                    }
-                    settleEnrollment(enrollment, failure);
-                    throw failure;
-                } catch (Exception failure) {
-                    settleEnrollment(enrollment, failure);
-                    throw failure;
+                }
+                try {
+                    return processAtomic.get();
+                } finally {
+                    discardAfterClaim(discardAfterClaim.get());
                 }
             }
 
@@ -710,10 +992,16 @@ public class MainEventBusProcessor implements Runnable {
 
         } catch (TaskMutationOutcomeUnknownException e) {
             LOGGER.error("Task {} mutation outcome is unknown; local publication is suppressed", taskId, e);
+            if (executionClaim != null) {
+                throw e;
+            }
             throw new InternalError("Storage outcome is unknown for task " + taskId);
 
         } catch (TaskMutationNotCommittedException e) {
             LOGGER.error("Task {} mutation was not committed", taskId, e);
+            if (executionClaim != null) {
+                throw e;
+            }
             throw new InternalError("Task mutation was not committed for task " + taskId);
 
         } catch (A2AError e) {
@@ -728,6 +1016,18 @@ public class MainEventBusProcessor implements Runnable {
         }
     }
 
+    private void discardAfterClaim(@Nullable TaskCommitSlot slot) {
+        if (slot == null) {
+            return;
+        }
+        try {
+            orderedTaskPublisher.discard(slot);
+        } catch (RuntimeException discardFailure) {
+            LOGGER.warn("Could not discard unpublished slot for task {} after claim settlement", slot.taskId(),
+                    discardFailure);
+        }
+    }
+
     /**
      * Commits one request-originated mutation of an existing task through the authority and publishes
      * its committed batch in order to this task's live observers, if any. Nothing is published when the
@@ -737,6 +1037,54 @@ public class MainEventBusProcessor implements Runnable {
      * @throws TaskMutationOutcomeUnknownException if the commit outcome cannot be established
      */
     public CommittedMutation commitAndPublish(String taskId, TaskMutation mutation) {
+        return commitAndPublish(taskId, mutation, null, false);
+    }
+
+    public CommittedMutation commitAndPublish(String taskId, TaskMutation mutation,
+            @Nullable ExecutionClaim executionClaim) {
+        return commitAndPublish(taskId, mutation, executionClaim, false);
+    }
+
+    public CommittedMutation commitAndPublish(String taskId, TaskMutation mutation,
+            ExecutionClaim executionClaim, ClaimedWriteLifecycle lifecycle) {
+        return commitAndPublish(taskId, mutation, executionClaim, false, true, lifecycle, null);
+    }
+
+    public CommittedMutation commitAndPublish(String taskId, TaskMutation mutation,
+            @Nullable ExecutionClaim executionClaim, boolean excludeLiveExecutionClaim) {
+        return commitAndPublish(taskId, mutation, executionClaim, excludeLiveExecutionClaim, true, null, null);
+    }
+
+    /**
+     * Commits and publishes process-local recovery while reserving only this processor's ordering slot under
+     * task exclusion. The ordinary request-thread reservation hook is intentionally not part of recovery.
+     */
+    public CommittedMutation commitRecoveryAndPublish(String taskId, TaskMutation mutation,
+            ExecutionClaim recoveryClaim) {
+        if (recoveryClaim.mode() != ExecutionClaim.Mode.RECOVERY || !taskId.equals(recoveryClaim.taskId())) {
+            throw new IllegalArgumentException("recovery publication requires the exact task recovery claim");
+        }
+        return commitAndPublish(taskId, mutation, recoveryClaim, false, false, null, null);
+    }
+
+    /**
+     * Commits a live input and invokes its mailbox handoff with the exact confirmed mutation while the task
+     * authority exclusion is still held. The returned action runs after that exclusion is released and before
+     * publication can wait on an earlier batch. Publication failures remain post-commit observation gaps.
+     */
+    public CommittedMutation commitAndPublishForLive(String taskId, TaskMutation mutation,
+            ExecutionClaim liveClaim, java.util.function.Function<CommittedMutation, Runnable> handoff) {
+        if (liveClaim.mode() != ExecutionClaim.Mode.LIVE || !taskId.equals(liveClaim.taskId())) {
+            throw new IllegalArgumentException("live input requires the exact LIVE execution claim");
+        }
+        return commitAndPublish(taskId, mutation, liveClaim, false, true, null,
+                Assert.checkNotNullParam("handoff", handoff));
+    }
+
+    private CommittedMutation commitAndPublish(String taskId, TaskMutation mutation,
+            @Nullable ExecutionClaim executionClaim, boolean excludeLiveExecutionClaim,
+            boolean notifyReservationHook, @Nullable ClaimedWriteLifecycle lifecycle,
+            @Nullable java.util.function.Function<CommittedMutation, Runnable> beforePublication) {
         if (!(taskStore instanceof AtomicTaskStore atomicStore)) {
             throw new IllegalStateException("Committed input requires an AtomicTaskStore");
         }
@@ -749,47 +1097,208 @@ public class MainEventBusProcessor implements Runnable {
         EventEnqueueHook queueHook = mainQueue == null ? null : mainQueue.getEnqueueHook();
         EventEnqueueHook holdingHook = queueHook != null && queueHook.handlesCommittedBatches() ? queueHook : null;
         AtomicBoolean held = new AtomicBoolean();
+        AtomicBoolean settled = new AtomicBoolean();
+        boolean publicationOwnsSettlement = false;
         boolean published = false;
         try {
-            CommittedMutation committed = new TaskMutationAuthority(atomicStore).mutate(taskId, mutation,
-                    (slot, planned) -> {
+            TaskCommitSlotCallback reserveSlot = (slot, planned) -> {
                         orderedTaskPublisher.reserve(slot);
                         reservedSlot.set(slot);
-                        if (holdingHook != null) {
-                            holdingHook.onCommittedBatchReserved(taskId);
+                        if (notifyReservationHook && holdingHook != null) {
                             held.set(true);
+                            holdingHook.onCommittedBatchReserved(taskId);
                         }
-                    });
+                    };
+            TaskMutationAuthority authority = new TaskMutationAuthority(atomicStore);
+            CommittedMutation committed = executionClaim != null
+                    ? lifecycle == null
+                            ? mutateWithClaimHandoff(taskId, mutation, executionClaim, reserveSlot, authority,
+                                    atomicStore, beforePublication)
+                            : mutateWithClaimLifecycle(taskId, mutation, executionClaim, reserveSlot, authority,
+                                    atomicStore, lifecycle, beforePublication)
+                    : excludeLiveExecutionClaim
+                            ? authority.mutateWithoutExecutionClaim(taskId, mutation, reserveSlot)
+                            : authority.mutate(taskId, mutation, reserveSlot);
             TaskCommitSlot slot = reservedSlot.get();
             if (slot != null && committed.changed() && !committed.events().isEmpty()) {
                 CommittedTaskBatch batch = new CommittedTaskBatch(committed.snapshot(), committed.events());
                 if (mainQueue != null) {
-                    orderedTaskPublisher.publish(slot, batch,
-                            committedBatch -> deliverCommittedBatch(mainQueue, committedBatch, false, null, null, false,
-                                    committed.writerEpoch()))
-                            .toCompletableFuture().join();
-                    published = true;
+                    try {
+                        CompletionStage<Void> publication = orderedTaskPublisher.publish(slot, batch,
+                                committedBatch -> deliverCommittedBatch(mainQueue, committedBatch, false, null, null,
+                                        false, committed.writerEpoch()));
+                        if (beforePublication != null) {
+                            publicationOwnsSettlement = true;
+                            publication.whenComplete((ignored, failure) -> {
+                                if (failure != null) {
+                                    reportPostCommitFailure(taskId, batch, failure);
+                                }
+                                settleRequestCommit(taskId, reservedSlot.get(), holdingHook, held, settled, false);
+                            });
+                        } else {
+                            publication.toCompletableFuture().join();
+                            published = true;
+                        }
+                    } catch (RuntimeException | Error publicationFailure) {
+                        if (beforePublication == null) {
+                            throw publicationFailure;
+                        }
+                        reportPostCommitFailure(taskId, batch, publicationFailure);
+                    }
                 } else {
-                    tapCommittedBatch(batch);
-                    admitCommittedPushBatch(batch, false, committed.writerEpoch());
+                    try {
+                        tapCommittedBatch(batch);
+                        admitCommittedPushBatch(batch, false, committed.writerEpoch());
+                    } catch (RuntimeException | Error publicationFailure) {
+                        if (beforePublication == null) {
+                            throw publicationFailure;
+                        }
+                        reportPostCommitFailure(taskId, batch, publicationFailure);
+                    }
                 }
             }
             return committed;
         } finally {
-            TaskCommitSlot slot = reservedSlot.get();
-            if (slot != null && !published) {
+            if (!publicationOwnsSettlement) {
+                settleRequestCommit(taskId, reservedSlot.get(), holdingHook, held, settled, !published);
+            }
+        }
+    }
+
+    private CommittedMutation mutateWithClaimHandoff(String taskId, TaskMutation mutation,
+            ExecutionClaim executionClaim, TaskCommitSlotCallback reserveSlot, TaskMutationAuthority authority,
+            AtomicTaskStore atomicStore,
+            @Nullable java.util.function.Function<CommittedMutation, Runnable> handoff) {
+        if (handoff == null) {
+            return authority.mutateWithExecutionClaim(taskId, executionClaim, mutation, reserveSlot);
+        }
+        if (!(atomicStore instanceof ExecutionClaimAuthority claimAuthority)) {
+            throw new TaskMutationNotCommittedException(taskId,
+                    "task store does not support fenced execution claims");
+        }
+        AtomicReference<Runnable> afterAuthority = new AtomicReference<>();
+        java.util.Optional<CommittedMutation> result = claimAuthority.underExecutionClaim(executionClaim, () -> {
+            CommittedMutation committed = authority.mutateWithExecutionClaim(taskId, executionClaim, mutation,
+                    reserveSlot);
+            try {
+                afterAuthority.set(handoff.apply(committed));
+            } catch (RuntimeException | Error handoffFailure) {
+                AtomicReference<ExecutionClaim> recovery = new AtomicReference<>(executionClaim);
+                afterAuthority.set(() -> {
+                    try {
+                        if (!committed.events().isEmpty()) {
+                            reportPostCommitFailure(taskId,
+                                    new CommittedTaskBatch(committed.snapshot(), committed.events()), handoffFailure);
+                        } else {
+                            LOGGER.error("Live input committed without an observable batch for task {}", taskId,
+                                    handoffFailure);
+                        }
+                    } finally {
+                        CompletableFuture.runAsync(() -> ProcessLocalExecutionRecovery.recover(claimAuthority,
+                                java.util.Objects.requireNonNull(recovery.get())));
+                    }
+                });
                 try {
-                    orderedTaskPublisher.discard(slot);
-                } catch (RuntimeException discardFailure) {
-                    LOGGER.warn("Could not discard unpublished input slot for task {}", taskId, discardFailure);
+                    ExecutionClaim fenced = claimAuthority.fenceExecutionClaim(executionClaim,
+                            "recovery-live-handoff-" + java.util.UUID.randomUUID(), java.time.Duration.ofSeconds(30))
+                            .orElse(null);
+                    if (fenced != null) {
+                        recovery.set(fenced);
+                    }
+                } catch (RuntimeException | Error fenceFailure) {
+                    handoffFailure.addSuppressed(fenceFailure);
                 }
             }
-            if (held.get() && holdingHook != null) {
-                try {
-                    holdingHook.onCommittedBatchReleased(taskId);
-                } catch (RuntimeException | Error releaseFailure) {
-                    LOGGER.warn("Could not release the committed-batch hold for task {}", taskId, releaseFailure);
+            return committed;
+        });
+        Runnable deferredHandoff = afterAuthority.get();
+        if (deferredHandoff != null) {
+            runLiveHandoffAfterAuthority(taskId, executionClaim, result.orElseThrow(), claimAuthority,
+                    deferredHandoff);
+        }
+        return result.orElseThrow(() -> new TaskMutationNotCommittedException(taskId,
+                "execution claim is stale or expired"));
+    }
+
+    private CommittedMutation mutateWithClaimLifecycle(String taskId, TaskMutation mutation,
+            ExecutionClaim executionClaim, TaskCommitSlotCallback reserveSlot, TaskMutationAuthority authority,
+            AtomicTaskStore atomicStore, ClaimedWriteLifecycle lifecycle,
+            @Nullable java.util.function.Function<CommittedMutation, Runnable> handoff) {
+        if (!(atomicStore instanceof ExecutionClaimAuthority claimAuthority)) {
+            throw new TaskMutationNotCommittedException(taskId,
+                    "task store does not support fenced execution claims");
+        }
+        AtomicReference<Runnable> afterAuthority = new AtomicReference<>();
+        java.util.Optional<CommittedMutation> committed = claimAuthority.underExecutionClaim(executionClaim, () -> {
+            lifecycle.beforeMutation();
+            try {
+                CommittedMutation mutationResult = authority.mutateWithExecutionClaim(taskId, executionClaim,
+                        mutation, reserveSlot);
+                lifecycle.committed();
+                if (handoff != null) {
+                    afterAuthority.set(handoff.apply(mutationResult));
                 }
+                return mutationResult;
+            } catch (TaskMutationOutcomeUnknownException uncertain) {
+                lifecycle.outcomeUnknown(uncertain);
+                throw uncertain;
+            } catch (TaskMutationNotCommittedException | A2AError notCommitted) {
+                lifecycle.notCommitted(notCommitted);
+                throw notCommitted;
+            }
+        });
+        Runnable deferredHandoff = afterAuthority.get();
+        if (deferredHandoff != null) {
+            runLiveHandoffAfterAuthority(taskId, executionClaim, committed.orElseThrow(), claimAuthority,
+                    deferredHandoff);
+        }
+        return committed.orElseThrow(() -> new TaskMutationNotCommittedException(taskId,
+                "execution claim is stale or expired"));
+    }
+
+    private void runLiveHandoffAfterAuthority(String taskId, ExecutionClaim liveClaim, CommittedMutation committed,
+            ExecutionClaimAuthority claimAuthority, Runnable handoff) {
+        try {
+            handoff.run();
+        } catch (RuntimeException | Error handoffFailure) {
+            ExecutionClaim recovery = liveClaim;
+            try {
+                recovery = claimAuthority.fenceExecutionClaim(liveClaim,
+                        "recovery-live-handoff-" + java.util.UUID.randomUUID(), java.time.Duration.ofSeconds(30))
+                        .orElse(liveClaim);
+            } catch (RuntimeException | Error fenceFailure) {
+                handoffFailure.addSuppressed(fenceFailure);
+            }
+            if (!committed.events().isEmpty()) {
+                reportPostCommitFailure(taskId, new CommittedTaskBatch(committed.snapshot(), committed.events()),
+                        handoffFailure);
+            } else {
+                LOGGER.error("Live input committed without an observable batch for task {}", taskId,
+                        handoffFailure);
+            }
+            ExecutionClaim recoveryToRun = recovery;
+            CompletableFuture.runAsync(() -> ProcessLocalExecutionRecovery.recover(claimAuthority, recoveryToRun));
+        }
+    }
+
+    private void settleRequestCommit(String taskId, @Nullable TaskCommitSlot slot,
+            @Nullable EventEnqueueHook holdingHook, AtomicBoolean held, AtomicBoolean settled,
+            boolean discardSlot) {
+        if (!settled.compareAndSet(false, true)) {
+            return;
+        }
+        if (discardSlot && slot != null) {
+            try {
+                orderedTaskPublisher.discard(slot);
+            } catch (RuntimeException discardFailure) {
+                LOGGER.warn("Could not discard unpublished input slot for task {}", taskId, discardFailure);
+            }
+        }
+        if (held.compareAndSet(true, false) && holdingHook != null) {
+            try {
+                holdingHook.onCommittedBatchReleased(taskId);
+            } catch (RuntimeException | Error releaseFailure) {
+                LOGGER.warn("Could not release the committed-batch hold for task {}", taskId, releaseFailure);
             }
         }
     }

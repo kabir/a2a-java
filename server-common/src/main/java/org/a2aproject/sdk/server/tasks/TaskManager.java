@@ -276,6 +276,11 @@ public class TaskManager {
      */
     public CommittedProcessingResult processCommitted(Event event, TaskCommitSlotCallback reservation)
             throws A2AServerException {
+        return processCommitted(event, reservation, null);
+    }
+
+    public CommittedProcessingResult processCommitted(Event event, TaskCommitSlotCallback reservation,
+            @Nullable ExecutionClaim claim) throws A2AServerException {
         checkNotNullParam("event", event);
         checkNotNullParam("reservation", reservation);
         if (!(taskStore instanceof AtomicTaskStore atomicTaskStore)) {
@@ -298,7 +303,7 @@ public class TaskManager {
                 }
                 Task initial = normalizeInitialTaskAuthority(task);
                 return new MutationPlan(initial, List.of(initial), true);
-            }, reservation);
+            }, reservation, claim);
             return committedResult(mutation);
         }
         if (event instanceof TaskStatusUpdateEvent statusEvent) {
@@ -309,7 +314,7 @@ public class TaskManager {
                             : initialMessage == null ? planLegacyInitialDelta(statusEvent)
                                     : planInitialStatus(statusEvent)
                             : TaskMutationPlanner.planStatus(current, statusEvent),
-                    reservation);
+                    reservation, claim);
             return committedResult(mutation);
         }
         if (event instanceof TaskArtifactUpdateEvent artifactEvent) {
@@ -326,11 +331,11 @@ public class TaskManager {
                             new PendingTaskInput(null, List.of(artifactEvent), null, null,
                                     new PendingTaskInput.Admission(artifactEvent.taskId(), artifactEvent.contextId(),
                                             null, true, true)),
-                            MutationOrigin.AGENT), reservation);
+                            MutationOrigin.AGENT), reservation, claim);
             return committedResult(mutation);
         }
         if (event instanceof A2AError) {
-            return processErrorCommitted(atomicTaskStore, reservation);
+            return processErrorCommitted(atomicTaskStore, reservation, claim);
         }
         if (event instanceof TaskMessageUpdateEvent) {
             throw new InvalidParamsError("Raw task message updates are not supported at the committed boundary");
@@ -340,7 +345,7 @@ public class TaskManager {
     }
 
     private CommittedProcessingResult processErrorCommitted(AtomicTaskStore atomicTaskStore,
-            TaskCommitSlotCallback reservation)
+            TaskCommitSlotCallback reservation, @Nullable ExecutionClaim claim)
             throws A2AServerException {
         String currentTaskId = taskId;
         if (currentTaskId == null) {
@@ -349,7 +354,7 @@ public class TaskManager {
         TaskMutationAuthority authority = new TaskMutationAuthority(atomicTaskStore);
         CommittedMutation mutation;
         try {
-            mutation = authority.mutate(currentTaskId, current -> {
+            TaskMutation mutationPlan = current -> {
                 if (current == null) {
                     throw new NoAuthoritativeTask();
                 }
@@ -362,7 +367,9 @@ public class TaskManager {
                         .status(new TaskStatus(TASK_STATE_FAILED))
                         .build();
                 return TaskMutationPlanner.planStatus(current, failedEvent);
-            }, reservation);
+            };
+            mutation = claim == null ? authority.mutate(currentTaskId, mutationPlan, reservation)
+                    : authority.mutateWithExecutionClaim(currentTaskId, claim, mutationPlan, reservation);
         } catch (TaskMutationNotCommittedException failure) {
             if (causedByNoAuthoritativeTask(failure)) {
                 return new CommittedProcessingResult(true, null);
@@ -449,9 +456,23 @@ public class TaskManager {
 
     private CommittedMutation mutate(AtomicTaskStore atomicTaskStore, String eventTaskId,
             TaskMutation mutation, TaskCommitSlotCallback reservation) throws A2AServerException {
+        return mutate(atomicTaskStore, eventTaskId, mutation, reservation, null);
+    }
+
+    private CommittedMutation mutate(AtomicTaskStore atomicTaskStore, String eventTaskId,
+            TaskMutation mutation, TaskCommitSlotCallback reservation, @Nullable ExecutionClaim claim)
+            throws A2AServerException {
         try {
-            CommittedMutation committed = new TaskMutationAuthority(atomicTaskStore)
-                    .mutate(eventTaskId, mutation, reservation);
+            TaskMutationAuthority authority = new TaskMutationAuthority(atomicTaskStore);
+            CommittedMutation committed;
+            if (claim == null) {
+                committed = authority.mutate(eventTaskId, mutation, reservation);
+            } else if (atomicTaskStore instanceof ExecutionClaimAuthority) {
+                committed = authority.mutateWithExecutionClaim(eventTaskId, claim, mutation, reservation);
+            } else {
+                throw new TaskMutationNotCommittedException(eventTaskId,
+                        "task store does not support fenced execution claims");
+            }
             taskId = eventTaskId;
             contextId = committed.snapshot().task().contextId();
             currentTask = committed.snapshot().task();

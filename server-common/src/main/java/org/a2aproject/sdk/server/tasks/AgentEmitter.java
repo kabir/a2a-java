@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import org.a2aproject.sdk.server.agentexecution.RequestContext;
+import org.a2aproject.sdk.server.events.ClaimedEventQueueItem;
 import org.a2aproject.sdk.server.events.EventQueue;
 import org.a2aproject.sdk.spec.A2AError;
 import org.a2aproject.sdk.spec.Artifact;
@@ -106,6 +107,8 @@ public class AgentEmitter {
     private final String taskId;
     private final String contextId;
     private final @Nullable ExecutionProposalContext proposalContext;
+    private final @Nullable ExecutionClaim claim;
+    private final @Nullable ExecutionClaimAuthority claimAuthority;
     private final AtomicBoolean terminalStateReached = new AtomicBoolean(false);
     private final AtomicBoolean taskAssociated;
     private final boolean deferOpeningAssociation;
@@ -123,10 +126,18 @@ public class AgentEmitter {
     /** Creates an emitter with executor-local full-Task proposal provenance and result delivery. */
     public AgentEmitter(RequestContext context, EventQueue eventQueue,
             @Nullable ExecutionProposalContext proposalContext) {
+        this(context, eventQueue, proposalContext, null, null);
+    }
+
+    public AgentEmitter(RequestContext context, EventQueue eventQueue,
+            @Nullable ExecutionProposalContext proposalContext, @Nullable ExecutionClaim claim,
+            @Nullable ExecutionClaimAuthority claimAuthority) {
         this.eventQueue = eventQueue;
         this.taskId = context.getTaskId();
         this.contextId = context.getContextId();
         this.proposalContext = proposalContext;
+        this.claim = claim;
+        this.claimAuthority = claimAuthority;
         this.taskAssociated = new AtomicBoolean(context.getTask() != null);
         this.deferOpeningAssociation = context.getOpeningTaskInput() != null;
     }
@@ -157,14 +168,14 @@ public class AgentEmitter {
         if (isFinal) {
             enqueueTerminalEvent(event);
         } else {
-            eventQueue.enqueueEvent(event);
+            enqueue(event);
         }
         taskAssociated.set(true);
     }
 
     private void enqueueTerminalEvent(Event event) {
         try {
-            eventQueue.enqueueEvent(event);
+            enqueue(event);
         } catch (RuntimeException | Error e) {
             terminalStateReached.compareAndSet(true, false);
             throw e;
@@ -173,7 +184,7 @@ public class AgentEmitter {
 
     private void enqueueTerminalEvent(Event event, long timeout, TimeUnit unit) {
         try {
-            eventQueue.enqueueEvent(event, timeout, unit);
+            enqueue(event, timeout, unit);
         } catch (RuntimeException | Error e) {
             terminalStateReached.compareAndSet(true, false);
             throw e;
@@ -248,7 +259,7 @@ public class AgentEmitter {
                 .append(append)
                 .lastChunk(lastChunk)
                 .build();
-        eventQueue.enqueueEvent(event);
+        enqueue(event);
         taskAssociated.set(true);
     }
 
@@ -588,7 +599,7 @@ public class AgentEmitter {
 
     private void enqueueMessage(Message message) {
         // The atomic opening can only be resolved by the processor, in queue order.
-        eventQueue.enqueueEvent(!deferOpeningAssociation && !taskAssociated.get() && message.taskId() != null
+        enqueue(!deferOpeningAssociation && !taskAssociated.get() && message.taskId() != null
                 ? Message.builder(message).taskId(null).build() : message);
     }
 
@@ -647,11 +658,43 @@ public class AgentEmitter {
         } else if (event instanceof Message message) {
             enqueueMessage(message);
         } else {
-            eventQueue.enqueueEvent(event);
+            enqueue(event);
             if (event instanceof TaskStatusUpdateEvent || event instanceof TaskArtifactUpdateEvent) {
                 taskAssociated.set(true);
             }
         }
+    }
+
+    private void enqueue(Event event) {
+        if (claim != null && mutatesTask(event)) {
+            validateClaimForAdmission();
+            eventQueue.enqueueItem(new ClaimedEventQueueItem(event, java.util.Objects.requireNonNull(claim)));
+        } else {
+            eventQueue.enqueueEvent(event);
+        }
+    }
+
+    private void enqueue(Event event, long timeout, TimeUnit unit) {
+        if (claim != null && mutatesTask(event)) {
+            validateClaimForAdmission();
+            eventQueue.enqueueItem(new ClaimedEventQueueItem(event, java.util.Objects.requireNonNull(claim)), timeout,
+                    unit);
+        } else {
+            eventQueue.enqueueEvent(event, timeout, unit);
+        }
+    }
+
+    private void validateClaimForAdmission() {
+        ExecutionClaim exactClaim = java.util.Objects.requireNonNull(claim);
+        ExecutionClaimAuthority authority = java.util.Objects.requireNonNull(claimAuthority);
+        if (!authority.validateExecutionClaim(exactClaim)) {
+            throw new IllegalStateException("executor claim is stale or expired");
+        }
+    }
+
+    private static boolean mutatesTask(Event event) {
+        return event instanceof Task || event instanceof TaskStatusUpdateEvent
+                || event instanceof TaskArtifactUpdateEvent || event instanceof A2AError;
     }
 
     /**

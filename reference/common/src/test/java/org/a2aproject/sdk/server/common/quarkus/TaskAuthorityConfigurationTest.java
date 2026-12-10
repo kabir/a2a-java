@@ -2,6 +2,7 @@ package org.a2aproject.sdk.server.common.quarkus;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -10,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import jakarta.enterprise.inject.Instance;
@@ -17,10 +19,12 @@ import jakarta.enterprise.inject.Instance;
 import org.a2aproject.sdk.server.FixedInstance;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.auth.UnauthenticatedUser;
+import org.a2aproject.sdk.server.config.A2AConfigProvider;
 import org.a2aproject.sdk.server.events.InMemoryQueueManager;
 import org.a2aproject.sdk.server.events.MainEventBus;
 import org.a2aproject.sdk.server.events.MainEventBusProcessor;
 import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
+import org.a2aproject.sdk.server.tasks.InMemoryWebhookDispatchGate;
 import org.a2aproject.sdk.server.tasks.PushNotificationSender;
 import org.a2aproject.sdk.server.tasks.TaskAuthorityCapabilities;
 import org.a2aproject.sdk.server.tasks.TaskAuthorityCapabilities.QueueReplication;
@@ -240,6 +244,36 @@ class TaskAuthorityConfigurationTest {
         assertThrows(IllegalStateException.class, legacy::requireVersion11);
         InterfaceRegistration legacyOnly = registration(TransportProtocol.JSONRPC, null, "1.0");
         assertSame(legacyOnly, legacy.validating((binding, tenant) -> legacyOnly).resolve(TransportProtocol.JSONRPC, null));
+    }
+
+    @Test
+    void injectedStoreReadsDefaultOffAndExplicitCohortOptInFromA2aConfigProvider() {
+        InMemoryTaskStore oldConstructorStore = new InMemoryTaskStore(FixedInstance.empty(),
+                new InMemoryWebhookDispatchGate());
+        InMemoryTaskStore defaultStore = injectedStore(Optional.empty());
+        InMemoryTaskStore disabledStore = injectedStore(Optional.of("false"));
+        InMemoryTaskStore enabledStore = injectedStore(Optional.of("true"));
+
+        assertFalse(oldConstructorStore.liveCohortEnabled());
+        assertFalse(defaultStore.liveCohortEnabled());
+        assertFalse(disabledStore.liveCohortEnabled());
+        assertTrue(enabledStore.liveCohortEnabled());
+        assertThrows(IllegalArgumentException.class, () -> injectedStore(Optional.of("sometimes")));
+    }
+
+    private static InMemoryTaskStore injectedStore(Optional<String> setting) {
+        A2AConfigProvider config = new A2AConfigProvider() {
+            @Override
+            public String getValue(String name) {
+                return getOptionalValue(name).orElseThrow();
+            }
+
+            @Override
+            public Optional<String> getOptionalValue(String name) {
+                return "a2a.execution.live-cohort.enabled".equals(name) ? setting : Optional.empty();
+            }
+        };
+        return new InMemoryTaskStore(FixedInstance.empty(), new InMemoryWebhookDispatchGate(), config);
     }
 
     private static final class LegacyStore implements org.a2aproject.sdk.server.tasks.TaskStore {

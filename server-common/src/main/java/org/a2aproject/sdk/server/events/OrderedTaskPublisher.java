@@ -8,6 +8,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import org.a2aproject.sdk.server.tasks.TaskCommitSlot;
 import org.a2aproject.sdk.util.Assert;
@@ -22,6 +23,22 @@ import org.jspecify.annotations.Nullable;
 public final class OrderedTaskPublisher {
 
     private final ConcurrentHashMap<String, TaskQueue> queues = new ConcurrentHashMap<>();
+    private final Runnable afterReadyBeforeDrain;
+    private final Function<CompletionStage<Void>, CompletionStage<Void>> completionStage;
+
+    public OrderedTaskPublisher() {
+        this(() -> { }, Function.identity());
+    }
+
+    OrderedTaskPublisher(Runnable afterReadyBeforeDrain) {
+        this(afterReadyBeforeDrain, Function.identity());
+    }
+
+    OrderedTaskPublisher(Runnable afterReadyBeforeDrain,
+            Function<CompletionStage<Void>, CompletionStage<Void>> completionStage) {
+        this.afterReadyBeforeDrain = Objects.requireNonNull(afterReadyBeforeDrain);
+        this.completionStage = Objects.requireNonNull(completionStage);
+    }
 
     /** Records an ordered placeholder. This method is safe for an atomic-store reservation callback. */
     public void reserve(TaskCommitSlot slot) {
@@ -75,8 +92,9 @@ public final class OrderedTaskPublisher {
             entry.batch = batch;
             entry.delivery = delivery;
         }
+        afterReadyBeforeDrain.run();
         drain(slot.taskId(), queue);
-        return entry.completion;
+        return completionStage.apply(entry.completion);
     }
 
     /**

@@ -7,6 +7,7 @@ import static org.a2aproject.sdk.server.util.async.AsyncUtils.insertingProcessor
 import static org.a2aproject.sdk.server.util.async.AsyncUtils.processor;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,6 +44,7 @@ import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
 import org.a2aproject.sdk.server.auth.TaskOperation;
 import org.a2aproject.sdk.server.config.A2AConfigProvider;
 import org.a2aproject.sdk.server.events.CommittedEventLog;
+import org.a2aproject.sdk.server.events.CommittedTaskBatch;
 import org.a2aproject.sdk.server.events.EnhancedRunnable;
 import org.a2aproject.sdk.server.events.EventConsumer;
 import org.a2aproject.sdk.server.events.EventQueue;
@@ -54,6 +56,12 @@ import org.a2aproject.sdk.server.events.QueueManager;
 import org.a2aproject.sdk.server.multitenancy.AgentExecutorRouter;
 import org.a2aproject.sdk.server.tasks.AgentEmitter;
 import org.a2aproject.sdk.server.tasks.AtomicTaskStore;
+import org.a2aproject.sdk.server.tasks.CommittedMutation;
+import org.a2aproject.sdk.server.tasks.ExecutionClaim;
+import org.a2aproject.sdk.server.tasks.ExecutionClaimAuthority;
+import org.a2aproject.sdk.server.tasks.ExecutionClaimConflictException;
+import org.a2aproject.sdk.server.tasks.LiveInput;
+import org.a2aproject.sdk.server.tasks.ProcessLocalExecutionRecovery;
 import org.a2aproject.sdk.server.tasks.ExecutionProposalContext;
 import org.a2aproject.sdk.server.tasks.ExecutorSubmissionService;
 import org.a2aproject.sdk.server.tasks.MutationOrigin;
@@ -100,6 +108,7 @@ import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskIdParams;
+import org.a2aproject.sdk.spec.TaskMessageUpdateEvent;
 import org.a2aproject.sdk.spec.TaskNotCancelableError;
 import org.a2aproject.sdk.spec.TaskNotFoundError;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
@@ -359,9 +368,87 @@ public class DefaultRequestHandler implements RequestHandler {
     private MainEventBusProcessor mainEventBusProcessor;
     private Supplier<RequestContext.Builder> requestContextBuilder;
     private volatile @Nullable TaskEnrollmentCoordinator enrollmentCoordinator;
+    private @Nullable ProcessLocalExecutionRecovery executionRecovery;
+
+    private static LiveExecutorRegistry newLiveExecutorRegistry(@Nullable ExecutionClaimAuthority authority,
+            MainEventBusProcessor processor) {
+        return authority == null || !authority.liveCohortEnabled() ? new LiveExecutorRegistry()
+                : new LiveExecutorRegistry(LiveExecutorRegistry.authorityFor(authority, processor));
+    }
+
+    private static @Nullable ProcessLocalExecutionRecovery createExecutionRecovery(TaskStore taskStore,
+            @Nullable ExecutionClaimAuthority authority, MainEventBusProcessor processor) {
+        if (authority == null || !authority.liveCohortEnabled() || !(taskStore instanceof AtomicTaskStore)) {
+            return null;
+        }
+        ProcessLocalExecutionRecovery recovery = new ProcessLocalExecutionRecovery(authority, processor);
+        return recovery;
+    }
+
+    private @Nullable ExecutionClaimAuthority enabledExecutionClaimAuthority() {
+        ExecutionClaimAuthority authority = executionClaimAuthority;
+        if (authority == null || !authority.liveCohortEnabled()) {
+            return null;
+        }
+        enableExecutionRecovery();
+        return authority;
+    }
+
+    private synchronized @Nullable ProcessLocalExecutionRecovery enableExecutionRecovery() {
+        if (executionRecovery == null) {
+            executionRecovery = createExecutionRecovery(taskStore, executionClaimAuthority, mainEventBusProcessor);
+        }
+        return executionRecovery;
+    }
+
+    private @Nullable ExecutionClaim acquireOrdinaryClaim(@Nullable ExecutionClaimAuthority authority, String taskId) {
+        if (authority == null) {
+            return null;
+        }
+        return authority.acquireExecutionClaim(taskId, "ordinary-" + java.util.UUID.randomUUID(),
+                ExecutionClaim.Mode.ORDINARY, java.time.Duration.ofMinutes(10), mainEventBusProcessor, null, null)
+                .orElseThrow(UnsupportedOperationError::new);
+    }
+
+    private void releaseClaimAfterDrain(EventQueue queue, ExecutionClaim claim) {
+        try {
+            if (queue.awaitDrained(30, SECONDS) && executionClaimAuthority != null) {
+                executionClaimAuthority.compareAndReleaseExecutionClaim(claim);
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void closeSetupFailureChild(@Nullable EventQueue child, Throwable failure) {
+        if (child != null) {
+            runCleanupPreservingFailure(failure, () -> child.close(true));
+        }
+    }
+
+    private static void runCleanupPreservingFailure(Throwable failure, Runnable cleanup) {
+        try {
+            cleanup.run();
+        } catch (RuntimeException | Error cleanupFailure) {
+            if (cleanupFailure != failure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+        }
+    }
+
+    private boolean awaitQueueDrain(EventQueue queue) {
+        try {
+            return queue.awaitDrained(30, SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
 
     private final ConcurrentMap<String, CompletableFuture<Void>> runningAgents = new ConcurrentHashMap<>();
-    private final LiveExecutorRegistry liveExecutorRegistry = new LiveExecutorRegistry();
+    private volatile java.util.function.Consumer<String> requestFinalizerBarrier = ignored -> { };
+    private LiveExecutorRegistry liveExecutorRegistry;
+    private @Nullable ExecutionClaimAuthority executionClaimAuthority;
 
     /**
      * Per-task lock registry serializing {@link #onCancelTask} check-then-act sequences.
@@ -396,6 +483,9 @@ public class DefaultRequestHandler implements RequestHandler {
         this.requestContextBuilder = null;
         this.executor = null;
         this.eventConsumerExecutor = null;
+        this.executionClaimAuthority = null;
+        this.liveExecutorRegistry = new LiveExecutorRegistry();
+        this.executionRecovery = null;
     }
 
     /**
@@ -411,9 +501,13 @@ public class DefaultRequestHandler implements RequestHandler {
         this.agentExecutorInstance = agentExecutorInstance;
         this.agentExecutor = null;
         this.taskStore = taskStore;
+        this.executionClaimAuthority = taskStore instanceof ExecutionClaimAuthority authority ? authority : null;
+        this.liveExecutorRegistry = newLiveExecutorRegistry(this.executionClaimAuthority, mainEventBusProcessor);
         this.queueManager = queueManager;
         this.pushConfigStore = pushConfigStore;
         this.mainEventBusProcessor = mainEventBusProcessor;
+        this.executionRecovery = createExecutionRecovery(taskStore, this.executionClaimAuthority,
+                mainEventBusProcessor);
         this.executor = executor;
         this.eventConsumerExecutor = eventConsumerExecutor;
         this.requestContextBuilder = () -> new SimpleRequestContextBuilder(taskStore, false, null);
@@ -442,9 +536,13 @@ public class DefaultRequestHandler implements RequestHandler {
         this.agentExecutorInstance = null;
         this.agentExecutor = agentExecutor;
         this.taskStore = taskStore;
+        this.executionClaimAuthority = taskStore instanceof ExecutionClaimAuthority authority ? authority : null;
+        this.liveExecutorRegistry = newLiveExecutorRegistry(this.executionClaimAuthority, mainEventBusProcessor);
         this.queueManager = queueManager;
         this.pushConfigStore = pushConfigStore;
         this.mainEventBusProcessor = mainEventBusProcessor;
+        this.executionRecovery = createExecutionRecovery(taskStore, this.executionClaimAuthority,
+                mainEventBusProcessor);
         this.executor = executor;
         this.eventConsumerExecutor = eventConsumerExecutor;
         this.requestContextBuilder = () -> new SimpleRequestContextBuilder(taskStore, false, null);
@@ -564,6 +662,9 @@ public class DefaultRequestHandler implements RequestHandler {
     @PreDestroy
     void closePublicationReconciler() {
         liveExecutorRegistry.close();
+        if (executionRecovery != null) {
+            executionRecovery.close();
+        }
         PublicationReconciler reconciler = publicationReconciler;
         if (reconciler != null) {
             reconciler.close();
@@ -941,6 +1042,14 @@ public class DefaultRequestHandler implements RequestHandler {
         return task;
     }
 
+    @Override
+    public LiveRequestExchange onOpenLiveExchange(ServerCallContext context) {
+        if (!context.getVersionPolicy().supportsPhase2Output()) {
+            throw new UnsupportedOperationError();
+        }
+        return new DefaultLiveExchange(context);
+    }
+
     /**
      * Authorizes and reads one task for Get Task; the long-poll legs read the authoritative snapshot so that the
      * generation they compare is the one the periodic recheck sees.
@@ -1127,7 +1236,7 @@ public class DefaultRequestHandler implements RequestHandler {
                 .setServerCallContext(context)
                 .build();
         AgentExecutor resolvedExecutor = resolveAgentExecutor(cancelRequestContext.getTenant());
-        ExecutionProposalContext proposalContext = createExecutionProposalContext(cancelRequestContext);
+        ExecutionProposalContext proposalContext = createExecutionProposalContext(cancelRequestContext, null);
         EventQueue queue = queueManager.createOrTap(task.id());
         @Nullable EventConsumer consumer = null;
 
@@ -1240,13 +1349,33 @@ public class DefaultRequestHandler implements RequestHandler {
             enforceCreate(context, TaskOperation.MESSAGE_SEND);
         }
 
-        // Build MessageSendSetup which creates RequestContext with real taskId (auto-generated if needed)
-        MessageSendSetup mss = initMessageSend(params, artifactUpdates, context);
+        ExecutionClaimAuthority claimAuthority = enabledExecutionClaimAuthority();
+        ExecutionClaim executionClaim = null;
+        if (msgTaskId != null && claimAuthority != null) {
+            // Authorization and existing task/context validation complete before arbitration.
+            authorizeTaskAccess(params, context);
+            executionClaim = acquireOrdinaryClaim(claimAuthority, msgTaskId);
+        }
+
+        // Build MessageSendSetup which creates RequestContext with real taskId (auto-generated if needed).
+        // For a new task, setup allocates the ID and retains input locally without mutating storage.
+        MessageSendSetup mss;
+        try {
+            mss = initMessageSend(params, artifactUpdates, context, executionClaim);
+        } catch (RuntimeException | Error failure) {
+            if (executionClaim != null && claimAuthority != null) {
+                claimAuthority.compareAndReleaseExecutionClaim(executionClaim);
+            }
+            throw failure;
+        }
 
         // Use the taskId from RequestContext for queue management (no temp ID needed!)
         // RequestContext.build() guarantees taskId is non-null via checkOrGenerateTaskId()
         String queueTaskId = java.util.Objects.requireNonNull(
                 mss.requestContext.getTaskId(), "TaskId must be non-null after RequestContext.build()");
+        if (executionClaim == null) {
+            executionClaim = acquireOrdinaryClaim(claimAuthority, queueTaskId);
+        }
         LOGGER.debug("Queue taskId: {}", queueTaskId);
 
         boolean agentStarted = false;
@@ -1254,6 +1383,8 @@ public class DefaultRequestHandler implements RequestHandler {
         ResultAggregator resultAggregator;
         EventConsumer consumer;
         boolean blocking;
+        AtomicReference<CompletableFuture<Void>> requestTracking = new AtomicReference<>();
+        AtomicReference<@Nullable EventQueue> createdQueue = new AtomicReference<>();
         final java.util.concurrent.atomic.AtomicReference<@NonNull String> taskId = new java.util.concurrent.atomic.AtomicReference<>(queueTaskId);
         try {
             if (mss.task() == null && mss.opening() == null) {
@@ -1261,6 +1392,7 @@ public class DefaultRequestHandler implements RequestHandler {
             }
             // Create queue with real taskId (no tempId parameter needed)
             queue = queueManager.createOrTap(queueTaskId);
+            createdQueue.set(queue);
             retainOpening(queue, mss);
             resultAggregator = new ResultAggregator(mss.taskManager, null, executor, eventConsumerExecutor,
                             SECONDS.toNanos(reconciliationTimeoutSeconds));
@@ -1283,12 +1415,24 @@ public class DefaultRequestHandler implements RequestHandler {
             // Create consumer BEFORE starting agent - callback is registered inside registerAndExecuteAgentAsync
             consumer = new EventConsumer(queue, eventConsumerExecutor);
 
-            registerAndExecuteAgentAsync(queueTaskId, mss.requestContext, queue, consumer.createAgentRunnableDoneCallback());
+            registerAndExecuteAgentAsync(queueTaskId, mss.requestContext, queue,
+                    consumer.createAgentRunnableDoneCallback(), executionClaim, requestTracking);
             agentStarted = true;
-        } finally {
+        } catch (RuntimeException | Error failure) {
             if (!agentStarted) {
-                mainEventBusProcessor.clearInitialMessageAfterEvents(queueTaskId);
+                if (executionClaim == null) {
+                    runCleanupPreservingFailure(failure,
+                            () -> mainEventBusProcessor.clearInitialMessageAfterEvents(queueTaskId));
+                } else {
+                    closeSetupFailureChild(createdQueue.get(), failure);
+                    if (claimAuthority != null) {
+                        ExecutionClaim failedClaim = executionClaim;
+                        runCleanupPreservingFailure(failure,
+                                () -> claimAuthority.compareAndReleaseExecutionClaim(failedClaim));
+                    }
+                }
             }
+            throw failure;
         }
 
         boolean interruptedOrNonBlocking = false;
@@ -1298,7 +1442,8 @@ public class DefaultRequestHandler implements RequestHandler {
         try {
 
             // Get agent future before consuming (for blocking calls to wait for agent completion)
-            CompletableFuture<Void> agentFuture = runningAgents.get(queueTaskId);
+            CompletableFuture<Void> agentFuture = executionClaim == null
+                    ? runningAgents.get(queueTaskId) : requestTracking.get();
             etai = resultAggregator.consumeAndBreakOnInterrupt(consumer, blocking);
 
             if (etai == null) {
@@ -1436,6 +1581,7 @@ public class DefaultRequestHandler implements RequestHandler {
                 throw new InternalError("Task ID mismatch in agent response");
             }
         } finally {
+            requestFinalizerBarrier.accept(queueTaskId);
             // For non-blocking calls: close ChildQueue IMMEDIATELY to free EventConsumer thread
             // CRITICAL: Must use immediate=true to clear the local queue, otherwise EventConsumer
             // continues polling until queue drains naturally, holding executor thread.
@@ -1447,7 +1593,12 @@ public class DefaultRequestHandler implements RequestHandler {
             }
 
             // Remove agent from map immediately to prevent accumulation
-            CompletableFuture<Void> agentFuture = runningAgents.remove(queueTaskId);
+            CompletableFuture<Void> agentFuture = requestTracking.get();
+            if (executionClaim == null) {
+                agentFuture = runningAgents.remove(queueTaskId);
+            } else if (agentFuture != null) {
+                runningAgents.remove(queueTaskId, agentFuture);
+            }
             String cleanupTaskId = Objects.requireNonNull(taskId.get(), "taskId cannot be null");
             LOGGER.debug("Removed agent for task {} from runningAgents in finally block, size after: {}", cleanupTaskId, runningAgents.size());
 
@@ -1494,13 +1645,30 @@ public class DefaultRequestHandler implements RequestHandler {
             enforceCreate(context, TaskOperation.MESSAGE_SEND_STREAM);
         }
 
-        // Build MessageSendSetup which creates RequestContext with real taskId (auto-generated if needed)
-        MessageSendSetup mss = initMessageSend(params, artifactUpdates, context);
+        ExecutionClaimAuthority claimAuthority = enabledExecutionClaimAuthority();
+        ExecutionClaim executionClaim = null;
+        if (msgTaskId != null && claimAuthority != null) {
+            authorizeTaskAccess(params, context);
+            executionClaim = acquireOrdinaryClaim(claimAuthority, msgTaskId);
+        }
+
+        MessageSendSetup mss;
+        try {
+            mss = initMessageSend(params, artifactUpdates, context, executionClaim);
+        } catch (RuntimeException | Error failure) {
+            if (executionClaim != null && claimAuthority != null) {
+                claimAuthority.compareAndReleaseExecutionClaim(executionClaim);
+            }
+            throw failure;
+        }
 
         // Use the taskId from RequestContext for queue management (no temp ID needed!)
         // RequestContext.build() guarantees taskId is non-null via checkOrGenerateTaskId()
         String queueTaskId = java.util.Objects.requireNonNull(
                 mss.requestContext.getTaskId(), "TaskId must be non-null after RequestContext.build()");
+        if (executionClaim == null) {
+            executionClaim = acquireOrdinaryClaim(claimAuthority, queueTaskId);
+        }
         final AtomicReference<@NonNull String> taskId = new AtomicReference<>(queueTaskId);
 
         // Capture the opening view before the executor can advance the task. Legacy stores create
@@ -1520,6 +1688,8 @@ public class DefaultRequestHandler implements RequestHandler {
         EventQueue queue;
         ResultAggregator resultAggregator;
         EventConsumer consumer;
+        AtomicReference<CompletableFuture<Void>> requestTracking = new AtomicReference<>();
+        AtomicReference<@Nullable EventQueue> createdQueue = new AtomicReference<>();
         PublicationReconciler.@Nullable Attachment recovery = null;
         try {
             if (mss.task() == null && mss.opening() == null) {
@@ -1528,6 +1698,7 @@ public class DefaultRequestHandler implements RequestHandler {
             }
             // Create queue with real taskId (no tempId parameter needed)
             queue = queueManager.createOrTap(queueTaskId);
+            createdQueue.set(queue);
             retainOpening(queue, mss);
             recovery = observeSendStream(queue, mss, queueTaskId);
             LOGGER.debug("Created/tapped queue for task {}: {}", taskId.get(), queue);
@@ -1556,16 +1727,31 @@ public class DefaultRequestHandler implements RequestHandler {
             // Create consumer BEFORE starting agent - callback is registered inside registerAndExecuteAgentAsync
             consumer = new EventConsumer(queue, eventConsumerExecutor);
 
-            registerAndExecuteAgentAsync(queueTaskId, mss.requestContext, queue, consumer.createAgentRunnableDoneCallback());
+            registerAndExecuteAgentAsync(queueTaskId, mss.requestContext, queue,
+                    consumer.createAgentRunnableDoneCallback(), executionClaim, requestTracking);
             agentStarted = true;
-        } finally {
+        } catch (RuntimeException | Error failure) {
             if (!agentStarted) {
-                mainEventBusProcessor.clearInitialMessageAfterEvents(queueTaskId);
-                if (recovery != null) {
-                    // The agent never ran: do not leave an observation watching a stream nobody will consume.
-                    recovery.detach();
+                if (executionClaim == null) {
+                    runCleanupPreservingFailure(failure,
+                            () -> mainEventBusProcessor.clearInitialMessageAfterEvents(queueTaskId));
+                    if (recovery != null) {
+                        closeSetupFailureChild(createdQueue.get(), failure);
+                        runCleanupPreservingFailure(failure, recovery::detach);
+                    }
+                } else {
+                    closeSetupFailureChild(createdQueue.get(), failure);
+                    if (recovery != null) {
+                        runCleanupPreservingFailure(failure, recovery::detach);
+                    }
+                    if (claimAuthority != null) {
+                        ExecutionClaim failedClaim = executionClaim;
+                        runCleanupPreservingFailure(failure,
+                                () -> claimAuthority.compareAndReleaseExecutionClaim(failedClaim));
+                    }
                 }
             }
+            throw failure;
         }
 
         final PublicationReconciler.@Nullable Attachment streamRecovery = recovery;
@@ -1680,6 +1866,10 @@ public class DefaultRequestHandler implements RequestHandler {
             }
             throw failure;
         } finally {
+            String finalizerTaskId = taskId.get();
+            if (finalizerTaskId != null) {
+                requestFinalizerBarrier.accept(finalizerTaskId);
+            }
             // Needed to satisfy Nullaway
             String idOfTask = taskId.get();
             if (idOfTask != null) {
@@ -1687,7 +1877,12 @@ public class DefaultRequestHandler implements RequestHandler {
                         idOfTask, runningAgents.size());
 
                 // Remove agent from map immediately to prevent accumulation
-                CompletableFuture<Void> agentFuture = runningAgents.remove(idOfTask);
+                CompletableFuture<Void> agentFuture = requestTracking.get();
+                if (executionClaim == null) {
+                    agentFuture = runningAgents.remove(idOfTask);
+                } else if (agentFuture != null) {
+                    runningAgents.remove(idOfTask, agentFuture);
+                }
                 LOGGER.debug("Removed agent for task {} from runningAgents in finally block, size after: {}", taskId.get(), runningAgents.size());
 
                 cleanupProducer(agentFuture, null, idOfTask, queue, true)
@@ -1841,6 +2036,11 @@ public class DefaultRequestHandler implements RequestHandler {
 
     private Flow.Publisher<StreamingEventKind> subscribe(String taskId, @Nullable Long cursor,
             ServerCallContext context) throws A2AError {
+        return prepareSubscription(taskId, cursor, context, false).publisher();
+    }
+
+    private PreparedObservation prepareSubscription(String taskId, @Nullable Long cursor,
+            ServerCallContext context, boolean projectBaseline) throws A2AError {
         validateRequiredId(context, "id", taskId);
         LOGGER.debug("subscribe - taskId: {}, cursor: {}", taskId, cursor);
         enforceRead(context, taskId, TaskOperation.SUBSCRIBE_TO_TASK);
@@ -1854,9 +2054,6 @@ public class DefaultRequestHandler implements RequestHandler {
         // Check BEFORE any queue operations to ensure immediate error response.
         rejectTerminalSubscription(task);
 
-        TaskManager taskManager = new TaskManager(task.id(), task.contextId(), taskStore, null);
-        ResultAggregator resultAggregator = new ResultAggregator(taskManager, null, executor, eventConsumerExecutor,
-                        SECONDS.toNanos(reconciliationTimeoutSeconds));
         EventQueue queue = queueManager.tap(task.id());
         LOGGER.debug("onSubscribeToTask - tapped queue: {}", queue != null ? System.identityHashCode(queue) : "null");
 
@@ -1867,17 +2064,19 @@ public class DefaultRequestHandler implements RequestHandler {
             queue = queueManager.createOrTap(task.id());
         }
 
-        PublicationReconciler reconciler = cursor == null ? publicationReconciler : observationReconciler();
+        PublicationReconciler reconciler = projectBaseline ? liveObservationReconciler()
+                : cursor == null ? publicationReconciler : observationReconciler();
         CommittedEventLog log = replayLog;
         boolean resumedAfterCursor = false;
+        PublicationReconciler.@Nullable Attachment attachment = null;
         if (reconciler != null) {
             // The sink is registered above; only now is the authoritative snapshot read at its generation G.
             // Events at or below G are discarded and later ones delivered, so a commit racing this attach is
             // not lost and a covered one is not repeated. A rejection detaches the sink instead of leaving it
             // observing.
-            PublicationReconciler.Attachment attachment;
+            PublicationReconciler.Attachment attached;
             try {
-                attachment = reconciler.attach(queue);
+                attached = reconciler.attach(queue);
             } catch (RuntimeException | Error failure) {
                 queue.close(true);
                 throw failure;
@@ -1889,33 +2088,544 @@ public class DefaultRequestHandler implements RequestHandler {
                 }
                 rejectTerminalSubscription(snapshot);
                 if (cursor != null && log != null) {
-                    resumedAfterCursor = log.completeAttach(attachment, cursor, snapshot.generation());
+                    resumedAfterCursor = log.completeAttach(attached, cursor, snapshot.generation());
                 } else {
-                    attachment.complete(snapshot.generation());
+                    attached.complete(snapshot.generation());
                 }
                 task = snapshot;
             } catch (RuntimeException | Error failure) {
-                attachment.detach();
+                attached.detach();
                 throw failure;
             }
+            attachment = attached;
         }
+        return prepareObservationPublisher(task.id(), task.contextId(), context, queue, attachment,
+                resumedAfterCursor ? null : task, task.generation(), resumedAfterCursor, null, projectBaseline);
+    }
 
-        // Per A2A Protocol Spec 3.1.6 (Subscribe to Task):
-        // "The operation MUST return a Task object as the first event in the stream,
-        // representing the current state of the task at the time of subscription."
-        // Instead of enqueuing and hoping EventConsumer polls it in time, we prepend it
-        // directly to the Publisher stream, ensuring synchronous delivery to subscriber
+    private PreparedObservation prepareInputObservation(String taskId, String contextId,
+            ServerCallContext context, @Nullable MessageSendConfiguration configuration) {
+        EventQueue queue = queueManager.createOrTap(taskId);
+        PublicationReconciler reconciler = liveObservationReconciler();
+        PublicationReconciler.Attachment attachment;
+        try {
+            attachment = reconciler.attach(queue);
+        } catch (RuntimeException | Error failure) {
+            queue.close(true);
+            throw failure;
+        }
+        return prepareObservationPublisher(taskId, contextId, context, queue, attachment, null, -1, false,
+                configuration, true);
+    }
+
+    private PreparedObservation prepareObservationPublisher(String taskId, String contextId,
+            ServerCallContext context, EventQueue queue, PublicationReconciler.@Nullable Attachment attachment,
+            @Nullable Task baseline, long generation, boolean resumedAfterCursor,
+            @Nullable MessageSendConfiguration configuration, boolean projectBaseline) {
+        TaskManager taskManager = new TaskManager(taskId, contextId, taskStore, null);
+        ResultAggregator resultAggregator = new ResultAggregator(taskManager, null, executor, eventConsumerExecutor,
+                SECONDS.toNanos(reconciliationTimeoutSeconds));
         EventConsumer consumer = new EventConsumer(queue, eventConsumerExecutor);
         context.setEventConsumerCancelCallback(consumer::cancel);
         Flow.Publisher<EventQueueItem> results = resultAggregator.consumeAndEmit(consumer);
         Flow.Publisher<StreamingEventKind> events = convertingProcessor(
                 suppressCoveredProposalEvents(results, context), item -> proposalSummaryOrEvent(item, context));
-        if (resumedAfterCursor) {
-            // The cursor is retained: the client already holds everything up to it, so no opening Task is sent.
-            return events;
+        return new PreparedObservation(taskId, queue, attachment, events, baseline, generation,
+                resumedAfterCursor, configuration, projectBaseline, context);
+    }
+
+    private PublicationReconciler liveObservationReconciler() {
+        PublicationReconciler configured = publicationReconciler;
+        if (configured != null) {
+            return configured;
         }
-        LOGGER.debug("subscribe - prepending initial task snapshot to stream, taskId: {}", taskId);
-        return insertingProcessor(events, task);
+        PublicationReconciler own = cursorReconciler;
+        if (own == null) {
+            synchronized (this) {
+                own = cursorReconciler;
+                if (own == null) {
+                    CommittedEventLog log = replayLog;
+                    own = PublicationReconciler.forTaskStore(taskStore,
+                            configProvider != null ? publicationRecoveryLimits() : PublicationReconciler.Limits.DEFAULTS,
+                            log);
+                    cursorReconciler = own;
+                }
+            }
+        }
+        return own;
+    }
+
+    private final class PreparedObservation implements AutoCloseable {
+        private final String taskId;
+        private final EventQueue queue;
+        private final PublicationReconciler.@Nullable Attachment attachment;
+        private final Flow.Publisher<StreamingEventKind> events;
+        private final @Nullable Task baseline;
+        private final long generation;
+        private final boolean resumedAfterCursor;
+        private final boolean projectBaseline;
+        private final @Nullable MessageSendConfiguration configuration;
+        private final ServerCallContext preparedContext;
+        private final java.util.concurrent.atomic.AtomicBoolean subscribed = new java.util.concurrent.atomic.AtomicBoolean();
+        private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
+        private Flow.@Nullable Publisher<StreamingEventKind> publisher;
+
+        private PreparedObservation(String taskId, EventQueue queue,
+                PublicationReconciler.@Nullable Attachment attachment, Flow.Publisher<StreamingEventKind> events,
+                @Nullable Task baseline, long generation, boolean resumedAfterCursor,
+                @Nullable MessageSendConfiguration configuration, boolean projectBaseline,
+                ServerCallContext preparedContext) {
+            this.taskId = taskId;
+            this.queue = queue;
+            this.attachment = attachment;
+            this.events = events;
+            this.baseline = baseline;
+            this.generation = generation;
+            this.resumedAfterCursor = resumedAfterCursor;
+            this.configuration = configuration;
+            this.projectBaseline = projectBaseline;
+            this.preparedContext = preparedContext;
+            if (baseline != null || resumedAfterCursor) {
+                publisher = makePublisher(baseline);
+            }
+        }
+
+        Flow.Publisher<StreamingEventKind> publisher() {
+            return Objects.requireNonNull(publisher, "the observation baseline is not established");
+        }
+
+        Flow.Publisher<StreamingEventKind> publisherWithBaseline(Task snapshot) {
+            if (resumedAfterCursor) {
+                throw new IllegalStateException("a retained cursor observation cannot be replaced by a snapshot");
+            }
+            publisher = makePublisher(snapshot);
+            return publisher;
+        }
+
+        private Flow.Publisher<StreamingEventKind> makePublisher(@Nullable Task snapshot) {
+            Flow.Publisher<StreamingEventKind> source;
+            if (resumedAfterCursor) {
+                source = events;
+            } else {
+                Task openingSnapshot = Objects.requireNonNull(snapshot);
+                Task emittedSnapshot = openingSnapshot;
+                if (projectBaseline) {
+                    emittedSnapshot = projectLiveBaseline(openingSnapshot, configuration, preparedContext);
+                }
+                source = insertingProcessor(events, emittedSnapshot);
+            }
+            return downstream -> {
+                if (!subscribed.compareAndSet(false, true)) {
+                    downstream.onSubscribe(new Flow.Subscription() {
+                        @Override
+                        public void request(long count) {
+                        }
+
+                        @Override
+                        public void cancel() {
+                        }
+                    });
+                    downstream.onError(new IllegalStateException("A live exchange observation has one subscriber"));
+                    return;
+                }
+                source.subscribe(new Flow.Subscriber<>() {
+                    @Override
+                    public void onSubscribe(Flow.Subscription upstream) {
+                        downstream.onSubscribe(new Flow.Subscription() {
+                            @Override
+                            public void request(long count) {
+                                upstream.request(count);
+                            }
+
+                            @Override
+                            public void cancel() {
+                                close();
+                                upstream.cancel();
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onNext(StreamingEventKind item) {
+                        downstream.onNext(item);
+                    }
+
+                    @Override
+                    public void onError(Throwable throwable) {
+                        close();
+                        downstream.onError(throwable);
+                    }
+
+                    @Override
+                    public void onComplete() {
+                        close();
+                        downstream.onComplete();
+                    }
+                });
+            };
+        }
+
+        void complete(long generation) {
+            if (attachment != null) {
+                attachment.complete(generation);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            if (attachment != null) {
+                attachment.detach();
+            } else {
+                queue.close(true);
+            }
+        }
+    }
+
+    private record LiveInputPlan(String taskId, String contextId, PendingTaskInput pending,
+            LiveExecutorRegistry.Lease lease, boolean newTask) {
+    }
+
+    private final class DefaultLiveExchange implements LiveRequestExchange {
+        private final ServerCallContext context;
+        private boolean opening;
+        private boolean bound;
+        private boolean closed;
+        private @Nullable String taskId;
+        private @Nullable PreparedObservation observation;
+
+        private DefaultLiveExchange(ServerCallContext context) {
+            this.context = Objects.requireNonNull(context);
+        }
+
+        @Override
+        public synchronized LiveOpenResult open(LiveOpenParams opener) throws A2AError {
+            Objects.requireNonNull(opener);
+            if (closed || bound || opening) {
+                throw new UnsupportedOperationError();
+            }
+            opening = true;
+            try {
+                if (opener.subscription() != null) {
+                    return openSubscription(opener.subscription());
+                }
+                return openInput(Objects.requireNonNull(opener.input()));
+            } finally {
+                opening = false;
+            }
+        }
+
+        private LiveOpenResult openSubscription(ObserveTaskParams params) throws A2AError {
+            PreparedObservation prepared = prepareSubscription(params.id(), params.lastSeenGeneration(), context,
+                    true);
+            LiveOpenResult result = new LiveOpenResult(prepared.taskId,
+                    prepared.baseline == null ? null : projectLiveBaseline(prepared.baseline, null, context),
+                    prepared.generation, 0, 0);
+            synchronized (this) {
+                if (closed) {
+                    prepared.close();
+                    throw new UnsupportedOperationError();
+                }
+                observation = prepared;
+                taskId = result.taskId();
+                bound = true;
+            }
+            return result;
+        }
+
+        private LiveOpenResult openInput(SendInputParams rawInput) throws A2AError {
+            LiveInputPlan plan = planLiveInput(rawInput, context, null);
+            PreparedObservation prepared;
+            try {
+                prepared = prepareInputObservation(plan.taskId(), plan.contextId(), context,
+                        rawInput.configuration());
+            } catch (RuntimeException | Error failure) {
+                releaseUnstartedLease(plan, failure);
+                throw failure;
+            }
+
+            CommittedMutation committed;
+            try {
+                committed = acceptLiveInput(plan.lease(), plan.pending(), java.util.UUID.randomUUID().toString(),
+                        plan.newTask());
+            } catch (TaskMutationOutcomeUnknownException unknown) {
+                prepared.close();
+                synchronized (this) {
+                    closed = true;
+                }
+                throw unknown;
+            } catch (RuntimeException | Error failure) {
+                prepared.close();
+                releaseUnstartedLease(plan, failure);
+                throw failure;
+            }
+
+            LiveInput.BatchRange range = liveBatchRange(committed);
+            Task confirmedTask = committed.snapshot().task();
+            Task baseline = projectLiveBaseline(confirmedTask, rawInput.configuration(), context);
+            prepared.publisherWithBaseline(confirmedTask);
+            LiveOpenResult result = new LiveOpenResult(plan.taskId(), baseline, confirmedTask.generation(),
+                    range.firstGeneration(), range.lastGeneration());
+            synchronized (this) {
+                observation = prepared;
+                taskId = plan.taskId();
+                bound = true;
+            }
+            prepared.complete(confirmedTask.generation());
+            RuntimeException ownershipFailure = null;
+            if (plan.newTask()) {
+                try {
+                    recordOwnershipIfNeeded(context, plan.taskId(), TaskOperation.MESSAGE_SEND);
+                } catch (RuntimeException failure) {
+                    // The input is already confirmed and bound. Keep that result, but do not execute an unowned task.
+                    ownershipFailure = failure;
+                }
+                if (ownershipFailure == null) {
+                    try {
+                        startLiveExecutor(plan.lease());
+                    } catch (RuntimeException | Error failure) {
+                        LOGGER.error("Live executor could not start after its opening input committed for task {}",
+                                plan.taskId(), failure);
+                    }
+                } else {
+                    LOGGER.error("Ownership could not be recorded for confirmed live opening task {}; recovering it "
+                            + "fail-closed", plan.taskId(), ownershipFailure);
+                    ExecutionClaimAuthority claimAuthority = executionClaimAuthority;
+                    ExecutionClaim claim = liveExecutorRegistry.executionClaim(plan.lease());
+                    if (claimAuthority != null && claim != null) {
+                        ProcessLocalExecutionRecovery.recover(claimAuthority, claim);
+                    } else {
+                        LOGGER.error("Confirmed live opening task {} has no execution claim for fail-closed recovery; "
+                                + "its executor remains unstarted", plan.taskId());
+                    }
+                }
+            }
+            return result;
+        }
+
+        @Override
+        public synchronized LiveAcceptanceResult submitInput(SendInputParams input) throws A2AError {
+            if (!bound || closed || taskId == null) {
+                throw new UnsupportedOperationError();
+            }
+            LiveInputPlan plan = planLiveInput(input, context, taskId);
+            if (plan.newTask()) {
+                releaseUnstartedLease(plan, null);
+                throw new UnsupportedOperationError();
+            }
+            CommittedMutation committed = acceptLiveInput(plan.lease(), plan.pending(),
+                    java.util.UUID.randomUUID().toString(), false);
+            LiveInput.BatchRange range = liveBatchRange(committed);
+            return new LiveAcceptanceResult(committed.snapshot().task(), range);
+        }
+
+        @Override
+        public synchronized Flow.Publisher<StreamingEventKind> observation() {
+            if (!bound || closed || observation == null) {
+                throw new IllegalStateException("The live exchange has no active observation");
+            }
+            return observation.publisher();
+        }
+
+        @Override
+        public synchronized boolean isBound() {
+            return bound && !closed;
+        }
+
+        @Override
+        public synchronized void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            PreparedObservation attached = observation;
+            observation = null;
+            if (attached != null) {
+                attached.close();
+            }
+        }
+    }
+
+    private LiveInputPlan planLiveInput(SendInputParams rawInput, ServerCallContext context,
+            @Nullable String expectedTaskId) throws A2AError {
+        Objects.requireNonNull(rawInput);
+        Message message = normalizeLiveInputMessage(rawInput.message());
+        if (message != null && message.role() != Message.Role.ROLE_USER) {
+            throw new InvalidParamsError("Client message role must be ROLE_USER");
+        }
+
+        String requestedTaskId = firstNonBlank(message == null ? null : message.taskId(),
+                rawInput.artifactUpdates().isEmpty() ? null : rawInput.artifactUpdates().get(0).taskId());
+        if (expectedTaskId != null) {
+            if (requestedTaskId != null && !expectedTaskId.equals(requestedTaskId)) {
+                throw new InvalidParamsError("Live input task ID does not match the bound exchange");
+            }
+            requestedTaskId = expectedTaskId;
+        }
+        boolean newTask = requestedTaskId == null;
+        String existingTaskId = newTask ? "" : Objects.requireNonNull(requestedTaskId);
+        if (newTask && message == null) {
+            throw new InvalidParamsError("A new live task requires an opening message");
+        }
+        if (newTask) {
+            enforceCreate(context, TaskOperation.MESSAGE_SEND);
+        } else {
+            validateRequiredId(context, "taskId", existingTaskId);
+            enforceWrite(context, existingTaskId, TaskOperation.MESSAGE_SEND);
+            enforceRead(context, existingTaskId, TaskOperation.SUBSCRIBE_TO_TASK);
+        }
+
+        if (!(taskStore instanceof AtomicTaskStore atomicStore)) {
+            throw new UnsupportedOperationError();
+        }
+        TaskSnapshot snapshot = newTask ? null : atomicStore.readSnapshot(existingTaskId);
+        if (!newTask && snapshot == null) {
+            throw new TaskNotFoundError();
+        }
+        Task existingTask = snapshot == null ? null : snapshot.task();
+        if (existingTask != null) {
+            rejectTerminalSubscription(existingTask);
+            validateLiveInputIdentity(rawInput, message, existingTaskId, existingTask.contextId());
+        }
+
+        MessageSendParams messageParams = message == null ? null : MessageSendParams.builder().message(message)
+                .configuration(rawInput.configuration()).metadata(rawInput.metadata()).tenant(rawInput.tenant()).build();
+        RequestContext.Builder contextBuilder = requestContextBuilder.get().setParams(messageParams)
+                .setTaskId(existingTask == null ? null : existingTask.id())
+                .setContextId(existingTask == null ? null : existingTask.contextId())
+                .setTenant(rawInput.tenant()).setTaskSnapshot(snapshot).setServerCallContext(context);
+        RequestContext requestContext = contextBuilder.build();
+        String resolvedTaskId = requestContext.getTaskId();
+        String resolvedContextId = requestContext.getContextId();
+        Message admittedMessage = requestContext.getMessage();
+        PendingTaskInput pending = new PendingTaskInput(admittedMessage, rawInput.artifactUpdates(),
+                rawInput.configuration(), rawInput.metadata(),
+                new PendingTaskInput.Admission(resolvedTaskId, resolvedContextId, rawInput.tenant(), true,
+                        userArtifactsEnabled(context)));
+
+        LiveExecutorRegistry.Lease lease;
+        if (newTask) {
+            AgentExecutor resolved = resolveAgentExecutor(rawInput.tenant());
+            if (!(resolved instanceof LiveAgentExecutor liveExecutor)) {
+                throw new UnsupportedOperationError();
+            }
+            try {
+                lease = reserveLiveExecutor(resolvedTaskId, liveExecutor, requestContext);
+            } catch (IllegalStateException unavailable) {
+                throw new UnsupportedOperationError();
+            }
+        } else {
+            lease = liveExecutorRegistry.readyOwner(resolvedTaskId);
+            if (lease == null || !resolvedContextId.equals(lease.openingContext().getContextId())
+                    || !Objects.equals(rawInput.tenant(), lease.openingContext().getTenant())) {
+                throw new UnsupportedOperationError();
+            }
+        }
+        return new LiveInputPlan(resolvedTaskId, resolvedContextId, pending, lease, newTask);
+    }
+
+    private static @Nullable Message normalizeLiveInputMessage(@Nullable Message message) {
+        if (message == null) {
+            return null;
+        }
+        String taskId = message.taskId();
+        String contextId = message.contextId();
+        boolean blankTaskId = taskId != null && taskId.isBlank();
+        boolean blankContextId = contextId != null && contextId.isBlank();
+        if (!blankTaskId && !blankContextId) {
+            return message;
+        }
+        return Message.builder(message).taskId(blankTaskId ? null : taskId)
+                .contextId(blankContextId ? null : contextId).build();
+    }
+
+    private static @Nullable String firstNonBlank(@Nullable String first, @Nullable String second) {
+        if (first != null && !first.isBlank()) {
+            return first;
+        }
+        if (second != null && !second.isBlank()) {
+            return second;
+        }
+        return null;
+    }
+
+    private static void validateLiveInputIdentity(SendInputParams input, @Nullable Message message,
+            String taskId, String contextId) throws InvalidParamsError {
+        if (message != null && (message.taskId() != null && !taskId.equals(message.taskId())
+                || message.contextId() != null && !contextId.equals(message.contextId()))) {
+            throw new InvalidParamsError("Live input identity does not match the task");
+        }
+        for (TaskArtifactUpdateEvent update : input.artifactUpdates()) {
+            if (!taskId.equals(update.taskId()) || !contextId.equals(update.contextId())) {
+                throw new InvalidParamsError("Live artifact input identity does not match the task");
+            }
+        }
+    }
+
+    private static Task projectLiveBaseline(Task task, @Nullable MessageSendConfiguration configuration,
+            ServerCallContext context) {
+        Task projected = TaskReadProjection.project(task,
+                configuration == null ? null : configuration.historyLength(),
+                configuration == null ? null : configuration.timelineLength());
+        return VersionedOutputProjector.projectTask(projected, context.getVersionPolicy());
+    }
+
+    private static LiveInput.BatchRange liveBatchRange(CommittedMutation committed) {
+        List<Long> positions = new CommittedTaskBatch(committed.snapshot(), committed.events()).generationPositions();
+        if (positions.isEmpty()) {
+            throw new IllegalStateException("A confirmed live input has no committed event generation");
+        }
+        return new LiveInput.BatchRange(positions.get(0), positions.get(positions.size() - 1));
+    }
+
+    private void releaseUnstartedLease(LiveInputPlan plan, @Nullable Throwable failure) {
+        if (!plan.newTask()) {
+            return;
+        }
+        try {
+            liveExecutorRegistry.release(plan.lease());
+        } catch (RuntimeException | Error cleanupFailure) {
+            if (failure != null && cleanupFailure != failure) {
+                failure.addSuppressed(cleanupFailure);
+            } else {
+                throw cleanupFailure;
+            }
+        }
+    }
+
+    private void startLiveExecutor(LiveExecutorRegistry.Lease lease) {
+        EventQueue queue = queueManager.createOrTap(lease.taskId());
+        EventConsumer consumer = new EventConsumer(queue, eventConsumerExecutor);
+        TaskManager taskManager = new TaskManager(lease.taskId(), lease.openingContext().getContextId(), taskStore, null);
+        ResultAggregator aggregator = new ResultAggregator(taskManager, null, executor, eventConsumerExecutor,
+                SECONDS.toNanos(reconciliationTimeoutSeconds));
+        aggregator.consumeAndEmit(consumer).subscribe(new Flow.Subscriber<>() {
+            @Override
+            public void onSubscribe(Flow.Subscription subscription) {
+                subscription.request(Long.MAX_VALUE);
+            }
+
+            @Override
+            public void onNext(EventQueueItem item) {
+            }
+
+            @Override
+            public void onError(Throwable failure) {
+                LOGGER.warn("Live executor output consumer failed for task {}", lease.taskId(), failure);
+            }
+
+            @Override
+            public void onComplete() {
+            }
+        });
+        try {
+            registerAndExecuteLeasedAgentAsync(lease, queue, consumer.createAgentRunnableDoneCallback());
+        } catch (RuntimeException | Error failure) {
+            queue.close(true);
+            throw failure;
+        }
     }
 
     private static void rejectTerminalSubscription(Task task) {
@@ -2091,7 +2801,22 @@ public class DefaultRequestHandler implements RequestHandler {
      * @param doneCallback Callback to invoke when agent completes - MUST be added before starting CompletableFuture
      */
     private EnhancedRunnable registerAndExecuteAgentAsync(String taskId, RequestContext requestContext, EventQueue queue, EnhancedRunnable.DoneCallback doneCallback) {
-        return registerAndExecuteAgentAsync(taskId, requestContext, queue, doneCallback, null);
+        return registerAndExecuteAgentAsync(taskId, requestContext, queue, doneCallback, (LiveInputSession) null);
+    }
+
+    private EnhancedRunnable registerAndExecuteAgentAsync(String taskId, RequestContext requestContext,
+            EventQueue queue, EnhancedRunnable.DoneCallback doneCallback, @Nullable ExecutionClaim executionClaim) {
+        return registerAndExecuteAgentAsync(taskId, requestContext, queue, doneCallback, executionClaim, null);
+    }
+
+    private EnhancedRunnable registerAndExecuteAgentAsync(String taskId, RequestContext requestContext,
+            EventQueue queue, EnhancedRunnable.DoneCallback doneCallback, @Nullable ExecutionClaim executionClaim,
+            @Nullable AtomicReference<CompletableFuture<Void>> requestTracking) {
+        if (executionClaim == null) {
+            return registerAndExecuteAgentAsync(taskId, requestContext, queue, doneCallback, (LiveInputSession) null);
+        }
+        return registerAndExecuteAgentAsync(taskId, requestContext, queue, doneCallback, null, null, null,
+                () -> releaseClaimAfterDrain(queue, executionClaim), null, executionClaim, requestTracking);
     }
 
     private EnhancedRunnable registerAndExecuteAgentAsync(String taskId, RequestContext requestContext, EventQueue queue,
@@ -2102,12 +2827,139 @@ public class DefaultRequestHandler implements RequestHandler {
 
     LiveExecutorRegistry.Lease reserveLiveExecutor(String taskId, LiveAgentExecutor liveExecutor,
             RequestContext context) {
+        enableExecutionRecovery();
         return liveExecutorRegistry.reserve(taskId, liveExecutor, context);
     }
 
     LiveExecutorRegistry.@Nullable InputReservation tryReserveOpeningLiveInput(LiveExecutorRegistry.Lease lease,
             PendingTaskInput input, String commandId) {
         return liveExecutorRegistry.tryReserveOpeningInput(lease, input, commandId);
+    }
+
+    /**
+     * Internal acceptance seam for an already authorized live input. The caller reserves any observation barrier
+     * before entering here; this method owns mailbox reservation, guarded commit and exact batch handoff.
+     */
+    CommittedMutation acceptLiveInput(LiveExecutorRegistry.Lease lease, PendingTaskInput input, String commandId,
+            boolean openingTask) throws A2AError {
+        Objects.requireNonNull(lease);
+        Objects.requireNonNull(input);
+        Objects.requireNonNull(commandId);
+        if (!input.admission().authorized() || !lease.taskId().equals(input.admission().taskId())) {
+            throw new UnsupportedOperationError();
+        }
+        if (input.configuration() != null && input.configuration().taskPushNotificationConfig() != null) {
+            // The in-memory task and push-config stores have independent commit boundaries. Live input cannot
+            // expose either write as a partial effect; T03b supplies the joined JPA path.
+            throw new UnsupportedOperationError();
+        }
+        if (!(taskStore instanceof AtomicTaskStore)) {
+            throw new UnsupportedOperationError();
+        }
+        ExecutionClaimAuthority claimAuthority = enabledExecutionClaimAuthority();
+        ExecutionClaim liveClaim = claimAuthority == null ? null : liveExecutorRegistry.executionClaim(lease);
+        if (claimAuthority == null || liveClaim == null || liveClaim.mode() != ExecutionClaim.Mode.LIVE) {
+            throw new UnsupportedOperationError();
+        }
+
+        java.util.concurrent.locks.ReentrantLock acceptanceLock = lease.acceptanceLock();
+        acceptanceLock.lock();
+        LiveExecutorRegistry.InputReservation reservation = null;
+        TaskMutationOutcomeUnknownException unknownOutcome = null;
+        CommittedMutation committed = null;
+        try {
+            reservation = openingTask
+                    ? liveExecutorRegistry.tryReserveOpeningInput(lease, input, commandId)
+                    : liveExecutorRegistry.tryReserveInput(lease, input, commandId);
+            if (reservation == null) {
+                throw new UnsupportedOperationError();
+            }
+            LiveExecutorRegistry.InputReservation reserved = reservation;
+            java.util.concurrent.atomic.AtomicReference<ExecutionClaim> recoveryClaim =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            committed = mainEventBusProcessor.commitAndPublishForLive(lease.taskId(),
+                    current -> TaskMutationPlanner.planInput(current, input, MutationOrigin.USER), liveClaim,
+                    mutation -> {
+                        if (!mutation.changed() || mutation.events().isEmpty()) {
+                            recoveryClaim.set(claimAuthority.fenceExecutionClaim(liveClaim,
+                                    "recovery-live-handoff-" + java.util.UUID.randomUUID(),
+                                    java.time.Duration.ofSeconds(30)).orElse(null));
+                            acceptanceLock.unlock();
+                            return () -> scheduleLiveHandoffRecovery(claimAuthority, recoveryClaim.get());
+                        }
+                        CommittedTaskBatch batch = new CommittedTaskBatch(mutation.snapshot(), mutation.events());
+                        List<Long> positions = batch.generationPositions();
+                        LiveExecutorRegistry.InputHandoff handoff = reserved.commitDeferred(
+                                committedLiveInput(input, batch),
+                                new LiveInput.BatchRange(positions.get(0), positions.get(positions.size() - 1)));
+                        if (!handoff.committed()) {
+                            recoveryClaim.set(claimAuthority.fenceExecutionClaim(liveClaim,
+                                    "recovery-live-handoff-" + java.util.UUID.randomUUID(),
+                                    java.time.Duration.ofSeconds(30)).orElse(null));
+                        }
+                        acceptanceLock.unlock();
+                        return () -> {
+                            handoff.dispatch().run();
+                            if (!handoff.committed()) {
+                                reserved.release();
+                                scheduleLiveHandoffRecovery(claimAuthority, recoveryClaim.get());
+                            }
+                        };
+                    });
+        } catch (TaskMutationOutcomeUnknownException unknown) {
+            if (reservation != null) {
+                reservation.release();
+            }
+            unknownOutcome = unknown;
+        } catch (A2AError | TaskMutationNotCommittedException rejection) {
+            if (reservation != null) {
+                reservation.release();
+            }
+            if (rejection instanceof TaskMutationNotCommittedException) {
+                throw new UnsupportedOperationError();
+            }
+            throw (A2AError) rejection;
+        } catch (RuntimeException | Error failure) {
+            if (reservation != null) {
+                reservation.release();
+            }
+            throw failure;
+        } finally {
+            if (acceptanceLock.isHeldByCurrentThread()) {
+                acceptanceLock.unlock();
+            }
+        }
+        if (unknownOutcome != null) {
+            ProcessLocalExecutionRecovery.recoverAfterUnknownOutcome(claimAuthority, liveClaim);
+            throw unknownOutcome;
+        }
+        return Objects.requireNonNull(committed);
+    }
+
+    private static PendingTaskInput committedLiveInput(PendingTaskInput pending, CommittedTaskBatch batch) {
+        Message message = null;
+        List<TaskArtifactUpdateEvent> artifacts = new ArrayList<>();
+        for (StreamingEventKind event : batch.events()) {
+            if (event instanceof TaskMessageUpdateEvent update) {
+                message = update.message();
+            } else if (event instanceof TaskArtifactUpdateEvent update) {
+                artifacts.add(update);
+            }
+        }
+        return new PendingTaskInput(message, artifacts, pending.configuration(), pending.metadata(),
+                pending.admission(), pending.receivedAt());
+    }
+
+    private static void scheduleLiveHandoffRecovery(ExecutionClaimAuthority authority,
+            @Nullable ExecutionClaim recoveryClaim) {
+        if (recoveryClaim != null) {
+            java.util.concurrent.CompletableFuture.runAsync(
+                    () -> ProcessLocalExecutionRecovery.recover(authority, recoveryClaim));
+        }
+    }
+
+    boolean isReadyLiveExecutorOwner(String taskId) {
+        return liveExecutorRegistry.isReadyOwner(taskId);
     }
 
     void removeTerminalLiveExecutor(LiveExecutorRegistry.Lease lease) {
@@ -2118,13 +2970,26 @@ public class DefaultRequestHandler implements RequestHandler {
         return runningAgents.containsKey(taskId);
     }
 
+    void setRequestFinalizerBarrier(java.util.function.Consumer<String> barrier) {
+        requestFinalizerBarrier = Objects.requireNonNull(barrier);
+    }
+
     EnhancedRunnable registerAndExecuteLeasedAgentAsync(LiveExecutorRegistry.Lease lease, EventQueue queue,
             EnhancedRunnable.DoneCallback doneCallback) {
         LiveExecutorRegistry.Submission submission = liveExecutorRegistry.claimSubmission(lease);
+        ExecutionClaim executionClaim = liveExecutorRegistry.executionClaim(lease);
+        ProcessLocalExecutionRecovery recovery = enableExecutionRecovery();
         try {
             return registerAndExecuteAgentAsync(lease.taskId(), submission.context(), queue, doneCallback,
                     submission.session(), submission.executor(), () -> liveExecutorRegistry.startExecution(lease),
-                    () -> liveExecutorRegistry.executorExited(lease), lease);
+                    () -> {
+                        boolean drained = awaitQueueDrain(queue);
+                        if (executionClaim != null && (!drained || lease.queuedInputCount() > 0)
+                                && recovery != null) {
+                            recovery.recover(executionClaim);
+                        }
+                        liveExecutorRegistry.executorExited(lease);
+                    }, lease, executionClaim);
         } catch (RuntimeException | Error failure) {
             liveExecutorRegistry.executorExited(lease);
             throw failure;
@@ -2135,6 +3000,25 @@ public class DefaultRequestHandler implements RequestHandler {
             EnhancedRunnable.DoneCallback doneCallback, @Nullable LiveInputSession liveInputSession,
             @Nullable AgentExecutor fixedExecutor, @Nullable BooleanSupplier beforeExecution,
             @Nullable Runnable afterExecution, LiveExecutorRegistry.@Nullable Lease liveLease) {
+        return registerAndExecuteAgentAsync(taskId, requestContext, queue, doneCallback, liveInputSession,
+                fixedExecutor, beforeExecution, afterExecution, liveLease, null);
+    }
+
+    private EnhancedRunnable registerAndExecuteAgentAsync(String taskId, RequestContext requestContext, EventQueue queue,
+            EnhancedRunnable.DoneCallback doneCallback, @Nullable LiveInputSession liveInputSession,
+            @Nullable AgentExecutor fixedExecutor, @Nullable BooleanSupplier beforeExecution,
+            @Nullable Runnable afterExecution, LiveExecutorRegistry.@Nullable Lease liveLease,
+            @Nullable ExecutionClaim executionClaim) {
+        return registerAndExecuteAgentAsync(taskId, requestContext, queue, doneCallback, liveInputSession,
+                fixedExecutor, beforeExecution, afterExecution, liveLease, executionClaim, null);
+    }
+
+    private EnhancedRunnable registerAndExecuteAgentAsync(String taskId, RequestContext requestContext, EventQueue queue,
+            EnhancedRunnable.DoneCallback doneCallback, @Nullable LiveInputSession liveInputSession,
+            @Nullable AgentExecutor fixedExecutor, @Nullable BooleanSupplier beforeExecution,
+            @Nullable Runnable afterExecution, LiveExecutorRegistry.@Nullable Lease liveLease,
+            @Nullable ExecutionClaim executionClaim,
+            @Nullable AtomicReference<CompletableFuture<Void>> requestTracking) {
         LOGGER.debug("Registering agent execution for task {}, runningAgents.size() before: {}", taskId, runningAgents.size());
         logThreadStats("AGENT START");
         AgentExecutor resolvedExecutor = fixedExecutor != null
@@ -2142,18 +3026,22 @@ public class DefaultRequestHandler implements RequestHandler {
         EnhancedRunnable runnable = new EnhancedRunnable() {
             @Override
             public void run() {
-                if (beforeExecution != null && !beforeExecution.getAsBoolean()) {
-                    LOGGER.debug("Skipping live executor start for task {} because its lease was closed", taskId);
-                    if (liveInputSession != null) {
-                        liveInputSession.stopAccepting();
-                    }
-                    Thread.interrupted();
-                    return;
-                }
-                LOGGER.debug("Agent execution starting for task {}", taskId);
                 AgentEmitter emitter = new AgentEmitter(requestContext, queue,
-                        createExecutionProposalContext(requestContext));
+                        createExecutionProposalContext(requestContext, executionClaim), executionClaim,
+                        executionClaimAuthority);
                 try {
+                    boolean startPermitted = beforeExecution != null
+                            ? beforeExecution.getAsBoolean()
+                            : executionClaim == null || executionClaimAuthority != null
+                                    && executionClaimAuthority.startExecutionClaim(executionClaim);
+                    if (!startPermitted) {
+                        LOGGER.debug("Skipping executor entry for task {} because its exact claim was fenced", taskId);
+                        if (liveInputSession != null) {
+                            liveInputSession.stopAccepting();
+                        }
+                        return;
+                    }
+                    LOGGER.debug("Agent execution starting for task {}", taskId);
                     try {
                         invokeExecutor(resolvedExecutor, requestContext, emitter, liveInputSession);
                     } catch (A2AError e) {
@@ -2196,7 +3084,8 @@ public class DefaultRequestHandler implements RequestHandler {
         runnable.markStarted();
 
         // Install a live tracking future before a fast worker can finish and remove it.
-        LiveExecutionControl liveControl = liveLease == null ? null : new LiveExecutionControl();
+        LiveExecutionControl liveControl = liveLease == null && executionClaim == null
+                ? null : new LiveExecutionControl();
         CompletableFuture<Void> liveTrackingFuture = afterExecution == null ? null
                 : liveControl == null ? new CompletableFuture<>() : new LiveWorkerCompletion(liveControl);
 
@@ -2212,8 +3101,11 @@ public class DefaultRequestHandler implements RequestHandler {
 
             if (liveTrackingFuture != null) {
                 CompletableFuture<Void> exactTrackingFuture = liveTrackingFuture;
+                if (requestTracking != null) {
+                    requestTracking.set(exactTrackingFuture);
+                }
                 exactTrackingFuture.whenComplete((v, err) -> finishAgentExecution(taskId, runnable, err,
-                        exactTrackingFuture, afterExecution));
+                        exactTrackingFuture, afterExecution, executionClaim));
                 boolean installed;
                 if (liveLease == null) {
                     runningAgents.put(taskId, exactTrackingFuture);
@@ -2242,14 +3134,21 @@ public class DefaultRequestHandler implements RequestHandler {
                 cf = exactTrackingFuture;
             } else {
                 cf = CompletableFuture.runAsync(wrappedRunnable, executor)
-                        .whenComplete((v, err) -> finishAgentExecution(taskId, runnable, err, null, null));
+                        .whenComplete((v, err) -> finishAgentExecution(taskId, runnable, err, null, null, null));
                 runningAgents.put(taskId, cf);
             }
         } catch (RuntimeException | Error failure) {
             if (liveTrackingFuture != null) {
                 runningAgents.remove(taskId, liveTrackingFuture);
                 if (afterExecution != null) {
-                    afterExecution.run();
+                    if (executionClaim != null && liveLease == null) {
+                        // Submission failed after this request installed its exact child. Detach
+                        // it before the failure finalizer releases the ordinary claim.
+                        closeSetupFailureChild(queue, failure);
+                        runCleanupPreservingFailure(failure, afterExecution);
+                    } else {
+                        afterExecution.run();
+                    }
                 }
             }
             throw failure;
@@ -2263,14 +3162,17 @@ public class DefaultRequestHandler implements RequestHandler {
     }
 
     private void finishAgentExecution(String taskId, EnhancedRunnable runnable, @Nullable Throwable failure,
-            @Nullable CompletableFuture<Void> exactTrackingFuture, @Nullable Runnable afterExecution) {
+            @Nullable CompletableFuture<Void> exactTrackingFuture, @Nullable Runnable afterExecution,
+            @Nullable ExecutionClaim executionClaim) {
         if (failure != null) {
             LOGGER.error("Agent execution failed for task {}", taskId, failure);
             runnable.setError(failure);
         }
         try {
             // Queue lifecycle is managed by EventConsumer.consumeAll(), which closes on final events.
-            mainEventBusProcessor.clearInitialMessageAfterEvents(taskId);
+            if (executionClaim == null) {
+                mainEventBusProcessor.clearInitialMessageAfterEvents(taskId);
+            }
             logThreadStats("AGENT COMPLETE END");
         } finally {
             if (exactTrackingFuture != null) {
@@ -2440,7 +3342,7 @@ public class DefaultRequestHandler implements RequestHandler {
 
     @SuppressWarnings("NullAway") // shouldAddPushInfo guarantees pushConfigStore != null
     private MessageSendSetup initMessageSend(MessageSendParams params, List<TaskArtifactUpdateEvent> artifactUpdates,
-            ServerCallContext context) throws A2AError {
+            ServerCallContext context, @Nullable ExecutionClaim executionClaim) throws A2AError {
         if (params.message().role() != Message.Role.ROLE_USER) {
             throw new InvalidParamsError("Client message role must be ROLE_USER");
         }
@@ -2480,7 +3382,7 @@ public class DefaultRequestHandler implements RequestHandler {
                 requestParams.message());
 
         if (task != null && atomic) {
-            task = commitExistingTaskInput(params, requestParams, artifactUpdates, task, context);
+            task = commitExistingTaskInput(params, requestParams, artifactUpdates, task, context, executionClaim);
             taskSnapshot = ((AtomicTaskStore) taskStore).readSnapshot(task.id());
             if (taskSnapshot == null) {
                 throw new TaskNotFoundError();
@@ -2587,6 +3489,7 @@ public class DefaultRequestHandler implements RequestHandler {
         String requestedTaskId = first.taskId();
         validateRequiredId(context, "taskId", requestedTaskId);
         enforceWrite(context, requestedTaskId, TaskOperation.MESSAGE_SEND);
+        ExecutionClaimAuthority claimAuthority = enabledExecutionClaimAuthority();
         if (!(taskStore instanceof AtomicTaskStore atomicStore)) {
             throw new UnsupportedOperationError();
         }
@@ -2600,12 +3503,15 @@ public class DefaultRequestHandler implements RequestHandler {
                         userArtifactsEnabled(context)));
         try {
             Task committed = mainEventBusProcessor.commitAndPublish(task.id(),
-                    current -> TaskMutationPlanner.planInput(current, pending, MutationOrigin.USER))
+                    current -> TaskMutationPlanner.planInput(current, pending, MutationOrigin.USER), null,
+                    claimAuthority != null)
                     .snapshot().task();
             recordOwnershipIfNeeded(context, task.id(), TaskOperation.MESSAGE_SEND);
             MessageSendConfiguration config = params.configuration();
             return TaskReadProjection.project(committed, config == null ? null : config.historyLength(),
                     config == null ? null : config.timelineLength());
+        } catch (ExecutionClaimConflictException conflict) {
+            throw new UnsupportedOperationError();
         } catch (TaskMutationNotCommittedException | TaskMutationOutcomeUnknownException failure) {
             throw toInternalError(failure);
         }
@@ -2638,20 +3544,88 @@ public class DefaultRequestHandler implements RequestHandler {
      */
     @SuppressWarnings("NullAway")
     private Task commitExistingTaskInput(MessageSendParams params, MessageSendParams requestParams,
-            List<TaskArtifactUpdateEvent> artifactUpdates, Task task, ServerCallContext context) throws A2AError {
+            List<TaskArtifactUpdateEvent> artifactUpdates, Task task, ServerCallContext context,
+            @Nullable ExecutionClaim executionClaim) throws A2AError {
+        PendingTaskInput pending = new PendingTaskInput(requestParams.message(), artifactUpdates,
+                requestParams.configuration(), requestParams.metadata(),
+                new PendingTaskInput.Admission(task.id(), task.contextId(), requestParams.tenant(), true,
+                        userArtifactsEnabled(context)));
+        if (executionClaim != null) {
+            java.util.concurrent.atomic.AtomicReference<TaskEnrollmentCoordinator.Enrollment> enrollment =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            MainEventBusProcessor.ClaimedWriteLifecycle lifecycle = new MainEventBusProcessor.ClaimedWriteLifecycle() {
+                @Override
+                public void beforeMutation() {
+                    if (shouldAddPushInfo(params)) {
+                        String version = deliveryRequestVersion(context);
+                        enrollment.set(taskEnrollment().enrollExistingTask(
+                                params.configuration().taskPushNotificationConfig(), task.id(), version));
+                    }
+                }
+
+                @Override
+                public void committed() {
+                    TaskEnrollmentCoordinator.Enrollment current = enrollment.get();
+                    if (current != null) {
+                        current.taskCommitted();
+                    }
+                }
+
+                @Override
+                public void notCommitted(Throwable failure) {
+                    TaskEnrollmentCoordinator.Enrollment current = enrollment.get();
+                    if (current != null) {
+                        current.taskNotCommitted();
+                    }
+                }
+
+                @Override
+                public void outcomeUnknown(TaskMutationOutcomeUnknownException failure) {
+                    TaskEnrollmentCoordinator.Enrollment current = enrollment.get();
+                    if (current != null) {
+                        current.outcomeUnknown();
+                    }
+                }
+            };
+            try {
+                return mainEventBusProcessor.commitAndPublish(task.id(),
+                        current -> TaskMutationPlanner.planInput(current, pending, MutationOrigin.USER),
+                        executionClaim, lifecycle).snapshot().task();
+            } catch (A2AError | TaskMutationNotCommittedException failure) {
+                TaskEnrollmentCoordinator.Enrollment current = enrollment.get();
+                if (current == null) {
+                    throw failure instanceof A2AError error ? error : toInternalError(failure);
+                }
+                throw current.partialEffectError(failure, false);
+            } catch (TaskMutationOutcomeUnknownException failure) {
+                TaskEnrollmentCoordinator.Enrollment current = enrollment.get();
+                A2AError response = current == null ? toInternalError(failure)
+                        : current.partialEffectError(failure, true);
+                ExecutionClaimAuthority claimAuthority = executionClaimAuthority;
+                if (claimAuthority != null) {
+                    ProcessLocalExecutionRecovery.recoverAfterUnknownOutcome(claimAuthority, executionClaim);
+                }
+                throw response;
+            } catch (java.util.concurrent.CompletionException publicationFailure) {
+                Throwable cause = publicationFailure.getCause() != null
+                        ? publicationFailure.getCause() : publicationFailure;
+                TaskEnrollmentCoordinator.Enrollment current = enrollment.get();
+                if (current == null) {
+                    throw toInternalError(cause);
+                }
+                throw current.partialEffectError(cause, true);
+            }
+        }
+
         TaskEnrollmentCoordinator.Enrollment enrollment = null;
         if (shouldAddPushInfo(params)) {
             String version = deliveryRequestVersion(context);
             enrollment = taskEnrollment().enrollExistingTask(
                     params.configuration().taskPushNotificationConfig(), task.id(), version);
         }
-        PendingTaskInput pending = new PendingTaskInput(requestParams.message(), artifactUpdates,
-                requestParams.configuration(), requestParams.metadata(),
-                new PendingTaskInput.Admission(task.id(), task.contextId(), requestParams.tenant(), true,
-                        userArtifactsEnabled(context)));
         try {
             return mainEventBusProcessor.commitAndPublish(task.id(),
-                    current -> TaskMutationPlanner.planInput(current, pending, MutationOrigin.USER))
+                    current -> TaskMutationPlanner.planInput(current, pending, MutationOrigin.USER), executionClaim)
                     .snapshot().task();
         } catch (A2AError | TaskMutationNotCommittedException | TaskMutationOutcomeUnknownException failure) {
             if (enrollment == null) {
@@ -2672,9 +3646,10 @@ public class DefaultRequestHandler implements RequestHandler {
         return new InternalError(failure.getMessage() == null ? "Task input did not commit" : failure.getMessage());
     }
 
-    private ExecutionProposalContext createExecutionProposalContext(RequestContext requestContext) {
+    private ExecutionProposalContext createExecutionProposalContext(RequestContext requestContext,
+            @Nullable ExecutionClaim executionClaim) {
         ExecutorSubmissionService service = new ExecutorSubmissionService(
-                ExecutorSubmissionService.forTaskStore(taskStore), requestContext,
+                ExecutorSubmissionService.forTaskStore(taskStore, executionClaim), requestContext,
                 java.time.Duration.ofMillis(proposalAdmissionTimeoutMillis),
                 java.time.Duration.ofMillis(proposalResultObservationTimeoutMillis));
         return new ExecutionProposalContext(requestContext, service);

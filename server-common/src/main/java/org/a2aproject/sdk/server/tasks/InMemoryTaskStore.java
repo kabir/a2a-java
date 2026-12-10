@@ -7,6 +7,8 @@ import jakarta.inject.Inject;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
+import org.a2aproject.sdk.server.config.A2AConfigProvider;
+import org.a2aproject.sdk.server.events.MainEventBusProcessor;
 import org.a2aproject.sdk.server.util.CdiUtils;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.Task;
@@ -16,11 +18,16 @@ import org.a2aproject.sdk.util.Assert;
 import org.jspecify.annotations.Nullable;
 
 import java.util.Comparator;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * In-memory implementation of {@link TaskStore} and {@link TaskStateProvider}.
@@ -90,7 +97,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * @see TaskStateProvider for queue lifecycle integration
  */
 @ApplicationScoped
-public class InMemoryTaskStore implements AtomicTaskStore, TaskStateProvider {
+public class InMemoryTaskStore implements AtomicTaskStore, TaskStateProvider, ExecutionClaimAuthority {
+    private static final String LIVE_COHORT_ENABLED = "a2a.execution.live-cohort.enabled";
 
     enum CommitFaultPoint {
         BEFORE_REPLACEMENT,
@@ -125,23 +133,56 @@ public class InMemoryTaskStore implements AtomicTaskStore, TaskStateProvider {
     }
 
     private final ConcurrentMap<String, StoredTask> tasks = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Object> taskExclusions = new ConcurrentHashMap<>();
+    private record ClaimRecord(ExecutionClaim claim, @Nullable MainEventBusProcessor publicationTarget,
+            @Nullable Object liveRevocationIdentity, @Nullable Supplier<Runnable> liveRevoker,
+            boolean workerStarted, boolean recoveryInFlight, boolean settlementPending,
+            @Nullable ExecutionClaim settlementSource) {
+        ClaimRecord(ExecutionClaim claim, @Nullable MainEventBusProcessor publicationTarget,
+                @Nullable Object liveRevocationIdentity, @Nullable Supplier<Runnable> liveRevoker,
+                boolean workerStarted, boolean recoveryInFlight) {
+            this(claim, publicationTarget, liveRevocationIdentity, liveRevoker, workerStarted,
+                    recoveryInFlight, false, null);
+        }
+    }
+
+    private final ConcurrentMap<String, ClaimRecord> executionClaims = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Runnable> deferredClaimRevocations = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Long> claimEpochs = new ConcurrentHashMap<>();
     private final AtomicLong revisionSequence = new AtomicLong();
     private final @Nullable TaskAuthorizationProvider authorizationProvider;
     private final InMemoryWebhookDispatchGate webhookDispatchGate;
     private final CommitFaultInjector commitFaultInjector;
+    private final Clock clock;
+    private final boolean liveCohortEnabled;
 
     public InMemoryTaskStore() {
         this.authorizationProvider = null;
         this.webhookDispatchGate = new InMemoryWebhookDispatchGate();
         this.commitFaultInjector = NO_COMMIT_FAULT;
+        this.clock = Clock.systemUTC();
+        this.liveCohortEnabled = false;
     }
 
     @Inject
+    public InMemoryTaskStore(@Any Instance<TaskAuthorizationProvider> authorizationProviderInstance,
+            InMemoryWebhookDispatchGate webhookDispatchGate, A2AConfigProvider configProvider) {
+        this.authorizationProvider = CdiUtils.getIfResolvable(authorizationProviderInstance);
+        this.webhookDispatchGate = webhookDispatchGate;
+        this.commitFaultInjector = NO_COMMIT_FAULT;
+        this.clock = Clock.systemUTC();
+        this.liveCohortEnabled = configProvider.getOptionalValue(LIVE_COHORT_ENABLED)
+                .map(InMemoryTaskStore::parseLiveCohortEnabled).orElse(false);
+    }
+
+    /** Preserves programmatic use of the former CDI constructor with the cohort disabled. */
     public InMemoryTaskStore(@Any Instance<TaskAuthorizationProvider> authorizationProviderInstance,
             InMemoryWebhookDispatchGate webhookDispatchGate) {
         this.authorizationProvider = CdiUtils.getIfResolvable(authorizationProviderInstance);
         this.webhookDispatchGate = webhookDispatchGate;
         this.commitFaultInjector = NO_COMMIT_FAULT;
+        this.clock = Clock.systemUTC();
+        this.liveCohortEnabled = false;
     }
 
     /**
@@ -159,13 +200,60 @@ public class InMemoryTaskStore implements AtomicTaskStore, TaskStateProvider {
         this.authorizationProvider = authorizationProvider;
         this.webhookDispatchGate = new InMemoryWebhookDispatchGate();
         this.commitFaultInjector = NO_COMMIT_FAULT;
+        this.clock = Clock.systemUTC();
+        this.liveCohortEnabled = false;
+    }
+
+    /** Creates an in-memory task store with an explicit live-cohort opt-in. */
+    public InMemoryTaskStore(boolean liveCohortEnabled) {
+        this.authorizationProvider = null;
+        this.webhookDispatchGate = new InMemoryWebhookDispatchGate();
+        this.commitFaultInjector = NO_COMMIT_FAULT;
+        this.clock = Clock.systemUTC();
+        this.liveCohortEnabled = liveCohortEnabled;
+    }
+
+    /** Creates an in-memory task store with authorization and an explicit live-cohort opt-in. */
+    public InMemoryTaskStore(@Nullable TaskAuthorizationProvider authorizationProvider, boolean liveCohortEnabled) {
+        this.authorizationProvider = authorizationProvider;
+        this.webhookDispatchGate = new InMemoryWebhookDispatchGate();
+        this.commitFaultInjector = NO_COMMIT_FAULT;
+        this.clock = Clock.systemUTC();
+        this.liveCohortEnabled = liveCohortEnabled;
+    }
+
+    InMemoryTaskStore(Clock clock) {
+        this(clock, false);
+    }
+
+    InMemoryTaskStore(Clock clock, boolean liveCohortEnabled) {
+        this.authorizationProvider = null;
+        this.webhookDispatchGate = new InMemoryWebhookDispatchGate();
+        this.commitFaultInjector = NO_COMMIT_FAULT;
+        this.clock = Assert.checkNotNullParam("clock", clock);
+        this.liveCohortEnabled = liveCohortEnabled;
+    }
+
+    InMemoryTaskStore(CommitFaultInjector commitFaultInjector, Clock clock, boolean liveCohortEnabled) {
+        this.authorizationProvider = null;
+        this.webhookDispatchGate = new InMemoryWebhookDispatchGate();
+        this.commitFaultInjector = Assert.checkNotNullParam("commitFaultInjector", commitFaultInjector);
+        this.clock = Assert.checkNotNullParam("clock", clock);
+        this.liveCohortEnabled = liveCohortEnabled;
     }
 
     InMemoryTaskStore(@Nullable TaskAuthorizationProvider authorizationProvider,
             CommitFaultInjector commitFaultInjector) {
+        this(authorizationProvider, commitFaultInjector, false);
+    }
+
+    InMemoryTaskStore(@Nullable TaskAuthorizationProvider authorizationProvider,
+            CommitFaultInjector commitFaultInjector, boolean liveCohortEnabled) {
         this.authorizationProvider = authorizationProvider;
         this.webhookDispatchGate = new InMemoryWebhookDispatchGate();
         this.commitFaultInjector = Assert.checkNotNullParam("commitFaultInjector", commitFaultInjector);
+        this.clock = Clock.systemUTC();
+        this.liveCohortEnabled = liveCohortEnabled;
     }
 
     InMemoryWebhookDispatchGate webhookDispatchGate() {
@@ -175,6 +263,11 @@ public class InMemoryTaskStore implements AtomicTaskStore, TaskStateProvider {
     @Override
     public TaskAuthorityCapabilities authorityCapabilities() {
         return TaskAuthorityCapabilities.processLocal();
+    }
+
+    @Override
+    public boolean liveCohortEnabled() {
+        return liveCohortEnabled;
     }
 
     @Override
@@ -245,6 +338,14 @@ public class InMemoryTaskStore implements AtomicTaskStore, TaskStateProvider {
         Assert.checkNotNullParam("taskId", taskId);
         Assert.checkNotNullParam("mutation", mutation);
         Assert.checkNotNullParam("slotCallback", slotCallback);
+
+        synchronized (taskExclusion(taskId)) {
+            return mutateUnderExclusion(taskId, mutation, slotCallback);
+        }
+    }
+
+    private CommittedMutation mutateUnderExclusion(String taskId, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback) {
 
         AtomicReference<MutationResult> result = new AtomicReference<>();
         AtomicReference<TaskCommitSlot.Reservation> reservedSlot = new AtomicReference<>();
@@ -340,6 +441,389 @@ public class InMemoryTaskStore implements AtomicTaskStore, TaskStateProvider {
             cancel(reservedSlot.get());
             throw failure;
         }
+    }
+
+    @Override
+    public Optional<ExecutionClaim> acquireExecutionClaim(String taskId, String owner, ExecutionClaim.Mode mode,
+            Duration leaseDuration) {
+        return acquireExecutionClaim(taskId, owner, mode, leaseDuration, null, null, null);
+    }
+
+    @Override
+    public Optional<ExecutionClaim> acquireExecutionClaim(String taskId, String owner, ExecutionClaim.Mode mode,
+            Duration leaseDuration, @Nullable MainEventBusProcessor publicationTarget,
+            @Nullable Object liveRevocationIdentity,
+            @Nullable Supplier<Runnable> liveRevoker) {
+        validateClaimRequest(taskId, owner, mode, leaseDuration);
+        if (!liveCohortEnabled) {
+            return Optional.empty();
+        }
+        if (mode == ExecutionClaim.Mode.RECOVERY) {
+            throw new IllegalArgumentException("recovery claims must be created by fencing an expired claim");
+        }
+        synchronized (taskExclusion(taskId)) {
+            ClaimRecord current = executionClaims.get(taskId);
+            Instant now = clock.instant();
+            if (current != null) {
+                return Optional.empty();
+            }
+            long epoch = claimEpochs.compute(taskId, (ignored, previous) -> {
+                long next = previous == null ? 1 : Math.addExact(previous, 1);
+                return next;
+            });
+            ExecutionClaim acquired = new ExecutionClaim(taskId, owner, mode, epoch, now.plus(leaseDuration));
+            executionClaims.put(taskId, new ClaimRecord(acquired, publicationTarget, liveRevocationIdentity,
+                    liveRevoker, false, false));
+            return Optional.of(acquired);
+        }
+    }
+
+    @Override
+    public Optional<ExecutionClaim> renewExecutionClaim(ExecutionClaim claim, Duration leaseDuration) {
+        validateClaimRequest(claim.taskId(), claim.owner(), claim.mode(), leaseDuration);
+        synchronized (taskExclusion(claim.taskId())) {
+            ClaimRecord current = currentClaimRecord(claim);
+            if (current == null || !claim.expiresAt().isAfter(clock.instant())) {
+                return Optional.empty();
+            }
+            if (claim.mode() == ExecutionClaim.Mode.RECOVERY && current.recoveryInFlight()) {
+                return Optional.empty();
+            }
+            ExecutionClaim renewed = new ExecutionClaim(claim.taskId(), claim.owner(), claim.mode(), claim.epoch(),
+                    clock.instant().plus(leaseDuration));
+            executionClaims.put(claim.taskId(), new ClaimRecord(renewed, current.publicationTarget(),
+                    current.liveRevocationIdentity(), current.liveRevoker(), current.workerStarted(),
+                    current.recoveryInFlight(), current.settlementPending(), current.settlementSource()));
+            return Optional.of(renewed);
+        }
+    }
+
+    @Override
+    public boolean compareAndReleaseExecutionClaim(ExecutionClaim claim) {
+        synchronized (taskExclusion(claim.taskId())) {
+            ClaimRecord current = currentClaimRecord(claim);
+            if (current == null || current.recoveryInFlight()) {
+                return false;
+            }
+            return executionClaims.remove(claim.taskId(), current);
+        }
+    }
+
+    @Override
+    public Optional<ExecutionClaim> fenceExecutionClaim(ExecutionClaim claim, String recoveryOwner,
+            Duration recoveryDuration) {
+        validateClaimRequest(claim.taskId(), recoveryOwner, ExecutionClaim.Mode.RECOVERY, recoveryDuration);
+        if (!liveCohortEnabled) {
+            return Optional.empty();
+        }
+        Runnable deferredRevocation = null;
+        ExecutionClaim recovery;
+        synchronized (taskExclusion(claim.taskId())) {
+            ClaimRecord previous = currentClaimRecord(claim);
+            if (previous == null) {
+                return Optional.empty();
+            }
+            if (previous.settlementPending()) {
+                return Optional.empty();
+            }
+            if (previous.claim().mode() == ExecutionClaim.Mode.RECOVERY) {
+                if (previous.claim().expiresAt().isAfter(clock.instant()) || previous.recoveryInFlight()) {
+                    return Optional.empty();
+                }
+            }
+            long epoch = claimEpochs.compute(claim.taskId(), (ignored, priorEpoch) ->
+                    Math.addExact(Math.max(priorEpoch == null ? 0 : priorEpoch, claim.epoch()), 1));
+            recovery = new ExecutionClaim(claim.taskId(), recoveryOwner, ExecutionClaim.Mode.RECOVERY,
+                    epoch, clock.instant().plus(recoveryDuration));
+            executionClaims.put(claim.taskId(), new ClaimRecord(recovery, previous.publicationTarget(),
+                    previous.liveRevocationIdentity(), previous.liveRevoker(), previous.workerStarted(), false));
+            if (previous.claim().mode() == ExecutionClaim.Mode.LIVE && previous.liveRevoker() != null) {
+                try {
+                    deferredRevocation = previous.liveRevoker().get();
+                } catch (RuntimeException ignored) {
+                    // The store fence is authoritative; later lease operations will observe the replacement token.
+                }
+            }
+        }
+        if (deferredRevocation != null) {
+            deferredRevocation.run();
+        }
+        return Optional.of(recovery);
+    }
+
+    @Override
+    public boolean validateExecutionClaim(ExecutionClaim claim) {
+        synchronized (taskExclusion(claim.taskId())) {
+            return isExactCurrentClaim(claim) && claim.expiresAt().isAfter(clock.instant());
+        }
+    }
+
+    @Override
+    public boolean hasActiveExecutionClaim(String taskId) {
+        synchronized (taskExclusion(taskId)) {
+            ClaimRecord record = executionClaims.get(taskId);
+            return record != null && record.claim().expiresAt().isAfter(clock.instant());
+        }
+    }
+
+    @Override
+    public List<ExecutionClaim> expiredExecutionClaims(int limit) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        if (!liveCohortEnabled) {
+            return List.of();
+        }
+        Instant now = clock.instant();
+        return executionClaims.values().stream().map(ClaimRecord::claim)
+                .filter(claim -> !claim.expiresAt().isAfter(now))
+                .filter(claim -> {
+                    ClaimRecord current = executionClaims.get(claim.taskId());
+                    return current != null && !current.settlementPending();
+                })
+                .sorted(Comparator.comparing(ExecutionClaim::expiresAt))
+                .limit(limit)
+                .toList();
+    }
+
+    @Override
+    public CommittedMutation mutateWithExecutionClaim(String taskId, ExecutionClaim claim, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback) {
+        TaskMutationOutcomeUnknownException unknownOutcome = null;
+        Runnable deferredRevocation = null;
+        synchronized (taskExclusion(taskId)) {
+            ClaimRecord current = currentClaimRecord(claim);
+            if (!taskId.equals(claim.taskId()) || current == null || !isClaimUsable(current, claim)) {
+                throw new TaskMutationNotCommittedException(taskId, "execution claim is stale or expired");
+            }
+            try {
+                return mutate(taskId, mutation, slotCallback);
+            } catch (TaskMutationOutcomeUnknownException uncertain) {
+                deferredRevocation = quarantineUnknownClaim(claim, current);
+                unknownOutcome = uncertain;
+            }
+        }
+        Object exclusion = taskExclusion(taskId);
+        if (deferredRevocation != null && Thread.holdsLock(exclusion)) {
+            deferredClaimRevocations.put(taskId, deferredRevocation);
+        } else if (deferredRevocation != null) {
+            runDeferredClaimRevocation(taskId, deferredRevocation);
+        }
+        throw java.util.Objects.requireNonNull(unknownOutcome);
+    }
+
+    /** Replaces an uncertain owner under the failed write's exclusion and returns out-of-lock revocation work. */
+    private @Nullable Runnable quarantineUnknownClaim(ExecutionClaim claim, ClaimRecord current) {
+        if (claim.mode() == ExecutionClaim.Mode.RECOVERY && current.recoveryInFlight()) {
+            return null;
+        }
+        long recoveryEpoch;
+        try {
+            recoveryEpoch = claimEpochs.compute(claim.taskId(), (ignored, previous) ->
+                    Math.addExact(Math.max(previous == null ? 0 : previous, claim.epoch()), 1));
+        } catch (ArithmeticException exhausted) {
+            // Keep the task fail-closed even when no further generation can be allocated.
+            recoveryEpoch = claim.epoch();
+        }
+        ExecutionClaim recovery = new ExecutionClaim(claim.taskId(), "recovery-unknown-" + claim.owner(),
+                ExecutionClaim.Mode.RECOVERY, recoveryEpoch, clock.instant().plus(java.time.Duration.ofMinutes(1)));
+        executionClaims.put(claim.taskId(), new ClaimRecord(recovery, current.publicationTarget(),
+                current.liveRevocationIdentity(), current.liveRevoker(), current.workerStarted(), false, true, claim));
+        if (claim.mode() == ExecutionClaim.Mode.LIVE && current.liveRevoker() != null) {
+            try {
+                return current.liveRevoker().get();
+            } catch (RuntimeException ignored) {
+                // The exact LIVE token is fenced; a failed local revoker cannot restore its authority.
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public @Nullable ExecutionClaim settleUnknownExecutionClaim(ExecutionClaim failedClaim) {
+        synchronized (taskExclusion(failedClaim.taskId())) {
+            ClaimRecord current = executionClaims.get(failedClaim.taskId());
+            if (current == null || !current.settlementPending() || !failedClaim.equals(current.settlementSource())) {
+                return null;
+            }
+            executionClaims.put(failedClaim.taskId(), new ClaimRecord(current.claim(), current.publicationTarget(),
+                    current.liveRevocationIdentity(), current.liveRevoker(), current.workerStarted(),
+                    current.recoveryInFlight()));
+            return current.claim();
+        }
+    }
+
+    @Override
+    public CommittedMutation mutateWithoutExecutionClaim(String taskId, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback) {
+        synchronized (taskExclusion(taskId)) {
+            ClaimRecord record = executionClaims.get(taskId);
+            ExecutionClaim current = record == null ? null : record.claim();
+            if (liveCohortEnabled && current != null && current.mode() == ExecutionClaim.Mode.LIVE) {
+                throw new ExecutionClaimConflictException(taskId);
+            }
+            return mutate(taskId, mutation, slotCallback);
+        }
+    }
+
+    @Override
+    public @Nullable ExecutionClaim currentExecutionClaim(String taskId) {
+        synchronized (taskExclusion(taskId)) {
+            ClaimRecord record = executionClaims.get(taskId);
+            return record == null ? null : record.claim();
+        }
+    }
+
+    @Override
+    public @Nullable TaskSnapshot readWithExecutionClaim(String taskId, ExecutionClaim claim) {
+        synchronized (taskExclusion(taskId)) {
+            ClaimRecord current = currentClaimRecord(claim);
+            if (!taskId.equals(claim.taskId()) || current == null || !isClaimUsable(current, claim)) {
+                return null;
+            }
+            StoredTask stored = tasks.get(taskId);
+            return stored == null ? null : baseline(stored).snapshot();
+        }
+    }
+
+    @Override
+    public <T> Optional<T> underExecutionClaim(ExecutionClaim claim, Supplier<T> action) {
+        Object exclusion = taskExclusion(claim.taskId());
+        Optional<T> result = Optional.empty();
+        RuntimeException runtimeFailure = null;
+        Error errorFailure = null;
+        synchronized (exclusion) {
+            ClaimRecord current = currentClaimRecord(claim);
+            if (current != null && isClaimUsable(current, claim)) {
+                try {
+                    result = Optional.ofNullable(action.get());
+                } catch (RuntimeException failure) {
+                    runtimeFailure = failure;
+                } catch (Error failure) {
+                    errorFailure = failure;
+                }
+            }
+        }
+        if (!Thread.holdsLock(exclusion)) {
+            Runnable revocation = deferredClaimRevocations.remove(claim.taskId());
+            if (revocation != null) {
+                runDeferredClaimRevocation(claim.taskId(), revocation);
+            }
+        }
+        if (runtimeFailure != null) {
+            throw runtimeFailure;
+        }
+        if (errorFailure != null) {
+            throw errorFailure;
+        }
+        return result;
+    }
+
+    private static void runDeferredClaimRevocation(String taskId, Runnable revocation) {
+        try {
+            revocation.run();
+        } catch (RuntimeException ignored) {
+            // The replacement authority token is already installed; keep the storage outcome primary.
+        }
+    }
+
+    @Override
+    public boolean startExecutionClaim(ExecutionClaim claim) {
+        return startExecutionClaim(claim, () -> true);
+    }
+
+    @Override
+    public boolean startExecutionClaim(ExecutionClaim claim, Supplier<Boolean> transition) {
+        synchronized (taskExclusion(claim.taskId())) {
+            ClaimRecord current = currentClaimRecord(claim);
+            if (current == null || current.workerStarted() || !claim.expiresAt().isAfter(clock.instant())) {
+                return false;
+            }
+            if (!transition.get()) {
+                return false;
+            }
+            executionClaims.put(claim.taskId(), new ClaimRecord(claim, current.publicationTarget(),
+                    current.liveRevocationIdentity(), current.liveRevoker(), true, current.recoveryInFlight(),
+                    current.settlementPending(), current.settlementSource()));
+            return true;
+        }
+    }
+
+    @Override
+    public void finishExecutionRecovery(ExecutionClaim claim, boolean failedClosed) {
+        synchronized (taskExclusion(claim.taskId())) {
+            ClaimRecord current = currentClaimRecord(claim);
+            if (current != null && claim.mode() == ExecutionClaim.Mode.RECOVERY && current.recoveryInFlight()) {
+                ExecutionClaim settled = failedClosed
+                        ? new ExecutionClaim(claim.taskId(), claim.owner(), claim.mode(), claim.epoch(), clock.instant())
+                        : claim;
+                executionClaims.put(claim.taskId(), new ClaimRecord(settled, current.publicationTarget(),
+                        current.liveRevocationIdentity(), current.liveRevoker(), current.workerStarted(), false,
+                        current.settlementPending(), current.settlementSource()));
+            }
+        }
+    }
+
+    @Override
+    public boolean beginExecutionRecovery(ExecutionClaim claim) {
+        synchronized (taskExclusion(claim.taskId())) {
+            ClaimRecord current = currentClaimRecord(claim);
+            if (current == null || claim.mode() != ExecutionClaim.Mode.RECOVERY || current.recoveryInFlight()
+                    || current.settlementPending() || !claim.expiresAt().isAfter(clock.instant())) {
+                return false;
+            }
+            executionClaims.put(claim.taskId(), new ClaimRecord(claim, current.publicationTarget(),
+                    current.liveRevocationIdentity(), current.liveRevoker(), current.workerStarted(), true,
+                    current.settlementPending(), current.settlementSource()));
+            return true;
+        }
+    }
+
+    @Override
+    public @Nullable MainEventBusProcessor recoveryPublicationTarget(ExecutionClaim claim) {
+        synchronized (taskExclusion(claim.taskId())) {
+            ClaimRecord current = currentClaimRecord(claim);
+            return current == null ? null : current.publicationTarget();
+        }
+    }
+
+    private boolean isExactCurrentClaim(ExecutionClaim claim) {
+        return currentClaimRecord(claim) != null;
+    }
+
+    private @Nullable ClaimRecord currentClaimRecord(ExecutionClaim claim) {
+        ClaimRecord record = executionClaims.get(claim.taskId());
+        return record != null && claim.equals(record.claim()) ? record : null;
+    }
+
+    private boolean isClaimUsable(ClaimRecord record, ExecutionClaim claim) {
+        return claim.equals(record.claim()) && (claim.expiresAt().isAfter(clock.instant())
+                || claim.mode() == ExecutionClaim.Mode.RECOVERY && record.recoveryInFlight());
+    }
+
+    private Object taskExclusion(String taskId) {
+        return taskExclusions.computeIfAbsent(taskId, ignored -> new Object());
+    }
+
+    private static void validateClaimRequest(String taskId, String owner, ExecutionClaim.Mode mode,
+            Duration leaseDuration) {
+        Assert.checkNotNullParam("taskId", taskId);
+        Assert.checkNotNullParam("owner", owner);
+        Assert.checkNotNullParam("mode", mode);
+        Assert.checkNotNullParam("leaseDuration", leaseDuration);
+        if (leaseDuration.isZero() || leaseDuration.isNegative()) {
+            throw new IllegalArgumentException("leaseDuration must be positive");
+        }
+    }
+
+    private static boolean parseLiveCohortEnabled(String value) {
+        if ("true".equalsIgnoreCase(value)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(value)) {
+            return false;
+        }
+        throw new IllegalArgumentException(LIVE_COHORT_ENABLED + " must be true or false");
     }
 
     @Override

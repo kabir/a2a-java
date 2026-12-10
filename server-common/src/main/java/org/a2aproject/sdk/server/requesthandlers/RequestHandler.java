@@ -19,12 +19,20 @@ import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskIdParams;
-import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskQueryParams;
+import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.jspecify.annotations.Nullable;
 
 public interface RequestHandler {
+    /**
+     * Opens a local live exchange. Existing handler implementations remain compatible and reject this companion
+     * until they explicitly support live exchanges.
+     */
+    default LiveRequestExchange onOpenLiveExchange(ServerCallContext context) throws A2AError {
+        throw new UnsupportedOperationError();
+    }
+
     Task onGetTask(
             TaskQueryParams params,
             ServerCallContext context) throws A2AError;

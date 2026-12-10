@@ -44,6 +44,7 @@ import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
 import org.a2aproject.sdk.server.auth.TaskOperation;
 import org.a2aproject.sdk.server.auth.User;
 import org.a2aproject.sdk.server.requesthandlers.DefaultRequestHandler;
+import org.a2aproject.sdk.server.requesthandlers.LiveOpenParams;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
 import org.a2aproject.sdk.server.tasks.AgentEmitter;
 import org.a2aproject.sdk.server.tasks.CommittedMutation;
@@ -215,6 +216,50 @@ class ObserveTaskReplayTest {
             Collector observer = rig.observe(5L, "1.1");
 
             assertEquals(List.of(6L, 7L), observer.takeGenerations(2), "strictly after the cursor");
+        }
+    }
+
+    @Test
+    void liveExchangeRetainedCursorUsesTheCoordinatedReplayAttachment() throws Exception {
+        try (Rig rig = new Rig()) {
+            rig.save(4, TASK_STATE_WORKING);
+            rig.commitAndPublish(TASK_STATE_INPUT_REQUIRED, false);          // 5
+            rig.commitAndPublish(TASK_STATE_WORKING, false);                 // 6
+            ServerCallContext context = rig.context("1.1");
+
+            try (var exchange = rig.handler.onOpenLiveExchange(context)) {
+                var result = exchange.open(LiveOpenParams.subscribe(new ObserveTaskParams(TASK_ID, 4L, null)));
+                Collector observer = rig.collect(exchange.observation(), context);
+                rig.commitAndPublish(TASK_STATE_INPUT_REQUIRED, false);      // 7
+
+                assertEquals(TASK_ID, result.taskId());
+                assertNull(result.baseline(), "a retained cursor already has the prior task state");
+                assertEquals(6, result.generation());
+                assertEquals(List.of(5L, 6L, 7L), observer.takeGenerations(3));
+                assertTrue(observer.events.stream().noneMatch(event -> event instanceof Task));
+            }
+        }
+    }
+
+    @Test
+    void liveExchangeUnavailableCursorFallsBackToTheSnapshotThenLaterEvents() throws Exception {
+        try (Rig rig = new Rig()) {
+            rig.save(4, TASK_STATE_WORKING);
+            rig.commitAndPublish(TASK_STATE_INPUT_REQUIRED, false);          // 5
+            rig.commitAndPublish(TASK_STATE_WORKING, false);                 // 6
+            rig.clock.addAndGet(Duration.ofMinutes(10).toNanos());
+            ServerCallContext context = rig.context("1.1");
+
+            try (var exchange = rig.handler.onOpenLiveExchange(context)) {
+                var result = exchange.open(LiveOpenParams.subscribe(new ObserveTaskParams(TASK_ID, 4L, null)));
+                Collector observer = rig.collect(exchange.observation(), context);
+                rig.commitAndPublish(TASK_STATE_INPUT_REQUIRED, false);      // 7
+
+                assertEquals(6, result.generation());
+                assertEquals(6, result.baseline().generation());
+                assertEquals(List.of(6L, 7L), observer.takeGenerations(2));
+                assertInstanceOf(Task.class, observer.events.get(0));
+            }
         }
     }
 

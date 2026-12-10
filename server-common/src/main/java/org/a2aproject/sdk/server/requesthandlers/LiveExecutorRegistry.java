@@ -11,15 +11,20 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import com.google.gson.Gson;
 
 import org.a2aproject.sdk.server.agentexecution.LiveAgentExecutor;
 import org.a2aproject.sdk.server.agentexecution.LiveInputSession;
 import org.a2aproject.sdk.server.agentexecution.RequestContext;
+import org.a2aproject.sdk.server.events.MainEventBusProcessor;
 import org.a2aproject.sdk.server.tasks.LiveInput;
+import org.a2aproject.sdk.server.tasks.ExecutionClaim;
+import org.a2aproject.sdk.server.tasks.ExecutionClaimAuthority;
 import org.a2aproject.sdk.server.tasks.PendingTaskInput;
 import org.jspecify.annotations.Nullable;
 
@@ -33,8 +38,27 @@ final class LiveExecutorRegistry implements AutoCloseable {
     private final Consumer<Runnable> completionDispatcher;
     private boolean closed;
 
+    private static final Authority UNSUPPORTED_AUTHORITY = new Authority() {
+        @Override
+        public boolean reserve(String taskId, Object leaseIdentity) {
+            return false;
+        }
+
+        @Override
+        public void release(String taskId, Object leaseIdentity) {
+        }
+    };
+
     LiveExecutorRegistry() {
-        this(new LocalAuthority());
+        this(UNSUPPORTED_AUTHORITY);
+    }
+
+    static Authority authorityFor(ExecutionClaimAuthority authority, MainEventBusProcessor processor) {
+        return new StoreAuthority(authority, processor);
+    }
+
+    static Authority authorityFor(ExecutionClaimAuthority authority) {
+        return new StoreAuthority(authority, null);
     }
 
     LiveExecutorRegistry(Authority authority) {
@@ -68,7 +92,7 @@ final class LiveExecutorRegistry implements AutoCloseable {
 
         boolean reserved;
         try {
-            reserved = authority.reserve(taskId, entry.lease);
+            reserved = authority.reserve(taskId, entry.lease, () -> revokeForRecovery(entry.lease));
         } catch (RuntimeException failure) {
             dispatch(entry.mailbox.forceClose());
             removeEntry(entry);
@@ -106,6 +130,54 @@ final class LiveExecutorRegistry implements AutoCloseable {
         return reserveInput(lease, input, commandId, false);
     }
 
+    @Nullable ExecutionClaim executionClaim(Lease lease) {
+        return authority.claimFor(lease.taskId, lease);
+    }
+
+    boolean isReadyOwner(String taskId) {
+        return readyOwner(taskId) != null;
+    }
+
+    @Nullable Lease readyOwner(String taskId) {
+        Lease lease;
+        synchronized (lifecycleLock) {
+            Entry entry = entries.get(taskId);
+            if (entry == null) {
+                return null;
+            }
+            lease = entry.lease;
+        }
+        return authority.withLease(taskId, lease, () -> {
+            synchronized (lifecycleLock) {
+                Entry entry = findActive(lease);
+                return entry != null && entry.lease.session.isAccepting() ? lease : null;
+            }
+        }).orElse(null);
+    }
+
+    private void authorityLost(Lease lease) {
+        if (authority.isExpiredCurrent(lease.taskId, lease)) {
+            expireLease(lease);
+        } else {
+            // A completed fence can discard unread delivery because the replacement claim is
+            // already authoritative. A started worker retains cleanup ownership until exit.
+            closeLease(lease, false);
+        }
+    }
+
+    private void expireLease(Lease lease) {
+        List<Runnable> completions = List.of();
+        synchronized (lifecycleLock) {
+            Entry entry = entries.get(lease.taskId);
+            if (entry != null && entry.lease == lease && entry.state != State.CLOSING) {
+                entry.state = State.EXPIRED;
+                entry.expired = true;
+                completions = entry.mailbox.pauseDelivery();
+            }
+        }
+        dispatch(completions);
+    }
+
     @Nullable InputReservation tryReserveOpeningInput(Lease lease, PendingTaskInput input, String commandId) {
         return reserveInput(lease, input, commandId, true);
     }
@@ -114,35 +186,37 @@ final class LiveExecutorRegistry implements AutoCloseable {
             boolean opening) {
         Objects.requireNonNull(input);
         Objects.requireNonNull(commandId);
-        synchronized (lifecycleLock) {
-            Entry entry = findActive(lease);
-            if (entry == null || !admissionMatches(lease, input) || commandId.isBlank()) {
-                return null;
-            }
-            if (opening) {
-                if (entry.submitted || entry.lease.openingReservationUsed || entry.lease.openingCommandId != null) {
+        return authority.withLease(lease.taskId, lease, () -> {
+            synchronized (lifecycleLock) {
+                Entry entry = findActive(lease);
+                if (entry == null || !admissionMatches(lease, input) || commandId.isBlank()) {
                     return null;
                 }
-                entry.lease.openingReservationUsed = true;
-                entry.lease.openingCommandId = commandId;
-            } else {
-                if (entry.lease.openingCommandId != null && entry.lease.openingCommandId.equals(commandId)) {
-                    return null;
-                }
-                if (!entry.mailbox.isReadyAndAccepting()) {
-                    return null;
-                }
-            }
-            Mailbox.Slot slot = entry.mailbox.reserve(input, commandId, opening);
-            if (slot == null) {
                 if (opening) {
-                    entry.lease.openingReservationUsed = false;
-                    entry.lease.openingCommandId = null;
+                    if (entry.submitted || entry.lease.openingReservationUsed || entry.lease.openingCommandId != null) {
+                        return null;
+                    }
+                    entry.lease.openingReservationUsed = true;
+                    entry.lease.openingCommandId = commandId;
+                } else {
+                    if (entry.lease.openingCommandId != null && entry.lease.openingCommandId.equals(commandId)) {
+                        return null;
+                    }
+                    if (!entry.mailbox.isReadyAndAccepting()) {
+                        return null;
+                    }
                 }
-                return null;
+                Mailbox.Slot slot = entry.mailbox.reserve(input, commandId, opening);
+                if (slot == null) {
+                    if (opening) {
+                        entry.lease.openingReservationUsed = false;
+                        entry.lease.openingCommandId = null;
+                    }
+                    return null;
+                }
+                return new InputReservation(this, entry, slot);
             }
-            return new InputReservation(this, entry, slot);
-        }
+        }).orElse(null);
     }
 
     private boolean admissionMatches(Lease lease, PendingTaskInput input) {
@@ -152,75 +226,96 @@ final class LiveExecutorRegistry implements AutoCloseable {
                 && Objects.equals(lease.baseContext.getTenant(), admission.tenant());
     }
 
-    private boolean commit(InputReservation reservation, LiveInput.BatchRange range) {
-        List<Runnable> completions = List.of();
-        boolean committed;
-        synchronized (lifecycleLock) {
-            Entry entry = reservation.entry;
-            committed = entries.get(entry.lease.taskId) == entry && entry.state == State.ACTIVE
-                    && reservation.slot.state == Mailbox.SlotState.RESERVED;
-            if (committed) {
-                LiveInput input = new LiveInput(Objects.requireNonNull(reservation.slot.input),
-                        Objects.requireNonNull(reservation.slot.commandId), range);
-                completions = entry.mailbox.commit(reservation.slot, input);
-                if (reservation.slot.opening) {
-                    entry.lease.openingInput = input;
-                    entry.lease.executionContext = entry.lease.baseContext.withOpeningLiveInput(input);
-                    entry.lease.openingSlot = reservation.slot;
-                    reservation.slot.clearPayload();
+    private InputHandoff commitDeferred(InputReservation reservation, @Nullable PendingTaskInput committedInput,
+            LiveInput.BatchRange range) {
+        List<Runnable> completions = new ArrayList<>();
+        Optional<Boolean> result = authority.withLease(reservation.entry.lease.taskId, reservation.entry.lease, () -> {
+            synchronized (lifecycleLock) {
+                Entry entry = reservation.entry;
+                boolean accepted = entries.get(entry.lease.taskId) == entry && entry.state == State.ACTIVE
+                        && reservation.slot.state == Mailbox.SlotState.RESERVED;
+                if (accepted) {
+                    PendingTaskInput delivered = committedInput != null
+                            ? committedInput : Objects.requireNonNull(reservation.slot.input);
+                    LiveInput input = new LiveInput(delivered,
+                            Objects.requireNonNull(reservation.slot.commandId), range);
+                    completions.addAll(entry.mailbox.commit(reservation.slot, input));
+                    if (reservation.slot.opening) {
+                        entry.lease.openingInput = input;
+                        entry.lease.executionContext = entry.lease.baseContext.withOpeningLiveInput(input);
+                        entry.lease.openingSlot = reservation.slot;
+                        reservation.slot.clearPayload();
+                    }
                 }
+                return accepted;
             }
-        }
-        dispatch(completions);
-        return committed;
+        });
+        boolean committed = result.orElse(false);
+        return new InputHandoff(committed, () -> dispatch(completions));
+    }
+
+    private boolean commit(InputReservation reservation, LiveInput.BatchRange range) {
+        InputHandoff handoff = commitDeferred(reservation, null, range);
+        handoff.dispatch().run();
+        return handoff.committed();
     }
 
     private void release(InputReservation reservation) {
-        List<Runnable> completions = List.of();
-        synchronized (lifecycleLock) {
-            if (reservation.slot.state == Mailbox.SlotState.RESERVED) {
-                completions = reservation.entry.mailbox.release(reservation.slot);
+        List<Runnable> completions = new ArrayList<>();
+        authority.withLease(reservation.entry.lease.taskId, reservation.entry.lease, () -> {
+            synchronized (lifecycleLock) {
+                if (reservation.slot.state == Mailbox.SlotState.RESERVED) {
+                    completions.addAll(reservation.entry.mailbox.release(reservation.slot));
+                }
+                if (reservation.slot.opening) {
+                    Lease lease = reservation.entry.lease;
+                    lease.openingReservationUsed = true;
+                }
             }
-            if (reservation.slot.opening) {
-                Lease lease = reservation.entry.lease;
-                lease.openingReservationUsed = true;
-            }
-        }
+            return true;
+        });
         dispatch(completions);
     }
 
     Submission claimSubmission(Lease lease) {
-        List<Runnable> completions = List.of();
-        Submission submission;
-        synchronized (lifecycleLock) {
-            Entry entry = findActive(lease);
-            if (entry == null || entry.submitted) {
-                throw new IllegalStateException("live executor lease is unavailable or already submitted");
+        List<Runnable> completions = new ArrayList<>();
+        Optional<Submission> result = authority.withLease(lease.taskId, lease, () -> {
+            synchronized (lifecycleLock) {
+                Entry entry = findActive(lease);
+                if (entry == null || entry.submitted) {
+                    throw new IllegalStateException("live executor lease is unavailable or already submitted");
+                }
+                if (lease.openingInput == null) {
+                    throw new IllegalStateException("new-task live submission requires committed opening input");
+                }
+                entry.submitted = true;
+                Mailbox.Slot openingSlot = lease.openingSlot;
+                if (lease.openingInput != null && openingSlot != null) {
+                    completions.addAll(entry.mailbox.releaseOpeningCharge(openingSlot));
+                    lease.openingSlot = null;
+                }
+                return new Submission(lease, lease.executor, lease.executionContext, lease.session);
             }
-            if (lease.openingInput == null) {
-                throw new IllegalStateException("new-task live submission requires committed opening input");
-            }
-            entry.submitted = true;
-            Mailbox.Slot openingSlot = lease.openingSlot;
-            if (lease.openingInput != null && openingSlot != null) {
-                completions = entry.mailbox.releaseOpeningCharge(openingSlot);
-                lease.openingSlot = null;
-            }
-            submission = new Submission(lease, lease.executor, lease.executionContext, lease.session);
-        }
+        });
         dispatch(completions);
-        return submission;
+        return result.orElseThrow(() -> new IllegalStateException("live executor claim was fenced"));
     }
 
     boolean startExecution(Lease lease) {
-        synchronized (lifecycleLock) {
-            Entry entry = findActive(lease);
-            if (entry == null || !entry.submitted || entry.started) {
-                return false;
+        boolean started = authority.start(lease.taskId, lease, () -> {
+            synchronized (lifecycleLock) {
+                Entry entry = findActive(lease);
+                if (entry == null || !entry.submitted || entry.started) {
+                    return false;
+                }
+                entry.started = true;
+                return true;
             }
-            entry.started = true;
-            return true;
+        });
+        if (!started) {
+            authorityLost(lease);
         }
+        return started;
     }
 
     void executorExited(Lease lease) {
@@ -238,32 +333,56 @@ final class LiveExecutorRegistry implements AutoCloseable {
     /** Publishes the handler's tracking entry while the exact submitted lease is still active. */
     boolean installTracking(Lease lease, ConcurrentMap<String, CompletableFuture<Void>> tracking,
             CompletableFuture<Void> trackingFuture) {
-        synchronized (lifecycleLock) {
-            Entry entry = findActive(lease);
-            if (entry == null || !entry.submitted) {
-                return false;
+        return authority.withLease(lease.taskId, lease, () -> {
+            synchronized (lifecycleLock) {
+                Entry entry = findActive(lease);
+                if (entry == null || !entry.submitted) {
+                    return false;
+                }
+                tracking.put(lease.taskId, trackingFuture);
+                return true;
             }
-            tracking.put(lease.taskId, trackingFuture);
-            return true;
-        }
+        }).orElse(false);
     }
 
     private void closeLease(Lease lease, boolean workerExited) {
         Entry entry;
         boolean releaseAuthority;
         boolean removeEntry;
+        boolean preserveExpiredMailbox;
         List<Runnable> completions;
         synchronized (lifecycleLock) {
             entry = entries.get(lease.taskId);
             if (entry == null || entry.lease != lease || (entry.state == State.CLOSING && !workerExited)) {
                 return;
             }
-            entry.state = State.CLOSING;
-            completions = entry.mailbox.forceClose();
-            removeEntry = workerExited || !entry.started;
-            releaseAuthority = removeEntry && entry.authorityOwned;
-            if (removeEntry) {
-                entry.authorityOwned = false;
+            boolean alreadyFenced = entry.state == State.CLOSING && !entry.authorityOwned;
+            if (alreadyFenced && workerExited) {
+                // Recovery already revoked this exact lease and closed its mailbox. Its started
+                // worker still owns registry teardown, but must not restore the entry to EXPIRED.
+                entry.workerExited = true;
+                completions = List.of();
+                removeEntry = true;
+                releaseAuthority = false;
+                preserveExpiredMailbox = false;
+            } else if (entry.expired && workerExited) {
+                // Keep the exact expired claim and its accepted unread inputs for the scanner's
+                // subsequent store fence. The revoker clears the mailbox after that fence.
+                entry.workerExited = true;
+                entry.state = State.EXPIRED;
+                completions = List.of();
+                removeEntry = false;
+                releaseAuthority = false;
+                preserveExpiredMailbox = true;
+            } else {
+                entry.state = State.CLOSING;
+                completions = entry.mailbox.forceClose();
+                removeEntry = workerExited || !entry.started;
+                releaseAuthority = removeEntry && entry.authorityOwned && !entry.expired;
+                if (removeEntry) {
+                    entry.authorityOwned = false;
+                }
+                preserveExpiredMailbox = false;
             }
         }
         dispatch(completions);
@@ -276,6 +395,29 @@ final class LiveExecutorRegistry implements AutoCloseable {
         } else if (removeEntry) {
             removeEntry(entry);
         }
+    }
+
+    /** Called under task authority exclusion; it fences lifecycle/mailbox state and defers completions. */
+    private Runnable revokeForRecovery(Lease lease) {
+        Entry entry;
+        List<Runnable> completions;
+        boolean remove;
+        synchronized (lifecycleLock) {
+            entry = entries.get(lease.taskId);
+            if (entry == null || entry.lease != lease) {
+                return () -> { };
+            }
+            entry.state = State.CLOSING;
+            entry.authorityOwned = false;
+            completions = entry.mailbox.forceClose();
+            remove = !entry.started || entry.workerExited;
+        }
+        return () -> {
+            dispatch(completions);
+            if (remove) {
+                removeEntry(entry);
+            }
+        };
     }
 
     @Override
@@ -338,31 +480,183 @@ final class LiveExecutorRegistry implements AutoCloseable {
     }
 
     private List<Runnable> markReady(Lease lease) {
-        List<Runnable> actions;
-        boolean active;
-        synchronized (lifecycleLock) {
-            active = findActive(lease) != null;
-            actions = active ? lease.mailbox.markReady() : lease.mailbox.forceClose();
-        }
+        List<Runnable> actions = new ArrayList<>();
+        boolean active = authority.withLease(lease.taskId, lease, () -> {
+            synchronized (lifecycleLock) {
+                if (findActive(lease) == null) {
+                    return false;
+                }
+                actions.addAll(lease.mailbox.markReady());
+                return true;
+            }
+        }).orElse(false);
         if (!active) {
-            actions.forEach(Runnable::run);
+            actions.addAll(lease.mailbox.forceClose());
+            dispatch(actions);
             throw new IllegalStateException("executor lease ended before readiness");
         }
         return actions;
     }
 
     private List<Runnable> stopAccepting(Lease lease) {
-        List<Runnable> actions;
-        synchronized (lifecycleLock) {
-            actions = lease.mailbox.stopAccepting();
-        }
+        List<Runnable> actions = new ArrayList<>();
+        authority.withLease(lease.taskId, lease, () -> {
+            synchronized (lifecycleLock) {
+                actions.addAll(lease.mailbox.stopAccepting());
+            }
+            return true;
+        });
         return actions;
+    }
+
+    private CompletionStage<Optional<LiveInput>> read(Lease lease) {
+        Optional<Mailbox.ReadOperation> requested = authority.withLease(lease.taskId, lease, () -> {
+            synchronized (lifecycleLock) {
+                Entry entry = entries.get(lease.taskId);
+                if (entry == null || entry.lease != lease
+                        || (entry.state != State.ACTIVE && entry.state != State.DRAINING)) {
+                    return null;
+                }
+                return entry.mailbox.readDeferred();
+            }
+        });
+        if (requested.isEmpty()) {
+            authorityLost(lease);
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+        Mailbox.ReadOperation operation = requested.get();
+        dispatch(operation.completions());
+        return operation.result().thenApply(input -> {
+            if (input.isEmpty()) {
+                return input;
+            }
+            Optional<Optional<LiveInput>> delivered = authority.withLease(lease.taskId, lease, () -> {
+                synchronized (lifecycleLock) {
+                    Entry entry = entries.get(lease.taskId);
+                    return entry != null && entry.lease == lease
+                            && (entry.state == State.ACTIVE || entry.state == State.DRAINING)
+                                    ? input : Optional.<LiveInput>empty();
+                }
+            });
+            if (delivered.isEmpty()) {
+                authorityLost(lease);
+                return Optional.empty();
+            }
+            return delivered.get();
+        });
     }
 
     interface Authority {
         boolean reserve(String taskId, Object leaseIdentity);
 
+        default boolean reserve(String taskId, Object leaseIdentity, Supplier<Runnable> revoker) {
+            return reserve(taskId, leaseIdentity);
+        }
+
         void release(String taskId, Object leaseIdentity);
+
+        default @Nullable ExecutionClaim claimFor(String taskId, Object leaseIdentity) {
+            return null;
+        }
+
+        default boolean validate(String taskId, Object leaseIdentity) {
+            return true;
+        }
+
+        default boolean isExpiredCurrent(String taskId, Object leaseIdentity) {
+            return false;
+        }
+
+        default <T> Optional<T> withLease(String taskId, Object leaseIdentity, Supplier<T> action) {
+            return validate(taskId, leaseIdentity) ? Optional.ofNullable(action.get()) : Optional.empty();
+        }
+
+        default boolean start(String taskId, Object leaseIdentity, Supplier<Boolean> transition) {
+            return withLease(taskId, leaseIdentity, transition).orElse(false);
+        }
+    }
+
+    private static final class StoreAuthority implements Authority {
+        private static final java.time.Duration CLAIM_DURATION = java.time.Duration.ofMinutes(10);
+        private final ExecutionClaimAuthority authority;
+        private final @Nullable MainEventBusProcessor processor;
+        private final Map<Object, ExecutionClaim> claims = new java.util.IdentityHashMap<>();
+
+        private StoreAuthority(ExecutionClaimAuthority authority,
+                @Nullable MainEventBusProcessor processor) {
+            this.authority = Objects.requireNonNull(authority);
+            this.processor = processor;
+        }
+
+        @Override
+        public boolean reserve(String taskId, Object leaseIdentity) {
+            ExecutionClaim claim = authority.acquireExecutionClaim(taskId, java.util.UUID.randomUUID().toString(),
+                    ExecutionClaim.Mode.LIVE, CLAIM_DURATION, processor, leaseIdentity, null).orElse(null);
+            if (claim == null) {
+                return false;
+            }
+            synchronized (claims) {
+                claims.put(leaseIdentity, claim);
+            }
+            return true;
+        }
+
+        @Override
+        public boolean reserve(String taskId, Object leaseIdentity, Supplier<Runnable> revoker) {
+            ExecutionClaim claim = authority.acquireExecutionClaim(taskId, java.util.UUID.randomUUID().toString(),
+                    ExecutionClaim.Mode.LIVE, CLAIM_DURATION, processor, leaseIdentity, revoker).orElse(null);
+            if (claim == null) {
+                return false;
+            }
+            synchronized (claims) {
+                claims.put(leaseIdentity, claim);
+            }
+            return true;
+        }
+
+        @Override
+        public void release(String taskId, Object leaseIdentity) {
+            ExecutionClaim claim;
+            synchronized (claims) {
+                claim = claims.remove(leaseIdentity);
+            }
+            if (claim != null && taskId.equals(claim.taskId())) {
+                authority.compareAndReleaseExecutionClaim(claim);
+            }
+        }
+
+        @Override
+        public @Nullable ExecutionClaim claimFor(String taskId, Object leaseIdentity) {
+            synchronized (claims) {
+                ExecutionClaim claim = claims.get(leaseIdentity);
+                return claim != null && taskId.equals(claim.taskId()) ? claim : null;
+            }
+        }
+
+        @Override
+        public boolean validate(String taskId, Object leaseIdentity) {
+            ExecutionClaim claim = claimFor(taskId, leaseIdentity);
+            return claim != null && authority.validateExecutionClaim(claim);
+        }
+
+        @Override
+        public boolean isExpiredCurrent(String taskId, Object leaseIdentity) {
+            ExecutionClaim claim = claimFor(taskId, leaseIdentity);
+            return claim != null && claim.equals(authority.currentExecutionClaim(taskId))
+                    && !authority.validateExecutionClaim(claim);
+        }
+
+        @Override
+        public <T> Optional<T> withLease(String taskId, Object leaseIdentity, Supplier<T> action) {
+            ExecutionClaim claim = claimFor(taskId, leaseIdentity);
+            return claim == null ? Optional.empty() : authority.underExecutionClaim(claim, action);
+        }
+
+        @Override
+        public boolean start(String taskId, Object leaseIdentity, Supplier<Boolean> transition) {
+            ExecutionClaim claim = claimFor(taskId, leaseIdentity);
+            return claim != null && authority.startExecutionClaim(claim, transition);
+        }
     }
 
     record Limits(int inputCount, long inputBytes) {
@@ -379,6 +673,7 @@ final class LiveExecutorRegistry implements AutoCloseable {
         private final RequestContext baseContext;
         private final Mailbox mailbox;
         private final Session session;
+        private final ReentrantLock acceptanceLock = new ReentrantLock();
         private volatile RequestContext executionContext;
         private volatile @Nullable LiveInput openingInput;
         private @Nullable String openingCommandId;
@@ -409,6 +704,10 @@ final class LiveExecutorRegistry implements AutoCloseable {
 
         LiveInputSession session() {
             return session;
+        }
+
+        ReentrantLock acceptanceLock() {
+            return acceptanceLock;
         }
 
         int reservedCount() {
@@ -446,15 +745,24 @@ final class LiveExecutorRegistry implements AutoCloseable {
             return registry.commit(this, Objects.requireNonNull(authoritativeRange));
         }
 
+        InputHandoff commitDeferred(PendingTaskInput committedInput, LiveInput.BatchRange authoritativeRange) {
+            return registry.commitDeferred(this, Objects.requireNonNull(committedInput),
+                    Objects.requireNonNull(authoritativeRange));
+        }
+
         void release() {
             registry.release(this);
         }
+    }
+
+    record InputHandoff(boolean committed, Runnable dispatch) {
     }
 
     private enum State {
         RESERVING,
         ACTIVE,
         DRAINING,
+        EXPIRED,
         CLOSING
     }
 
@@ -463,8 +771,10 @@ final class LiveExecutorRegistry implements AutoCloseable {
         private final Mailbox mailbox;
         private State state = State.RESERVING;
         private boolean authorityOwned;
+        private boolean expired;
         private boolean submitted;
         private boolean started;
+        private boolean workerExited;
 
         private Entry(Lease lease) {
             this.lease = lease;
@@ -492,7 +802,7 @@ final class LiveExecutorRegistry implements AutoCloseable {
 
         @Override
         public CompletionStage<Optional<LiveInput>> read() {
-            return mailbox.read();
+            return registry.read(lease);
         }
 
         @Override
@@ -529,6 +839,7 @@ final class LiveExecutorRegistry implements AutoCloseable {
         private boolean ready;
         private boolean accepting = true;
         private boolean ended;
+        private boolean deliveryPaused;
         private @Nullable ReadClaim readClaim;
         private @Nullable Slot openingSlot;
 
@@ -699,23 +1010,42 @@ final class LiveExecutorRegistry implements AutoCloseable {
             }
         }
 
-        private CompletionStage<Optional<LiveInput>> read() {
+        private List<Runnable> pauseDelivery() {
+            synchronized (lock) {
+                accepting = false;
+                deliveryPaused = true;
+                ReadClaim claim = readClaim;
+                if (claim == null || claim.assigned || claim.completion.isDone()) {
+                    return List.of();
+                }
+                claim.assigned = true;
+                return List.of(() -> claim.completion.complete(Optional.empty()));
+            }
+        }
+
+        private ReadOperation readDeferred() {
             ReadClaim claim;
             List<Runnable> actions;
             synchronized (lock) {
                 if (readClaim != null && !readClaim.completion.isDone()) {
-                    return CompletableFuture.failedFuture(new IllegalStateException("only one mailbox read may be outstanding"));
+                    return new ReadOperation(CompletableFuture.failedFuture(
+                            new IllegalStateException("only one mailbox read may be outstanding")), List.of());
                 }
                 claim = new ReadClaim();
                 readClaim = claim;
                 actions = drainLocked();
             }
-            actions.forEach(completionDispatcher);
-            return claim.observer();
+            return new ReadOperation(claim.observer(), actions);
+        }
+
+        private record ReadOperation(CompletionStage<Optional<LiveInput>> result, List<Runnable> completions) {
         }
 
         private List<Runnable> drainLocked() {
             List<Runnable> actions = new ArrayList<>();
+            if (deliveryPaused) {
+                return actions;
+            }
             compactReleasedHeadLocked();
             ReadClaim claim = readClaim;
             while (claim != null && !claim.assigned && !claim.completion.isDone()) {
@@ -826,21 +1156,4 @@ final class LiveExecutorRegistry implements AutoCloseable {
         }
     }
 
-    private static final class LocalAuthority implements Authority {
-        private final Map<String, Object> owners = new HashMap<>();
-
-        @Override
-        public synchronized boolean reserve(String taskId, Object leaseIdentity) {
-            if (owners.containsKey(taskId)) {
-                return false;
-            }
-            owners.put(taskId, leaseIdentity);
-            return true;
-        }
-
-        @Override
-        public synchronized void release(String taskId, Object leaseIdentity) {
-            owners.remove(taskId, leaseIdentity);
-        }
-    }
 }

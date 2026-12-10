@@ -13,6 +13,8 @@ import java.util.function.UnaryOperator;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.agentexecution.AgentExecutor;
 import org.a2aproject.sdk.server.auth.UnauthenticatedUser;
+import org.a2aproject.sdk.server.events.EventEnqueueHook;
+import org.a2aproject.sdk.server.events.EventQueue;
 import org.a2aproject.sdk.server.events.EventQueueUtil;
 import org.a2aproject.sdk.server.events.InMemoryQueueManager;
 import org.a2aproject.sdk.server.events.MainEventBus;
@@ -30,6 +32,7 @@ import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TextPart;
+import org.jspecify.annotations.Nullable;
 
 /** Shared fixture: real handler, in-memory atomic store, real bus processor, observable webhook seams. */
 final class OrdinaryInputTestSupport {
@@ -65,6 +68,16 @@ final class OrdinaryInputTestSupport {
 
     OrdinaryInputTestSupport(AgentExecutor executor, InMemoryPushNotificationConfigStore delegate,
             InMemoryTaskStore taskStore, ProcessorFactory processorFactory) {
+        this(executor, delegate, taskStore, processorFactory, null);
+    }
+
+    OrdinaryInputTestSupport(AgentExecutor executor, InMemoryPushNotificationConfigStore delegate,
+            InMemoryTaskStore taskStore, EventEnqueueHook queueHook) {
+        this(executor, delegate, taskStore, MainEventBusProcessor::new, queueHook);
+    }
+
+    private OrdinaryInputTestSupport(AgentExecutor executor, InMemoryPushNotificationConfigStore delegate,
+            InMemoryTaskStore taskStore, ProcessorFactory processorFactory, @Nullable EventEnqueueHook queueHook) {
         this.taskStore = taskStore;
         this.configStore = new PushNotificationConfigStore() {
             @Override
@@ -93,7 +106,9 @@ final class OrdinaryInputTestSupport {
             }
         };
         MainEventBus bus = new MainEventBus();
-        queues = new InMemoryQueueManager(taskStore, bus);
+        queues = queueHook == null ? new InMemoryQueueManager(taskStore, bus)
+                : new InMemoryQueueManager(taskId -> new EventQueue.EventQueueBuilder().mainEventBus(bus)
+                        .taskId(taskId).taskStateProvider(taskStore).hook(queueHook), taskStore, bus);
         PushNotificationSender sender = (event, snapshot) -> {
             pushed.add(event);
             return true;

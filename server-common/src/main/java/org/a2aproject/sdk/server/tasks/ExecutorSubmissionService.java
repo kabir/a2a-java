@@ -264,6 +264,22 @@ public final class ExecutorSubmissionService {
             return submission.proposal.baseSnapshot() == null;
         }
 
+        /** Exact execution provenance for the task-scoped processor handoff, when claims are enabled. */
+        public @Nullable ExecutionClaim executionClaim() {
+            return owner.authority instanceof ClaimScopedProposalAuthority claimedAuthority
+                    ? claimedAuthority.executionClaim() : null;
+        }
+
+        /**
+         * Completes after the correlated and observed result futures have run their synchronous callbacks.
+         * Their callbacks run on proposal-result dispatcher threads, so consumers should continue through
+         * this stage rather than block the event-bus processor waiting for settlement.
+         */
+        public CompletionStage<Void> completionSettlement() {
+            return CompletableFuture.allOf(submission.completionSettled, submission.observedSettled)
+                    .minimalCompletionStage();
+        }
+
         /** Whether the initiating request uses a protocol that consumes full Task summaries. */
         public boolean hasLegacyTaskSummaryRequest() {
             if (owner.openingContext == null) {
@@ -389,6 +405,13 @@ public final class ExecutorSubmissionService {
         }
     }
 
+    private interface ClaimScopedProposalAuthority extends OrderedProposalAuthority {
+        @Nullable ExecutionClaim executionClaim();
+
+        java.util.Optional<ProposalExecution> underExecutionClaim(
+                java.util.function.Supplier<ProposalExecution> action);
+    }
+
     private enum QueueAdmissionState {
         UNDECIDED,
         ACCEPTED,
@@ -414,23 +437,43 @@ public final class ExecutorSubmissionService {
             return null;
         }
         TaskProposal proposal = submission.proposal;
-        ProposalExecution execution;
         OpeningTaskInput opening = openingContext == null || proposal.baseSnapshot() != null
                 || directResponseAlreadySelected ? null : openingContext.getOpeningTaskInput();
         if (opening != null && opening.isMaterialized()) {
             opening = null;
         }
+        OpeningTaskInput proposalOpening = opening;
+        java.util.function.Supplier<ProposalExecution> attempt = () -> processProposalAttempt(proposal,
+                proposalOpening, directResponseAlreadySelected, slotCallback);
+        ProposalExecution execution;
+        if (authority instanceof ClaimScopedProposalAuthority claimedAuthority
+                && claimedAuthority.executionClaim() != null) {
+            java.util.Optional<ProposalExecution> scoped = claimedAuthority.underExecutionClaim(attempt);
+            execution = scoped.orElseGet(() -> new ProposalExecution(failed(proposal,
+                    "execution claim is stale or expired",
+                    new TaskMutationNotCommittedException(proposal.proposedTask().id(),
+                            "execution claim is stale or expired"),
+                    ProposalResult.Failed.CommitCertainty.KNOWN_NOT_COMMITTED), null));
+        } else {
+            execution = attempt.get();
+        }
+        complete(submission, execution.result());
+        return execution;
+    }
+
+    private ProposalExecution processProposalAttempt(TaskProposal proposal, @Nullable OpeningTaskInput opening,
+            boolean directResponseAlreadySelected, TaskCommitSlotCallback slotCallback) {
         TaskEnrollmentCoordinator.Enrollment enrollment = null;
         try {
             if (opening != null) {
                 try {
                     enrollment = opening.enroll();
                 } catch (RuntimeException enrollmentFailure) {
-                    // Enrollment precedes the task mutation, so nothing was attempted or committed.
                     throw new TaskMutationNotCommittedException(proposal.proposedTask().id(),
                             String.valueOf(enrollmentFailure.getMessage()), enrollmentFailure);
                 }
             }
+            ProposalExecution execution;
             if (directResponseAlreadySelected && openingTaskInput != null && proposal.baseSnapshot() == null) {
                 execution = new ProposalExecution(new ProposalResult.Rejected(proposal.correlationId(),
                         ProposalResult.Rejected.Kind.VALIDATION,
@@ -457,22 +500,20 @@ public final class ExecutorSubmissionService {
                             || !proposal.proposedTask().contextId().equals(committed.snapshot().task().contextId()))) {
                 throw new IllegalStateException("proposal authority returned a mismatched Task snapshot");
             }
-        } catch (TaskMutationNotCommittedException e) {
+            return execution;
+        } catch (TaskMutationNotCommittedException failure) {
             if (enrollment != null) {
                 enrollment.taskNotCommitted();
             }
-            execution = new ProposalExecution(failed(proposal, String.valueOf(e.getMessage()), e,
+            return new ProposalExecution(failed(proposal, String.valueOf(failure.getMessage()), failure,
                     ProposalResult.Failed.CommitCertainty.KNOWN_NOT_COMMITTED), null);
         } catch (Throwable failure) {
             if (enrollment != null) {
-                // A failure after enrollment cannot prove the task did not commit.
                 enrollment.outcomeUnknown();
             }
-            execution = new ProposalExecution(failed(proposal, String.valueOf(failure.getMessage()), failure,
+            return new ProposalExecution(failed(proposal, String.valueOf(failure.getMessage()), failure,
                     ProposalResult.Failed.CommitCertainty.INDETERMINATE), null);
         }
-        complete(submission, execution.result());
-        return execution;
     }
 
     private void complete(String correlationId, ProposalResult result) {
@@ -491,9 +532,21 @@ public final class ExecutorSubmissionService {
         if (submission.observationTimeout != null) {
             submission.observationTimeout.cancel(false);
         }
-        CALLBACK_DISPATCHER.execute(() -> submission.completion.complete(result));
         ProposalResult observerResult = java.util.Objects.requireNonNull(submission.observationOutcome.get());
-        CALLBACK_DISPATCHER.execute(() -> submission.observed.complete(observerResult));
+        CALLBACK_DISPATCHER.execute(() -> {
+            try {
+                submission.completion.complete(result);
+            } finally {
+                submission.completionSettled.complete(null);
+            }
+        });
+        CALLBACK_DISPATCHER.execute(() -> {
+            try {
+                submission.observed.complete(observerResult);
+            } finally {
+                submission.observedSettled.complete(null);
+            }
+        });
         submission.enqueueSink(() -> notifySink(submission.proposal.correlationId(), submission, result, true));
     }
 
@@ -605,6 +658,8 @@ public final class ExecutorSubmissionService {
         private final TaskProposal proposal;
         private final CompletableFuture<ProposalResult> completion = new CompletableFuture<>();
         private final CompletableFuture<ProposalResult> observed = new CompletableFuture<>();
+        private final CompletableFuture<Void> completionSettled = new CompletableFuture<>();
+        private final CompletableFuture<Void> observedSettled = new CompletableFuture<>();
         private final AtomicReference<@Nullable ProposalResult> observationOutcome = new AtomicReference<>();
         private final ProposalResultSink resultSink;
         private final AtomicBoolean finished = new AtomicBoolean();
@@ -644,7 +699,29 @@ public final class ExecutorSubmissionService {
 
     /** Creates the atomic authority for full-Task proposals on the ordered queue path. */
     public static ProposalAuthority forTaskStore(org.a2aproject.sdk.server.tasks.TaskStore taskStore) {
-        return new OrderedProposalAuthority() {
+        return forTaskStore(taskStore, null);
+    }
+
+    public static ProposalAuthority forTaskStore(org.a2aproject.sdk.server.tasks.TaskStore taskStore,
+            @Nullable ExecutionClaim claim) {
+        return new ClaimScopedProposalAuthority() {
+            @Override
+            public @Nullable ExecutionClaim executionClaim() {
+                return claim;
+            }
+
+            @Override
+            public java.util.Optional<ProposalExecution> underExecutionClaim(
+                    java.util.function.Supplier<ProposalExecution> action) {
+                if (claim == null) {
+                    return java.util.Optional.of(action.get());
+                }
+                if (!(taskStore instanceof ExecutionClaimAuthority claimAuthority)) {
+                    return java.util.Optional.empty();
+                }
+                return claimAuthority.underExecutionClaim(claim, action);
+            }
+
             @Override
             public ProposalExecution processWithPublication(TaskProposal proposal,
                     TaskCommitSlotCallback slotCallback) {
@@ -700,7 +777,7 @@ public final class ExecutorSubmissionService {
                                             "Task changed since the proposal base was captured", current.revision());
                                 }
                                 return TaskMutationPlanner.planTaskProposal(current, proposedTask);
-                            }, slotCallback);
+                            }, slotCallback, claim);
                     ProposalResult.Committed result = new ProposalResult.Committed(proposal.correlationId(),
                             mutation.snapshot(), mutation.events(), mutation.changed());
                     return new ProposalExecution(result, mutation);

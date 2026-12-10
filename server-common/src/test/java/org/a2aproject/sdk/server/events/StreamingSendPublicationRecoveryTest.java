@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -470,8 +471,10 @@ class StreamingSendPublicationRecoveryTest {
             rig.script = (context, emitter) -> rig.begin(context);
             rig.rejectAgents.set(true);
 
-            assertThrows(RejectedExecutionException.class, () -> rig.send(variant, rig.context(CURRENT)));
+            RejectedExecutionException failure = assertThrows(RejectedExecutionException.class,
+                    () -> rig.send(variant, rig.context(CURRENT)));
 
+            assertSame(rig.agentSubmissionFailure.get(), failure, "the original submission rejection is preserved");
             assertEquals(0, rig.agentRuns.get(), "the agent never started");
             assertEquals(0, rig.reconciler.activeObservationCount(), "the observation is released");
             assertFalse(rig.reconciler.isScheduled(), "nothing is left scheduled");
@@ -684,6 +687,7 @@ class StreamingSendPublicationRecoveryTest {
         private final AtomicInteger agentRuns = new AtomicInteger();
         private final AtomicBoolean closed = new AtomicBoolean();
         private final AtomicBoolean rejectAgents = new AtomicBoolean();
+        private final AtomicReference<RejectedExecutionException> agentSubmissionFailure = new AtomicReference<>();
         private volatile Script script = (context, emitter) -> {
         };
 
@@ -725,7 +729,9 @@ class StreamingSendPublicationRecoveryTest {
                     .mainEventBusProcessor(processor)
                     .executor(command -> {
                         if (rejectAgents.get()) {
-                            throw new RejectedExecutionException("agent pool saturated");
+                            RejectedExecutionException failure = new RejectedExecutionException("agent pool saturated");
+                            agentSubmissionFailure.set(failure);
+                            throw failure;
                         }
                         executor.execute(command);
                     })

@@ -12,8 +12,12 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -26,13 +30,16 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.tasks.CommittedMutation;
+import org.a2aproject.sdk.server.tasks.ExecutionClaim;
 import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
+import org.a2aproject.sdk.server.tasks.InMemoryTaskStoreTestSupport;
 import org.a2aproject.sdk.server.tasks.MutationPlan;
 import org.a2aproject.sdk.server.tasks.PushNotificationSender;
 import org.a2aproject.sdk.server.tasks.ResultAggregator;
@@ -1121,6 +1128,304 @@ class CommittedPublicationTest {
     }
 
     @Test
+    void liveCommitExposesConfirmedMutationBeforePublicationWaitAndReleasesHookOnce() throws Exception {
+        InMemoryTaskStore store = new InMemoryTaskStore(true);
+        store.save(task(TASK_STATE_WORKING, 1), false);
+        CountDownLatch publisherEntered = new CountDownLatch(1);
+        CountDownLatch releasePublisher = new CountDownLatch(1);
+        CountDownLatch hookReserved = new CountDownLatch(1);
+        CountDownLatch hookReleased = new CountDownLatch(1);
+        AtomicInteger reserved = new AtomicInteger();
+        AtomicInteger released = new AtomicInteger();
+        EventEnqueueHook hook = new EventEnqueueHook() {
+            @Override
+            public void onEnqueue(EventQueueItem item) {
+            }
+
+            @Override
+            public boolean handlesCommittedBatches() {
+                return true;
+            }
+
+            @Override
+            public void onCommittedBatchReserved(String taskId) {
+                reserved.incrementAndGet();
+                hookReserved.countDown();
+            }
+
+            @Override
+            public void onCommittedBatchReleased(String taskId) {
+                released.incrementAndGet();
+                hookReleased.countDown();
+            }
+        };
+        MainEventBus eventBus = new MainEventBus();
+        EventQueue.MainQueue mainQueue = (EventQueue.MainQueue) EventQueue.builder(eventBus)
+                .taskId(TASK_ID).taskStateProvider(store).hook(hook).build();
+        InMemoryQueueManager queueManager = new InMemoryQueueManager(store, eventBus);
+        queueManager.add(TASK_ID, mainQueue);
+        OrderedTaskPublisher publisher = new OrderedTaskPublisher(() -> {
+            publisherEntered.countDown();
+            await(releasePublisher);
+        });
+        MainEventBusProcessor processor = new MainEventBusProcessor(eventBus, store, PushNotificationSender.NOOP,
+                queueManager, publisher);
+        ExecutionClaim live = store.acquireExecutionClaim(TASK_ID, "live-publication-test", ExecutionClaim.Mode.LIVE,
+                Duration.ofMinutes(1)).orElseThrow();
+        AtomicReference<CommittedMutation> confirmed = new AtomicReference<>();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+
+        try {
+            CompletableFuture<CommittedMutation> acceptance = CompletableFuture.supplyAsync(() ->
+                    processor.commitAndPublishForLive(TASK_ID,
+                            current -> TaskMutationPlanner.planStatus(current,
+                                    status(TASK_STATE_INPUT_REQUIRED, 0)), live, committed -> {
+                                        confirmed.set(committed);
+                                        return () -> { };
+                                    }), executor);
+
+            assertTrue(publisherEntered.await(5, TimeUnit.SECONDS), "publication should reach its held boundary");
+            assertTrue(hookReserved.await(5, TimeUnit.SECONDS));
+            assertNotNull(confirmed.get(), "live acceptance must observe authority confirmation before publication wait");
+            assertEquals(2, confirmed.get().snapshot().task().generation());
+            assertFalse(acceptance.isDone(), "this control proves publication remains held after handoff");
+            assertEquals(1, reserved.get());
+            assertEquals(0, released.get(), "the request-thread hook remains held until publication settles");
+
+            releasePublisher.countDown();
+            CommittedMutation result = acceptance.get(5, TimeUnit.SECONDS);
+            assertSame(confirmed.get(), result);
+            assertTrue(hookReleased.await(5, TimeUnit.SECONDS));
+            assertEquals(1, reserved.get());
+            assertEquals(1, released.get(), "the one slot owner releases the request-thread hook once");
+        } finally {
+            releasePublisher.countDown();
+            store.compareAndReleaseExecutionClaim(live);
+            mainQueue.close(true);
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void liveCommitKeepsHandoffWhenPublicationFailsSynchronouslyOrAsynchronously() throws Exception {
+        assertLivePublicationFailureAfterDelivery(false);
+        assertLivePublicationFailureAfterDelivery(true);
+    }
+
+    private void assertLivePublicationFailureAfterDelivery(boolean asynchronous) throws Exception {
+        InMemoryTaskStore store = new InMemoryTaskStore(true);
+        store.save(task(TASK_STATE_WORKING, 1), false);
+        AtomicInteger reserved = new AtomicInteger();
+        AtomicInteger released = new AtomicInteger();
+        CountDownLatch hookReleased = new CountDownLatch(1);
+        EventEnqueueHook hook = new EventEnqueueHook() {
+            @Override
+            public void onEnqueue(EventQueueItem item) {
+            }
+
+            @Override
+            public boolean handlesCommittedBatches() {
+                return true;
+            }
+
+            @Override
+            public void onCommittedBatchReserved(String taskId) {
+                reserved.incrementAndGet();
+            }
+
+            @Override
+            public void onCommittedBatchReleased(String taskId) {
+                released.incrementAndGet();
+                hookReleased.countDown();
+            }
+        };
+        MainEventBus eventBus = new MainEventBus();
+        EventQueue.MainQueue mainQueue = (EventQueue.MainQueue) EventQueue.builder(eventBus)
+                .taskId(TASK_ID).taskStateProvider(store).hook(hook).build();
+        EventQueue observer = mainQueue.tap();
+        InMemoryQueueManager queueManager = new InMemoryQueueManager(store, eventBus);
+        queueManager.add(TASK_ID, mainQueue);
+        CompletableFuture<Void> asynchronousFailure = new CompletableFuture<>();
+        OrderedTaskPublisher publisher = new OrderedTaskPublisher(() -> { }, delivered -> {
+            if (asynchronous) {
+                return asynchronousFailure;
+            }
+            throw new IllegalStateException("injected synchronous failure after committed delivery");
+        });
+        MainEventBusProcessor processor = new MainEventBusProcessor(eventBus, store, PushNotificationSender.NOOP,
+                queueManager, publisher);
+        CountDownLatch observationGap = new CountDownLatch(1);
+        processor.setCallback(new MainEventBusProcessorCallback() {
+            @Override
+            public void onPostCommitFailure(String taskId, CommittedTaskBatch batch, Throwable failure) {
+                assertEquals(List.of(2L), batch.generationPositions());
+                observationGap.countDown();
+            }
+
+            @Override
+            public void onEventProcessed(String taskId, Event event) {
+            }
+
+            @Override
+            public void onTaskFinalized(String taskId) {
+            }
+        });
+        ExecutionClaim live = store.acquireExecutionClaim(TASK_ID, "live-publication-failure-test",
+                ExecutionClaim.Mode.LIVE, Duration.ofMinutes(1)).orElseThrow();
+        try {
+            CommittedMutation committed = processor.commitAndPublishForLive(TASK_ID,
+                    current -> TaskMutationPlanner.planStatus(current,
+                            status(TASK_STATE_INPUT_REQUIRED, 0)), live, mutation -> () -> { });
+
+            assertEquals(2, committed.snapshot().task().generation());
+            EventQueueItem delivered = observer.dequeueEventItem(2_000);
+            assertNotNull(delivered, "the synchronous throw occurs after ordered delivery");
+            assertEquals(2, assertInstanceOf(TaskStatusUpdateEvent.class, delivered.getEvent()).generation());
+            if (asynchronous) {
+                assertEquals(0, released.get(), "the hook remains held until the returned stage settles");
+                asynchronousFailure.completeExceptionally(new IllegalStateException("injected async failure"));
+            }
+            assertTrue(hookReleased.await(3, TimeUnit.SECONDS));
+            assertTrue(observationGap.await(3, TimeUnit.SECONDS));
+            assertEquals(1, reserved.get());
+            assertEquals(1, released.get(), "the publication slot has one settlement owner");
+            assertEquals(committed.snapshot().task(), store.get(TASK_ID),
+                    "publication failure cannot roll back or reject the confirmed mutation");
+        } finally {
+            asynchronousFailure.completeExceptionally(new IllegalStateException("cleanup"));
+            store.compareAndReleaseExecutionClaim(live);
+            observer.close(true);
+            mainQueue.close(true);
+            processor.stop();
+        }
+    }
+
+    @Test
+    void failureBetweenConfirmedCommitAndMailboxHandoffRetriesFenceForRecovery() throws Exception {
+        assertHandoffFailureRetriesFenceForRecovery(false);
+    }
+
+    @Test
+    void deferredMailboxHandoffFailureRetriesFenceForRecovery() throws Exception {
+        assertHandoffFailureRetriesFenceForRecovery(true);
+    }
+
+    private void assertHandoffFailureRetriesFenceForRecovery(boolean deferred) throws Exception {
+        List<ExecutionClaim> fenceAttempts = new CopyOnWriteArrayList<>();
+        IllegalStateException fenceFailure = new IllegalStateException("injected transient fence failure");
+        InMemoryTaskStore store = new InMemoryTaskStore(true) {
+            @Override
+            public java.util.Optional<ExecutionClaim> fenceExecutionClaim(ExecutionClaim claim,
+                    String recoveryOwner, Duration recoveryDuration) {
+                fenceAttempts.add(claim);
+                if (fenceAttempts.size() == 1) {
+                    throw fenceFailure;
+                }
+                return super.fenceExecutionClaim(claim, recoveryOwner, recoveryDuration);
+            }
+        };
+        store.save(task(TASK_STATE_WORKING, 1), false);
+        AtomicInteger reserved = new AtomicInteger();
+        AtomicInteger released = new AtomicInteger();
+        CountDownLatch hookReleased = new CountDownLatch(1);
+        EventEnqueueHook hook = new EventEnqueueHook() {
+            @Override
+            public void onEnqueue(EventQueueItem item) {
+            }
+
+            @Override
+            public boolean handlesCommittedBatches() {
+                return true;
+            }
+
+            @Override
+            public void onCommittedBatchReserved(String taskId) {
+                reserved.incrementAndGet();
+            }
+
+            @Override
+            public void onCommittedBatchReleased(String taskId) {
+                released.incrementAndGet();
+                hookReleased.countDown();
+            }
+        };
+        MainEventBus eventBus = new MainEventBus();
+        EventQueue.MainQueue mainQueue = (EventQueue.MainQueue) EventQueue.builder(eventBus)
+                .taskId(TASK_ID).taskStateProvider(store).hook(hook).build();
+        EventQueue observer = mainQueue.tap();
+        InMemoryQueueManager queueManager = new InMemoryQueueManager(store, eventBus);
+        queueManager.add(TASK_ID, mainQueue);
+        MainEventBusProcessor processor = new MainEventBusProcessor(eventBus, store, PushNotificationSender.NOOP,
+                queueManager);
+        List<CommittedTaskBatch> reportedBatches = new CopyOnWriteArrayList<>();
+        CompletableFuture<Throwable> reportedFailure = new CompletableFuture<>();
+        processor.setCallback(new MainEventBusProcessorCallback() {
+            @Override
+            public void onPostCommitFailure(String taskId, CommittedTaskBatch batch, Throwable failure) {
+                reportedBatches.add(batch);
+                reportedFailure.complete(failure);
+            }
+
+            @Override
+            public void onEventProcessed(String taskId, Event event) {
+            }
+
+            @Override
+            public void onTaskFinalized(String taskId) {
+            }
+        });
+        ExecutionClaim live = store.acquireExecutionClaim(TASK_ID, "live-handoff-failure-test",
+                ExecutionClaim.Mode.LIVE, Duration.ofMinutes(1), processor, null, null).orElseThrow();
+        try {
+            AtomicReference<CommittedMutation> confirmed = new AtomicReference<>();
+            AtomicInteger attemptedHandoffs = new AtomicInteger();
+            IllegalStateException handoffFailure = new IllegalStateException("injected handoff failure");
+            CommittedMutation committed = processor.commitAndPublishForLive(TASK_ID,
+                    current -> TaskMutationPlanner.planStatus(current,
+                            status(TASK_STATE_INPUT_REQUIRED, 0)), live, mutation -> {
+                                confirmed.set(mutation);
+                                if (deferred) {
+                                    return () -> {
+                                        attemptedHandoffs.incrementAndGet();
+                                        throw handoffFailure;
+                                    };
+                                }
+                                attemptedHandoffs.incrementAndGet();
+                                throw handoffFailure;
+                            });
+
+            assertEquals(1, attemptedHandoffs.get());
+            assertSame(confirmed.get(), committed);
+            assertEquals(TASK_STATE_INPUT_REQUIRED, committed.snapshot().task().status().state());
+            assertEquals(2, committed.snapshot().task().generation());
+            assertSame(handoffFailure, reportedFailure.get(3, TimeUnit.SECONDS));
+            assertEquals(List.of(fenceFailure), List.of(handoffFailure.getSuppressed()));
+
+            EventQueueItem input = observer.dequeueEventItem(2_000);
+            assertNotNull(input);
+            assertEquals(committed.events().get(0), input.getEvent());
+            EventQueueItem recovery = observer.dequeueEventItem(3_000);
+            assertNotNull(recovery, "fenced recovery publishes after the committed input slot");
+            TaskStatusUpdateEvent failed = assertInstanceOf(TaskStatusUpdateEvent.class, recovery.getEvent());
+            assertEquals(3, failed.generation());
+            assertEquals(TASK_STATE_FAILED, failed.status().state());
+            assertEquals(TASK_STATE_FAILED, store.get(TASK_ID).status().state());
+            assertEquals(List.of(live, live), fenceAttempts);
+            assertFalse(store.validateExecutionClaim(live));
+            assertTrue(Instant.now().isBefore(live.expiresAt()), "recovery completed before lease expiry");
+            assertTrue(hookReleased.await(3, TimeUnit.SECONDS));
+            assertEquals(List.of(batch(committed)), reportedBatches);
+            assertEquals(1, reserved.get());
+            assertEquals(1, released.get());
+        } finally {
+            store.compareAndReleaseExecutionClaim(live);
+            observer.close(true);
+            mainQueue.close(true);
+            processor.stop();
+        }
+    }
+
+    @Test
     void publicationWaitsForCommitAndPreservesReservationOrder() throws Exception {
         InMemoryTaskStore store = new InMemoryTaskStore();
         store.save(task(TASK_STATE_WORKING, 1), false);
@@ -1187,6 +1492,89 @@ class CommittedPublicationTest {
             allowFirstPublication.countDown();
             executor.shutdownNow();
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void claimedQueuedWriteFailureDrainsEarlierBatchAfterTaskExclusion() throws Exception {
+        InMemoryTaskStoreTestSupport.FaultInjectingStore store =
+                InMemoryTaskStoreTestSupport.withUnknownAfterReplacement(Clock.systemUTC());
+        store.save(task(TASK_STATE_WORKING, 1), false);
+        MainEventBus bus = new MainEventBus();
+        InMemoryQueueManager queues = new InMemoryQueueManager(store, bus);
+        CountDownLatch firstBatchReady = new CountDownLatch(1);
+        CountDownLatch releaseFirstPublication = new CountDownLatch(1);
+        AtomicBoolean holdFirstPublication = new AtomicBoolean(true);
+        OrderedTaskPublisher publisher = new OrderedTaskPublisher(() -> {
+            if (holdFirstPublication.compareAndSet(true, false)) {
+                firstBatchReady.countDown();
+                await(releaseFirstPublication);
+            }
+        });
+        MainEventBusProcessor processor = new MainEventBusProcessor(bus, store, PushNotificationSender.NOOP,
+                queues, publisher);
+        ExecutionClaim claim = store.acquireExecutionClaim(TASK_ID, "queued-write-owner", ExecutionClaim.Mode.LIVE,
+                Duration.ofMinutes(1), processor, null, null).orElseThrow();
+        EventQueue producer = queues.createOrTap(TASK_ID);
+        EventQueue main = queues.get(TASK_ID);
+        assertNotNull(main);
+        EventQueue observer = main.tap();
+        ExecutorService writers = Executors.newFixedThreadPool(2);
+        CountDownLatch earlierDelivered = new CountDownLatch(1);
+        AtomicInteger earlierDeliveryCount = new AtomicInteger();
+        AtomicReference<Throwable> listenerFailure = new AtomicReference<>();
+        processor.addCommittedBatchListener(batch -> {
+            if (batch.snapshot().task().generation() == 2) {
+                earlierDeliveryCount.incrementAndGet();
+                try {
+                    assertNotNull(writers.submit(() -> store.readSnapshot(TASK_ID)).get(2, TimeUnit.SECONDS),
+                            "another thread must read the same task while the earlier batch drains");
+                } catch (Throwable failure) {
+                    listenerFailure.set(failure);
+                } finally {
+                    earlierDelivered.countDown();
+                }
+            }
+        });
+        EventQueueUtil.start(processor);
+        try {
+            TaskStatusUpdateEvent earlierEvent = TaskStatusUpdateEvent.builder().taskId(TASK_ID)
+                    .contextId(CONTEXT_ID).status(new TaskStatus(TASK_STATE_INPUT_REQUIRED)).build();
+            CompletableFuture<CommittedMutation> earlierWrite = CompletableFuture.supplyAsync(() ->
+                    processor.commitAndPublish(TASK_ID,
+                            current -> TaskMutationPlanner.planStatus(current, earlierEvent), claim), writers);
+            assertTrue(firstBatchReady.await(3, TimeUnit.SECONDS),
+                    "the first committed batch is ready in the publication lane before drain starts");
+
+            store.failAfterNextReplacement();
+            producer.enqueueItem(new ClaimedEventQueueItem(TaskStatusUpdateEvent.builder().taskId(TASK_ID)
+                    .contextId(CONTEXT_ID).status(new TaskStatus(TASK_STATE_AUTH_REQUIRED)).build(), claim));
+            assertTrue(earlierDelivered.await(3, TimeUnit.SECONDS),
+                    "discarding the later failed slot drains the earlier committed batch");
+            assertNull(listenerFailure.get(), "listener can read the task from another thread during the drain");
+            assertEquals(1, earlierDeliveryCount.get(), "the earlier committed batch is delivered exactly once");
+
+            releaseFirstPublication.countDown();
+            earlierWrite.get(3, TimeUnit.SECONDS);
+            assertTrue(main.awaitDrained(3, TimeUnit.SECONDS));
+            EventQueueItem first = observer.dequeueEventItem(2_000);
+            assertNotNull(first);
+            assertEquals(TASK_STATE_INPUT_REQUIRED,
+                    assertInstanceOf(TaskStatusUpdateEvent.class, first.getEvent()).status().state());
+            EventQueueItem recovered = observer.dequeueEventItem(2_000);
+            assertNotNull(recovered);
+            assertEquals(TASK_STATE_FAILED,
+                    assertInstanceOf(TaskStatusUpdateEvent.class, recovered.getEvent()).status().state());
+            assertEquals(TASK_STATE_FAILED, store.get(TASK_ID).status().state(),
+                    "the later unknown write still hands off to fail-closed recovery");
+            assertEquals(1, earlierDeliveryCount.get());
+        } finally {
+            releaseFirstPublication.countDown();
+            observer.close(true);
+            producer.close(true);
+            EventQueueUtil.stop(processor);
+            writers.shutdownNow();
+            assertTrue(writers.awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 

@@ -1,3 +1,303 @@
+# Current checkpoint — P5-T02 slice 2 live acceptance, 2026-12-10
+
+This is P5-T02 slice 2 only. Assignment started at 2026-12-10 13:48 UTC with
+the two-hour deadline 15:48 UTC. Branch/HEAD were
+`p5-t02-live-acceptance` / `81ea67ae6b6daf355142cfdbc90fb2ea57ea6a40` and the
+accepted slice 1 snapshot tree was `7bc44ddd28b1ed1f5660092b08973c94dc790e23`.
+The requested `/tmp/p5-t02-f2-reserve-correction/complete.patch` matched SHA-256
+`7fff641e252f20253475934863a39a0b314879311a54c00a14f5814ff7bdf1d7` and
+reverse-checked against the starting worktree. The full implementation and
+review handoff are in [P5-T02](phase-5/handoffs/P5-T02.md#slice-2-live-acceptance-implementation-2026-12-10).
+
+**Requested role/settings:** implementation, Luna (`gpt-6-luna`), medium
+reasoning, normal speed. Runtime model, reasoning and speed metadata were not
+available for independent observation.
+
+The internal live path now exposes the exact confirmed mutation before ordered
+publication, reserves capacity before its guarded write, and hands the exact
+committed generation range to the live mailbox once. Unknown outcomes with and
+without persisted data quarantine and recover without input delivery. Confirmed
+handoff survives synchronous/asynchronous publication failure; failed handoff
+fences and retries recovery. Inline live webhook enrollment rejects before
+either independent store write. Existing ordinary wrapper and enrollment paths
+remain in place. Public handler exchange and the opening observation barrier
+remain slice 3.
+
+The focused selector passed **70/70**. The P5-T02 selector across
+`server-common` and `extras/opentelemetry/server`, plus the T01 executor-session
+lifecycle class, passed **275/275**, zero failures/errors/skips. Exact commands,
+owning report counts, failed fixture/compile approaches, patch fingerprints and
+replay checks are in the handoff. The candidate remains uncommitted. Stop for
+independent Sol medium/normal review; no slice 3, commit or status change.
+
+## P5-T02 slice 2 independent review disposition — 2026-12-10
+
+The fresh independent review returned **CHANGES REQUIRED** for slice 2 only.
+Review started at 14:09 UTC with a two-hour backstop of 16:09 UTC. Requested
+reviewer identifier/role: `gpt-6-sol`, Sol, independent review, medium
+reasoning, normal speed. Runtime model metadata was not independently exposed;
+the requested identifier is not recorded as observed telemetry. The candidate
+was branch `p5-t02-live-acceptance`, HEAD
+`81ea67ae6b6daf355142cfdbc90fb2ea57ea6a40`; both specified patch replays,
+including untracked files through temporary indexes, matched candidate tree
+`11ea4c4fc2af0ac9ab93a6556c53f2c28eb90b39`.
+
+The two inspected findings are: (1) `LiveExecutorRegistry` hands the executor
+the raw pending input instead of the canonical message/artifacts in the
+confirmed committed batch; (2) if the deferred handoff runnable throws and its
+first fencing attempt also throws, `MainEventBusProcessor` schedules no
+immediate recovery against the old LIVE claim. The second case is distinct
+from the existing transient-fence test for `handoff.apply()`. Neither finding
+was reproduced by a new failing test. Exact corrections, affected regression
+tests, patch pins, replay evidence, selectors and report/log locations are in
+the [slice 2 review and Luna correction handoff](phase-5/handoffs/P5-T02.md).
+
+The fresh Sol rerun passed 70 focused tests and 275 approved-selector tests,
+zero failures/errors/skips. Logs are `/tmp/p5-t02-s2-review-focused.log` and
+`/tmp/p5-t02-s2-review-approved.log`; owning Surefire reports are retained in
+the module target directories. This disposition supersedes the preceding
+"ready for independent review" status. Correct only these slice 2 findings in
+a fresh Luna medium/normal session, then request independent correction
+review. Slice 3, T02 closure, wire gates, and commit remain open.
+
+## P5-T02 slice 2 corrections ready for independent review — 2026-12-10
+
+The 14:13–16:13 UTC correction assignment addressed the two findings from
+`01a26049-5f26-7da0-87b8-659f88e85648`. Requested role and settings were
+correction implementation, Luna (`gpt-6-luna`), medium reasoning, normal
+speed. Runtime model and settings metadata were unavailable for independent
+observation. Request an independent Sol (`gpt-6-sol`) medium/normal review
+of the correction diff and evidence.
+
+The mailbox and opening context now take the committed message and ordered
+artifact updates with the same batch's range. A failed deferred handoff
+schedules recovery with the replacement claim when fencing succeeds and with
+the exact original LIVE claim when fencing yields no replacement.
+All four targeted assertions reproduced the findings before correction and
+passed after correction. The final focused and approved selectors passed
+72/72 and 277/277 with zero failures, errors, or skips. The
+[correction handoff](phase-5/handoffs/P5-T02.md#slice-2-correction-implementation-2026-12-10)
+records the preserved review notes, run evidence and patch provenance.
+The candidate is uncommitted. Slice 3, T02 acceptance and the wire gates
+remain open.
+
+---
+
+# Current correction checkpoint — P5-T02 finding 2 reserve-worker handoff, 2026-12-10
+
+This assignment corrects the rejected shutdown-finalizer path only. It began at
+2026-12-10 13:25:27 UTC and retains the two-hour deadline of 15:25:27 UTC.
+Branch/base/HEAD and the supplied candidate patch were verified before edits.
+See the [latest P5-T02 handoff](phase-5/handoffs/P5-T02.md#slice-1-finding-2-reserve-worker-correction-2026-12-10)
+for design, evidence, reports and patch artifacts.
+
+**Requested settings:** Luna, medium reasoning, normal speed.
+**Observed model identifier:** `gpt-6-luna`, per runtime model metadata.
+Separate reasoning-setting and speed telemetry were unavailable.
+
+Rejected shutdown finalizers now resolve origin delivery and release the
+proposal permit before enqueueing the exact recovery action on a separate,
+prestarted process-lifetime worker. The one-shot finalizer guard remains.
+Accepted shutdown settlement and the normal/late paths keep their existing
+dispatch. The new regression rejects A then B, holds A's earlier publication,
+and verifies B settles delivery and its permit before A is released. Evidence
+maps to A06 and local L2/L3/L8. No task-status update, commit, delegation or
+slice 2 work occurred. Stop for independent re-review.
+
+The focused Java 17 selector passed 4 tests with no failures, errors or skips.
+The full requested selector passed 313 tests with no failures, errors or skips.
+The first focused invocation stopped at a routine compile error caused by the
+new dispatch parameter. The missing default-path argument was added, then both
+selectors passed. `git diff --check` passed. Logs and the fresh complete and
+incremental patch fingerprints are recorded in the handoff.
+
+---
+
+# Current correction checkpoint — P5-T02 finding 2 shutdown-blocking defect, 2026-12-10
+
+This correction changes only shutdown handoff for the one-shot proposal
+settlement finalizer. The prior finding 2 acceptance and the retained
+2026-12-10 13:15:43 UTC deadline remain in force. See the [latest T02 handoff](phase-5/handoffs/P5-T02.md#finding-2-shutdown-publication-correction-2026-12-10)
+for the regression, exact selector, reports, fingerprints and patch artifacts.
+
+**Requested settings:** Luna (`gpt-6-luna`), bounded implementation correction,
+medium reasoning, normal speed. **Observed metadata:** runtime model identifier,
+reasoning setting and speed were unavailable; none is asserted as observed.
+
+The finalizer still has one-shot ownership. `stop()` no longer holds the
+processor monitor while joining or handing off work, and pending finalizers are
+submitted to a daemon executor after bus removal. Ordered recovery can wait
+behind an earlier publication without blocking shutdown; it finishes without
+restarting the bus. A deterministic test holds an earlier committed batch,
+queues an unknown-proposal finalizer, and proves bounded stop, ordered delivery,
+one FAILED batch, permit release and exact claim retirement.
+
+The final required selector passed **310 tests, 0 failures, 0 errors, 0 skips**
+at 2026-12-10 12:36:27 UTC, including the redundant-import cleanup. The owning
+class passed 42/42. `git diff --check` passed. Fresh pins and
+complete/incremental patch snapshots are in the latest handoff. No commit,
+delegation, task-status update or external action occurred. Stop for independent
+Sol re-review.
+
+---
+
+# Current correction checkpoint — P5-T02 finding 2 shutdown gap, 2026-12-10
+
+This continuation addresses only the shutdown gap in the accepted nonblocking
+proposal-settlement correction. The active December 10 deadline remains
+unchanged. The latest Sol verdict in session
+`01a25bc4-8e69-75e3-82bc-28b0cfcf8626` requires changes for finding 2, A06 and
+local L2/L3/L8. See the [latest T02 handoff](phase-5/handoffs/P5-T02.md#finding-2-proposal-settlement-shutdown-gap-2026-12-10)
+for design, deterministic shutdown/overlap regressions, reports, commands and
+patch artifacts.
+
+**Assignment start:** 2026-12-10 11:15:43 UTC. **Retained deadline:**
+2026-12-10 13:15:43 UTC.
+
+**Requested settings:** Luna (`gpt-6-luna`), bounded implementation correction,
+medium reasoning, normal speed. **Observed metadata:** runtime model identifier,
+reasoning setting and speed were unavailable; none is asserted as observed.
+
+**Reviewed basis and pre-edit pin:** Read `AGENTS.md`, acceptance Run limits,
+the latest P5-T02 handoff and Sol's latest verdict. The finding 2 deadlock
+correction was accepted, but its continuation could enqueue after processor
+shutdown. Before editing, `/tmp/p5-t02-f23-deadlock-complete.patch` matched SHA-256
+`6dd9e821e2a43410506634b8ab035f75106e867f319754ada19b03a2016cf0ae` and passed
+`git apply --reverse --check`. Branch/HEAD remain
+`p5-t02-live-acceptance` / `81ea67ae6b6daf355142cfdbc90fb2ea57ea6a40`.
+
+The settlement continuation is now a registered one-shot. A lifecycle lock
+makes its running-state decision, registration and bus submission atomic with
+shutdown. Stop interrupts and joins the processor, removes and drains registered
+continuations, while settlement after stop runs inline. Delivery resolution,
+permit release and recovery stay ordered and execute exactly once. Deterministic
+tests cover stop-before-settlement and a queued continuation racing shutdown;
+they verify delivery state, permit drain, one terminal batch and recovery claim
+release. The earlier cross-task progress test and accepted quarantine,
+revocation and slot-discard behavior still pass.
+
+The exact Java 17+ selector passed **309 tests, 0 failures, 0 errors, 0 skips**
+at 2026-12-10 11:56:38 UTC. The owning class passed 41/41. One initial targeted
+compile had a routine event-to-queue-item type error; it was repaired with the
+queue's `enqueueEvent` API. `git diff --check` passed. Final patch snapshots and
+fresh pins are recorded in the latest handoff. No commit, delegation or task
+status update occurred. Stop for independent Sol re-review.
+
+---
+
+# Current correction checkpoint — P5-T02 finding 2 event-bus deadlock, 2026-12-10
+
+This is a continuation of the December 10 P5-T02 slice 1 correction assignment;
+the original two-hour deadline remains active. The latest Sol verdict accepts
+finding 3 and requires one remaining finding 2 correction: proposal settlement
+must not block the sole event-bus thread. See the [T02 handoff](phase-5/handoffs/P5-T02.md#finding-2-event-bus-deadlock-correction-2026-12-10)
+for callback dispatch evidence, ordering, reports, attempts and artifacts.
+
+**Assignment start:** 2026-12-10 11:15:43 UTC. **Retained deadline:**
+2026-12-10 13:15:43 UTC.
+
+**Requested settings:** Luna (`gpt-6-luna`), bounded implementation correction,
+medium reasoning, normal speed. **Observed metadata:** runtime model identifier,
+reasoning setting and speed were unavailable; none is asserted as observed.
+
+**Reviewed basis and pin:** Read `AGENTS.md`, acceptance Run limits, the latest
+verdict and T02 handoff. The verdict is finding 2 Changes Required and finding 3
+Accept. Branch and HEAD/base remain `p5-t02-live-acceptance` /
+`81ea67ae6b6daf355142cfdbc90fb2ea57ea6a40`. Before editing,
+`/tmp/p5-t02-f23-correction-complete.patch` matched the requested SHA-256
+`d96199fa63c4cdcf21e2a1aad4ee424c5827629df6b5319e6788a056a5f75546` and passed
+`git apply --reverse --check`.
+
+Proposal result futures are completed on the service's cached callback-worker
+executor. A non-async `thenAccept` callback runs inline inside
+`CompletableFuture.complete()` on that worker; the service marks callback
+settlement only after that call returns. The event-bus processor now registers a
+nonblocking settlement continuation and posts a finalization `Runnable` back to
+the bus. That action resolves proposal delivery, releases the queue permit, then
+hands off recovery, once settlement has completed. This lets another task's
+proposal run while a first-task callback waits, with the first claim and permit
+still held in quarantine.
+
+The deterministic RED regression reproduced the bus deadlock. Its corrected
+form passes and proves the second proposal completes while the first synchronous
+callback remains active, the first proposal retains its correlated
+`INDETERMINATE` result, and delivery, permit and recovery claim settle afterward.
+Evidence is scoped to A06 and local L2/L3/L8. Accepted LIVE revocation,
+settlement-before-recovery, and finding 3 slot discard remain covered; slices
+2–3 remain outside scope.
+
+The exact Java 17+ selector passed **307 tests, 0 failures, 0 errors, 0 skips**
+at 2026-12-10 11:43:24 UTC. `git diff --check` passed. Fresh fingerprints and
+complete/incremental snapshots are in the linked handoff and fingerprint file.
+No commit, delegation, task-status update or external action occurred.
+
+---
+
+# Current correction checkpoint — P5-T02 slice 1 findings 2 and 3, 2026-12-10
+
+This is a new two-hour correction assignment for the three remaining defects in
+findings 2 and 3. It supersedes the earlier slice 1 draft checkpoint below;
+that draft remains preserved as history and the current work is pending
+independent Sol re-review. See the [latest P5-T02 handoff](phase-5/handoffs/P5-T02.md#slice-1-follow-up-correction-findings-2-and-3-2026-12-10)
+for the scoped changes, tests, reports, attempts, exact command and patch artifacts.
+
+**Assignment start:** 2026-12-10 11:15:43 UTC. **Two-hour deadline:**
+2026-12-10 13:15:43 UTC.
+
+**Requested settings:** Luna (`gpt-6-luna`), implementation correction, medium
+reasoning, normal speed. **Observed metadata:** runtime model identifier,
+reasoning setting and speed were unavailable; none are asserted as observed.
+
+**Reviewed basis and pins:** Read `AGENTS.md`, acceptance Run limits, the P5-T02
+recovery policy and handoff, and the latest findings 2/3 verdict in Sol session
+`01a25bc4-8e69-75e3-82bc-28b0cfcf8626`. The verdict requires changes to findings
+2 and 3. Branch is `p5-t02-live-acceptance` at requested HEAD/base
+`81ea67ae6b6daf355142cfdbc90fb2ea57ea6a40`. All three user-supplied SHA-256
+pins matched before edits, and `/tmp/p5-t02-f23-complete.patch` passed reverse
+check.
+
+The exact LIVE revocation now remains atomic with the unknown-outcome fence,
+then completes outside authority, registry and mailbox locks. The exact
+quarantine remains unavailable to recovery until originating enrollment,
+slot, publication hold, proposal completion and delivery/permit settlement
+finish as applicable. Claimed queued-write slot discard that can drain the
+publication lane now runs after task exclusion; exact slot settlement and the
+originating write failure are preserved.
+
+Trace mapping is A05/A06/A12 and local L2/L3/L8. The regressions prove a
+pending read settles and the worker exits after an unknown claimed write,
+expiry cannot publish recovery while proposal completion or an existing-input
+hold is paused, recovery proceeds after settlement, and an earlier ready batch
+delivers once while its listener completes a same-task read on another thread.
+Findings 1 and 4–7, ordinary partial-effect reporting, stale-output isolation
+and correlated proposal results remain covered. The slot/hook split, slices
+2–3, JPA, remote L8, wire gates and full A11 remain outside scope.
+
+The exact requested Java 17+ selector passed **306 tests, 0 failures, 0 errors,
+0 skips** at 2026-12-10 11:24:26 UTC. Detailed owning reports and the recorded
+correction attempts are in the handoff. `git diff --check` and final snapshot
+checks are being recorded there. No commit, delegation, task-status update or
+external action occurred.
+
+---
+
+# Active correction checkpoint — P5-T02 slice 1 findings 2 and 3, 2026-12-09
+
+This assignment implements only claimed-write uncertainty and obsolete-output
+isolation. Findings 1 and 4–7 remain preserved as accepted corrections. It
+remains pending independent Sol review; this checkpoint does not change task
+acceptance or status. See the [P5-T02 handoff](phase-5/handoffs/P5-T02.md#slice-1-correction-findings-2-and-3-claimed-write-uncertainty-and-obsolete-output-isolation)
+for scope, trace mapping, commands, logs and open boundaries.
+
+**Assignment start:** 2026-12-09 17:41:01 UTC. **Two-hour backstop:**
+2026-12-09 19:41:01 UTC.
+
+**Requested settings:** Luna (`gpt-6-luna`), bounded implementation, medium
+reasoning, normal speed. **Observed metadata:** runtime model identifier,
+reasoning setting and speed were unavailable; none are asserted as observed.
+
+---
+
 # Current checkpoint — Phase 3 T20 gate accepted by developer (subagent review), 2026-11-30
 
 The developer accepted the Phase 3 gate on 2026-11-30 as long as the independent subagent
@@ -1961,3 +2261,43 @@ checks, with zero failures/errors/skips and failure-ignore disabled. No runtime
 code was edited or tests repeated during preparation. The earlier full-reactor
 result predates T05 and is not extended to this candidate. test.log remains
 excluded and unchanged. Issue association is #1303; P3-T06 remains unassigned.
+
+
+### P5-T02 slice 3 corrections implemented; independent review requested — 2026-12-10
+
+The slice 3 companion now exposes a default-unsupported server live exchange,
+delegates through the OpenTelemetry decorator, attaches through the coordinated
+observation barrier, and opens with the exact projected snapshot from the
+confirmed input batch. Rejected inline-config openers release the provisional
+attachment and can be retried; exchange cleanup remains separate from executor
+shutdown. The slice 3 review corrections now gate 1.1 at exchange creation,
+coordinate cursorless live attachment, require read permission for existing-task
+input openers, and recover confirmed tasks fail-closed after ownership-recording
+failure. Focused opener/attachment and Phase 4 gap/terminal tests passed 85/85;
+the approved T02 selector passed 339/339, including the four publication-gap
+regressions identified by Sol. The uncommitted work, reconciliation pins, failed
+approaches, exact commands, test logs and patch fingerprints are in the
+[P5-T02 slice 3 handoff](phase-5/handoffs/P5-T02.md#slice-3-implementation-checkpoint--2026-12-10).
+Requested model for this correction assignment was `gpt-6-luna` (Luna),
+implementation role, medium reasoning, normal speed; exact runtime model metadata
+was unavailable. The separate independent review should use `gpt-6-sol` (Sol),
+independent review role, medium reasoning, normal speed. No independent review
+has been performed. Public bindings, wire gates and overall T02 acceptance remain open.
+
+### P5-T02 slice 3 post-commit ownership correction implemented; review requested — 2026-12-10
+
+The remaining post-commit ownership finding is corrected: unchecked
+`RuntimeException` from ownership recording now follows the same exact-claim
+fail-closed recovery as protocol `A2AError`, while returning the confirmed opening
+result and leaving the executor unstarted. `Phase5LiveExchangeTest` covers both
+failure types, confirms generation 1 then generation 2 `FAILED` and observation
+completion, and prevents duplicate opener input. The pre-fix targeted run
+reproduced the unchecked failure. Targeted, focused and approved selectors passed
+59/59, 86/86 and 340/340; each included `PublicationGapRecoveryTest`. The
+uncommitted correction, exact commands, reports and three-base patch replay proof
+are recorded in the [P5-T02 handoff](phase-5/handoffs/P5-T02.md#slice-3-ownership-recording-correction--unchecked-failure).
+
+Requested model/settings: Luna (`gpt-6-luna`), implementation role, medium
+reasoning, normal speed. Runtime model metadata was unavailable. Stop for
+independent Sol (`gpt-6-sol`) medium/normal correction review; slice 3 and overall
+T02 acceptance, public bindings and wire gates remain open.

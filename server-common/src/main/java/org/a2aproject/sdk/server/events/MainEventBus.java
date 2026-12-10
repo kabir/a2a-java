@@ -38,6 +38,10 @@ public class MainEventBus {
         queue.add(action);
     }
 
+    boolean remove(Runnable action) {
+        return queue.remove(action);
+    }
+
     Object take() throws InterruptedException {
         LOGGER.debug("MainEventBus: Waiting to take event (current queue size: {})...", queue.size());
         Object context = queue.take();

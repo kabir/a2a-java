@@ -45,6 +45,7 @@ import java.util.concurrent.Flow;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
+import org.a2aproject.sdk.server.requesthandlers.LiveRequestExchange;
 import org.a2aproject.sdk.spec.A2AError;
 import org.a2aproject.sdk.spec.A2AMethods;
 import org.a2aproject.sdk.spec.Artifact;
@@ -72,6 +73,7 @@ import org.a2aproject.sdk.spec.TaskState;
 import org.a2aproject.sdk.spec.TaskStatus;
 import org.a2aproject.sdk.spec.TextPart;
 import org.a2aproject.sdk.spec.TransportProtocol;
+import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -731,6 +733,28 @@ class OpenTelemetryRequestHandlerDecoratorTest {
             verify(span).setAttribute(ERROR_TYPE, error.getMessage());
             verify(span).setStatus(StatusCode.ERROR, error.getMessage());
             verify(span).end();
+        }
+    }
+
+    @Nested
+    class LiveExchangeTests {
+        @Test
+        void onOpenLiveExchangeDelegatesTheSupportedExchange() throws A2AError {
+            LiveRequestExchange exchange = mock(LiveRequestExchange.class);
+            when(delegate.onOpenLiveExchange(context)).thenReturn(exchange);
+
+            assertEquals(exchange, decorator.onOpenLiveExchange(context));
+
+            verify(delegate).onOpenLiveExchange(context);
+        }
+
+        @Test
+        void onOpenLiveExchangePreservesExplicitUnsupportedBehavior() throws A2AError {
+            when(delegate.onOpenLiveExchange(context)).thenThrow(new UnsupportedOperationError());
+
+            assertThrows(UnsupportedOperationError.class, () -> decorator.onOpenLiveExchange(context));
+
+            verify(delegate).onOpenLiveExchange(context);
         }
     }
 

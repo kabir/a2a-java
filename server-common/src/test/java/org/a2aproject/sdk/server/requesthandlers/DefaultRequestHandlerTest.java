@@ -1,6 +1,7 @@
 package org.a2aproject.sdk.server.requesthandlers;
 
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -11,6 +12,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.time.Duration;
@@ -21,6 +25,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -42,6 +48,7 @@ import org.a2aproject.sdk.server.agentexecution.LiveAgentExecutor;
 import org.a2aproject.sdk.server.agentexecution.LiveInputSession;
 import org.a2aproject.sdk.server.agentexecution.RequestContext;
 import org.a2aproject.sdk.server.auth.TaskOperation;
+import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
 import org.a2aproject.sdk.server.config.A2AConfigProvider;
 import org.a2aproject.sdk.server.events.EventQueue;
 import org.a2aproject.sdk.server.events.EventQueueItem;
@@ -55,11 +62,14 @@ import org.a2aproject.sdk.server.tasks.AgentEmitter;
 import org.a2aproject.sdk.server.tasks.LiveInput;
 import org.a2aproject.sdk.server.tasks.InMemoryPushNotificationConfigStore;
 import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
+import org.a2aproject.sdk.server.tasks.ExecutionClaim;
+import org.a2aproject.sdk.server.tasks.ExecutionClaimAuthority;
 import org.a2aproject.sdk.server.tasks.PendingTaskInput;
 import org.a2aproject.sdk.server.tasks.PushNotificationConfigStore;
 import org.a2aproject.sdk.server.tasks.PushNotificationSender;
 import org.a2aproject.sdk.server.tasks.TaskStateProvider;
 import org.a2aproject.sdk.server.tasks.TaskStore;
+import org.a2aproject.sdk.server.version.InterfaceRegistration;
 import org.a2aproject.sdk.server.version.ServerVersionPolicy;
 import org.a2aproject.sdk.server.version.VersionedOutputProjector;
 import org.a2aproject.sdk.spec.A2AError;
@@ -89,6 +99,7 @@ import org.a2aproject.sdk.spec.TaskState;
 import org.a2aproject.sdk.spec.TaskStatus;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
 import org.a2aproject.sdk.spec.TextPart;
+import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -107,6 +118,684 @@ import org.junit.jupiter.params.provider.ValueSource;
  * 4. Perform async cleanup
  */
 public class DefaultRequestHandlerTest {
+
+    @Test
+    void twoOrdinarySendersHaveOneWinnerBeforeQueueAndMutationSideEffects() throws Exception {
+        useStore(new InMemoryTaskStore(true));
+        InMemoryTaskStore store = (InMemoryTaskStore) taskStore;
+        Task active = Task.builder().id("ordinary-claim-race").contextId("ordinary-claim-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+        CountDownLatch workerStarted = new CountDownLatch(1);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        CountDownLatch workerExited = new CountDownLatch(1);
+        AtomicInteger launches = new AtomicInteger();
+        agentExecutorExecute = (context, emitter) -> {
+            launches.incrementAndGet();
+            emitter.startWork();
+            workerStarted.countDown();
+            try {
+                releaseWorker.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                workerExited.countDown();
+            }
+        };
+        try {
+            ServerCallContext context = liveEnabledContext("1.0");
+            requestHandler.onMessageSend(ordinaryParams(active, "ordinary-winner"), context);
+            assertTrue(workerStarted.await(5, TimeUnit.SECONDS));
+            EventQueue queueBefore = queueManager.get(active.id());
+            var snapshotBeforeLoser = store.readSnapshot(active.id());
+
+            assertThrows(UnsupportedOperationError.class,
+                    () -> requestHandler.onMessageSend(ordinaryParams(active, "ordinary-loser"), context));
+
+            assertEquals(1, launches.get(), "the losing ordinary call must not launch an executor");
+            assertSame(queueBefore, queueManager.get(active.id()), "the losing call must not install or replace a queue");
+            assertEquals(snapshotBeforeLoser, store.readSnapshot(active.id()),
+                    "the losing call must not commit input");
+        } finally {
+            releaseWorker.countDown();
+        }
+        assertTrue(workerExited.await(5, TimeUnit.SECONDS));
+        awaitNoExecutionClaim(active.id());
+    }
+
+    @Test
+    void legacyOnlyHandlerWithStockStoreKeepsOrdinaryContentionBehavior() throws Exception {
+        InMemoryTaskStore store = (InMemoryTaskStore) taskStore;
+        Task active = Task.builder().id("legacy-ordinary-contention").contextId("legacy-ordinary-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+        CountDownLatch firstWorkerStarted = new CountDownLatch(1);
+        CountDownLatch workersStarted = new CountDownLatch(2);
+        CountDownLatch releaseWorkers = new CountDownLatch(1);
+        AtomicInteger launches = new AtomicInteger();
+        agentExecutorExecute = (context, emitter) -> {
+            launches.incrementAndGet();
+            emitter.startWork();
+            firstWorkerStarted.countDown();
+            workersStarted.countDown();
+            try {
+                releaseWorkers.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        ServerCallContext legacyContext = contextWithVersion("1.0");
+        try {
+            requestHandler.onMessageSend(ordinaryParams(active, "legacy-ordinary-first"), legacyContext);
+            assertTrue(firstWorkerStarted.await(5, TimeUnit.SECONDS));
+            assertNull(((ExecutionClaimAuthority) store).currentExecutionClaim(active.id()));
+
+            assertDoesNotThrow(() -> requestHandler.onMessageSend(
+                    ordinaryParams(active, "legacy-ordinary-second"), legacyContext));
+            assertTrue(workersStarted.await(5, TimeUnit.SECONDS), "both ordinary sends retain legacy dispatch");
+            assertEquals(2, launches.get());
+            assertNull(((ExecutionClaimAuthority) store).currentExecutionClaim(active.id()));
+        } finally {
+            releaseWorkers.countDown();
+        }
+    }
+
+    @Test
+    void defaultOffStoreKeepsNonStreaming11OrdinaryDispatch() {
+        InMemoryTaskStore store = (InMemoryTaskStore) taskStore;
+        Task active = Task.builder().id("default-off-11-send").contextId("default-off-11-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+        agentExecutorExecute = (context, emitter) -> emitter.complete();
+
+        EventKind result = requestHandler.onMessageSend(ordinaryParams(active, "default-off-11-input"),
+                registeredContext("1.1", Set.of("1.1")));
+
+        assertNotNull(result);
+        assertFalse(((ExecutionClaimAuthority) store).liveCohortEnabled());
+        assertNull(((ExecutionClaimAuthority) store).currentExecutionClaim(active.id()));
+    }
+
+    @Test
+    void distinctLegacyAndLiveHandlersShareCohortArbitrationInBothWinnerOrders() throws Exception {
+        useStore(new InMemoryTaskStore(true));
+        InMemoryTaskStore store = (InMemoryTaskStore) taskStore;
+        AtomicInteger executorLaunches = new AtomicInteger();
+        AtomicInteger liveLaunches = new AtomicInteger();
+        CountDownLatch ordinaryStarted = new CountDownLatch(1);
+        CountDownLatch releaseOrdinary = new CountDownLatch(1);
+        CountDownLatch ordinaryExited = new CountDownLatch(1);
+        agentExecutorExecute = (context, emitter) -> {
+            executorLaunches.incrementAndGet();
+            emitter.startWork();
+            ordinaryStarted.countDown();
+            try {
+                releaseOrdinary.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                ordinaryExited.countDown();
+            }
+            emitter.complete();
+        };
+        DefaultRequestHandler liveHandler = DefaultRequestHandler.builder()
+                .agentExecutor(executor).taskStore(taskStore).queueManager(queueManager)
+                .pushConfigStore(pushConfigStore).pushNotificationsEnabled(true)
+                .mainEventBusProcessor(mainEventBusProcessor).executor(internalExecutor)
+                .eventConsumerExecutor(internalExecutor).authorizationRequired(false).build();
+        LiveAgentExecutor liveExecutor = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext context, AgentEmitter emitter) {
+                liveLaunches.incrementAndGet();
+            }
+
+            @Override
+            public void executeLive(RequestContext context, AgentEmitter emitter, LiveInputSession session) {
+                liveLaunches.incrementAndGet();
+            }
+
+            @Override
+            public void cancel(RequestContext context, AgentEmitter emitter) {
+            }
+        };
+        ServerCallContext liveCallContext = registeredContext("1.1", Set.of("1.1"));
+        ServerCallContext legacyUnaryContext = contextWithEffectiveCard(true);
+        legacyUnaryContext.attachInterfaceRegistration(new InterfaceRegistration(TransportProtocol.JSONRPC,
+                "http://legacy.example", null, Set.of("0.3", "1.0"), false));
+        ServerCallContext legacyStreamingContext = contextWithEffectiveCard(true);
+        legacyStreamingContext.attachInterfaceRegistration(new InterfaceRegistration(TransportProtocol.JSONRPC,
+                "http://legacy.example", null, Set.of("0.3", "1.0"), false));
+        try {
+            Task liveUnaryTask = Task.builder().id("live-first-unary").contextId("live-first-unary-context")
+                    .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+            store.save(liveUnaryTask, false);
+            LiveExecutorRegistry.Lease liveUnary = liveHandler.reserveLiveExecutor(liveUnaryTask.id(), liveExecutor,
+                    new RequestContext.Builder().setTaskId(liveUnaryTask.id())
+                            .setContextId(liveUnaryTask.contextId()).setServerCallContext(liveCallContext).build());
+            var unaryBefore = store.readSnapshot(liveUnaryTask.id());
+            assertThrows(UnsupportedOperationError.class, () -> requestHandler.onMessageSend(
+                    ordinaryParamsWithHook(liveUnaryTask, "legacy-loses-unary"), legacyUnaryContext));
+            assertEquals(unaryBefore, store.readSnapshot(liveUnaryTask.id()));
+            assertNull(queueManager.get(liveUnaryTask.id()));
+            assertEquals(List.of(), pushConfigStore.getInfo(
+                    new org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams(liveUnaryTask.id())).configs());
+            assertEquals(0, executorLaunches.get());
+            liveHandler.removeTerminalLiveExecutor(liveUnary);
+
+            Task liveStreamingTask = Task.builder().id("live-first-streaming").contextId("live-first-streaming-context")
+                    .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+            store.save(liveStreamingTask, false);
+            LiveExecutorRegistry.Lease liveStreaming = liveHandler.reserveLiveExecutor(liveStreamingTask.id(), liveExecutor,
+                    new RequestContext.Builder().setTaskId(liveStreamingTask.id())
+                            .setContextId(liveStreamingTask.contextId()).setServerCallContext(liveCallContext).build());
+            var streamingBefore = store.readSnapshot(liveStreamingTask.id());
+            assertThrows(UnsupportedOperationError.class, () -> requestHandler.onMessageSendStream(
+                    ordinaryParamsWithHook(liveStreamingTask, "legacy-loses-stream"), legacyStreamingContext));
+            assertEquals(streamingBefore, store.readSnapshot(liveStreamingTask.id()));
+            assertNull(queueManager.get(liveStreamingTask.id()));
+            assertEquals(List.of(), pushConfigStore.getInfo(
+                    new org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams(liveStreamingTask.id())).configs());
+            assertEquals(0, executorLaunches.get());
+            liveHandler.removeTerminalLiveExecutor(liveStreaming);
+
+            Task ordinaryTask = Task.builder().id("ordinary-first-live-loses").contextId("ordinary-first-context")
+                    .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+            store.save(ordinaryTask, false);
+            requestHandler.onMessageSend(ordinaryParams(ordinaryTask, "legacy-wins"), legacyUnaryContext);
+            assertTrue(ordinaryStarted.await(5, TimeUnit.SECONDS));
+            EventQueue ordinaryQueue = queueManager.get(ordinaryTask.id());
+            var ordinarySnapshot = store.readSnapshot(ordinaryTask.id());
+            ExecutionClaim ordinaryClaim = ((ExecutionClaimAuthority) store).currentExecutionClaim(ordinaryTask.id());
+            assertNotNull(ordinaryClaim);
+            assertEquals(ExecutionClaim.Mode.ORDINARY, ordinaryClaim.mode());
+
+            assertThrows(IllegalStateException.class, () -> liveHandler.reserveLiveExecutor(ordinaryTask.id(),
+                    liveExecutor, new RequestContext.Builder().setTaskId(ordinaryTask.id())
+                            .setContextId(ordinaryTask.contextId()).setServerCallContext(liveCallContext).build()));
+            assertEquals(ordinarySnapshot, store.readSnapshot(ordinaryTask.id()));
+            assertSame(ordinaryQueue, queueManager.get(ordinaryTask.id()));
+            assertEquals(0, liveLaunches.get());
+            assertEquals(1, executorLaunches.get());
+        } finally {
+            releaseOrdinary.countDown();
+            liveHandler.closePublicationReconciler();
+        }
+        assertTrue(ordinaryExited.await(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void enabledStoreStartsRecoveryBeforeAnyClaimedRequest() throws Exception {
+        useStore(new InMemoryTaskStore(true));
+        InMemoryTaskStore store = (InMemoryTaskStore) taskStore;
+        Task expiredTask = Task.builder().id("cohort-recovery-target").contextId("cohort-recovery-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(expiredTask, false);
+        ExecutionClaimAuthority authority = store;
+        ExecutionClaim expired = authority.acquireExecutionClaim(expiredTask.id(), "expired-ordinary",
+                ExecutionClaim.Mode.ORDINARY, Duration.ofMillis(5)).orElseThrow();
+        await().atMost(2, TimeUnit.SECONDS).until(() -> !expired.expiresAt().isAfter(Instant.now()));
+
+        await().atMost(5, TimeUnit.SECONDS).until(() -> {
+            Task recovered = store.get(expiredTask.id());
+            return recovered != null && recovered.status().state() == TaskState.TASK_STATE_FAILED;
+        });
+        assertNull(authority.currentExecutionClaim(expiredTask.id()));
+    }
+
+    @Test
+    void authorizationRejectsBeforeExecutionClaimContention() {
+        useStore(new InMemoryTaskStore(true));
+        InMemoryTaskStore store = (InMemoryTaskStore) taskStore;
+        Task active = Task.builder().id("ordinary-auth-order").contextId("ordinary-auth-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+        ExecutionClaimAuthority authority = (ExecutionClaimAuthority) store;
+        ExecutionClaim live = authority.acquireExecutionClaim(active.id(), "held-live-owner", ExecutionClaim.Mode.LIVE,
+                Duration.ofMinutes(1)).orElseThrow();
+        TaskAuthorizationProvider authorization = mock(TaskAuthorizationProvider.class);
+        when(authorization.checkWrite(any(), eq(active.id()), eq(TaskOperation.MESSAGE_SEND))).thenReturn(false);
+        ((DefaultRequestHandler) requestHandler).closePublicationReconciler();
+        requestHandler = DefaultRequestHandler.builder().agentExecutor(executor).taskStore(taskStore)
+                .queueManager(queueManager).pushConfigStore(pushConfigStore).mainEventBusProcessor(mainEventBusProcessor)
+                .executor(internalExecutor).eventConsumerExecutor(internalExecutor)
+                .authorizationProvider(authorization).build();
+        AtomicInteger launches = new AtomicInteger();
+        agentExecutorExecute = (context, emitter) -> launches.incrementAndGet();
+
+        assertThrows(TaskNotFoundError.class,
+                () -> requestHandler.onMessageSend(ordinaryParams(active, "unauthorized-contender"),
+                        liveEnabledContext("1.1")));
+
+        verify(authorization).checkWrite(any(), eq(active.id()), eq(TaskOperation.MESSAGE_SEND));
+        assertEquals(0, launches.get());
+        assertNull(queueManager.get(active.id()));
+        assertEquals(live, authority.currentExecutionClaim(active.id()));
+        assertSame(active, store.get(active.id()));
+    }
+
+    @Test
+    void canceledWorkerRetainsClaimUntilWorkerAndAdmittedOutputSettle() throws Exception {
+        useStore(new InMemoryTaskStore(true));
+        InMemoryTaskStore store = (InMemoryTaskStore) taskStore;
+        Task active = Task.builder().id("ordinary-cancel-claim").contextId("ordinary-cancel-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+        CountDownLatch workerStarted = new CountDownLatch(1);
+        CountDownLatch allowWorkerExit = new CountDownLatch(1);
+        CountDownLatch workerExited = new CountDownLatch(1);
+        CountDownLatch outputAdmitted = new CountDownLatch(1);
+        CountDownLatch allowOutputSettlement = new CountDownLatch(1);
+        AtomicInteger launches = new AtomicInteger();
+        mainEventBusProcessor.setCallback(new MainEventBusProcessorCallback() {
+            @Override
+            public void onEventProcessed(String taskId, Event event) {
+                if (taskId.equals(active.id()) && event instanceof TaskStatusUpdateEvent update
+                        && update.status().state() == TaskState.TASK_STATE_WORKING) {
+                    outputAdmitted.countDown();
+                    awaitGateIgnoringInterrupt(allowOutputSettlement);
+                }
+            }
+
+            @Override
+            public void onTaskFinalized(String taskId) {
+            }
+        });
+        agentExecutorExecute = (context, emitter) -> {
+            launches.incrementAndGet();
+            emitter.startWork();
+            workerStarted.countDown();
+            try {
+                allowWorkerExit.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                workerExited.countDown();
+            }
+        };
+
+        try {
+            ServerCallContext context = liveEnabledContext("1.0");
+            requestHandler.onMessageSend(ordinaryParams(active, "ordinary-cancel-input"), context);
+            assertTrue(workerStarted.await(5, TimeUnit.SECONDS));
+            assertTrue(outputAdmitted.await(5, TimeUnit.SECONDS));
+            ExecutionClaimAuthority authority = (ExecutionClaimAuthority) store;
+            ExecutionClaim claim = authority.currentExecutionClaim(active.id());
+            assertNotNull(claim);
+            assertEquals(ExecutionClaim.Mode.ORDINARY, claim.mode());
+
+            ((DefaultRequestHandler) requestHandler).cancelRunningAgent(active.id());
+            EventQueue disconnectedObserver = queueManager.createOrTap(active.id());
+            disconnectedObserver.close(true);
+            assertEquals(claim, authority.currentExecutionClaim(active.id()),
+                    "cancellation and observer disconnect do not prove worker/output quiescence");
+            assertThrows(UnsupportedOperationError.class,
+                    () -> requestHandler.onMessageSend(ordinaryParams(active, "ordinary-after-cancel"), context));
+            assertEquals(1, launches.get());
+
+            allowWorkerExit.countDown();
+            assertTrue(workerExited.await(5, TimeUnit.SECONDS));
+            assertEquals(claim, authority.currentExecutionClaim(active.id()),
+                    "the admitted status output remains in flight while the main processor callback is held");
+        } finally {
+            allowWorkerExit.countDown();
+            allowOutputSettlement.countDown();
+        }
+        awaitNoExecutionClaim(active.id());
+    }
+
+    @Test
+    void synchronousLaunchWrapperFailureReleasesOrdinaryClaim() {
+        useStore(new InMemoryTaskStore(true));
+        InMemoryTaskStore store = (InMemoryTaskStore) taskStore;
+        Task active = Task.builder().id("ordinary-wrapper-failure").contextId("ordinary-wrapper-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+        ServerCallContext context = contextWithEffectiveCard(true);
+        attachLiveRegistration(context);
+        context.getState().put(ServerCallContext.EXECUTION_WRAPPER_KEY,
+                (java.util.function.UnaryOperator<Runnable>) ignored -> {
+                    throw new RejectedExecutionException("ordinary wrapper probe");
+                });
+
+        assertThrows(RejectedExecutionException.class,
+                () -> requestHandler.onMessageSend(ordinaryParams(active, "ordinary-wrapper-input"), context));
+
+        assertNull(((ExecutionClaimAuthority) store).currentExecutionClaim(active.id()));
+        assertFalse(((DefaultRequestHandler) requestHandler).isAgentExecutionTracked(active.id()));
+    }
+
+    @Test
+    void recoveryFenceBeforeQueuedOrdinaryWorkerEntrySkipsExecutor() throws Exception {
+        useStore(new InMemoryTaskStore(true));
+        InMemoryTaskStore store = (InMemoryTaskStore) taskStore;
+        Task active = Task.builder().id("ordinary-fence-before-start").contextId("ordinary-fence-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+        CountDownLatch wrapperEntered = new CountDownLatch(1);
+        CountDownLatch allowWorkerStart = new CountDownLatch(1);
+        AtomicInteger launches = new AtomicInteger();
+        agentExecutorExecute = (context, emitter) -> launches.incrementAndGet();
+        ServerCallContext callContext = liveEnabledContext("1.0");
+        callContext.getState().put(ServerCallContext.EXECUTION_WRAPPER_KEY,
+                (java.util.function.UnaryOperator<Runnable>) runnable -> () -> {
+                    wrapperEntered.countDown();
+                    awaitGate(allowWorkerStart);
+                    runnable.run();
+                });
+
+        ExecutorService requestThread = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> send = requestThread.submit(() ->
+                    requestHandler.onMessageSend(ordinaryParams(active, "ordinary-fenced-queued"), callContext));
+            assertTrue(wrapperEntered.await(2, TimeUnit.SECONDS));
+            ExecutionClaimAuthority authority = store;
+            ExecutionClaim ordinary = authority.currentExecutionClaim(active.id());
+            assertNotNull(ordinary);
+            ExecutionClaim recovery = authority.fenceExecutionClaim(ordinary, "recovery-before-start",
+                    Duration.ofSeconds(30)).orElseThrow();
+            allowWorkerStart.countDown();
+            send.get(3, TimeUnit.SECONDS);
+
+            await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
+                    assertFalse(((DefaultRequestHandler) requestHandler).isAgentExecutionTracked(active.id())));
+            assertEquals(0, launches.get(), "the exact start permit is denied after recovery fencing");
+            assertEquals(recovery, authority.currentExecutionClaim(active.id()),
+                    "the stale unary finalizer cannot release the recovery claim");
+        } finally {
+            allowWorkerStart.countDown();
+            requestThread.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void staleUnaryAndStreamingFinalizersCannotReleaseNewerRecoveryClaim(boolean streaming) throws Exception {
+        useStore(new InMemoryTaskStore(true));
+        InMemoryTaskStore store = (InMemoryTaskStore) taskStore;
+        String taskId = streaming ? "stale-stream-finalizer" : "stale-unary-finalizer";
+        Task active = Task.builder().id(taskId).contextId(taskId + "-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+        CountDownLatch workerStarted = new CountDownLatch(1);
+        CountDownLatch allowWorkerExit = new CountDownLatch(1);
+        CountDownLatch workerExited = new CountDownLatch(1);
+        agentExecutorExecute = (context, emitter) -> {
+            workerStarted.countDown();
+            awaitGate(allowWorkerExit);
+            workerExited.countDown();
+        };
+        ServerCallContext callContext = liveEnabledContext("1.0");
+        MessageSendParams params = ordinaryParams(active, taskId + "-input");
+        ExecutorService requestThread = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> send = requestThread.submit(() -> {
+                if (streaming) {
+                    requestHandler.onMessageSendStream(params, callContext);
+                } else {
+                    requestHandler.onMessageSend(params, callContext);
+                }
+            });
+            assertTrue(workerStarted.await(3, TimeUnit.SECONDS));
+            ExecutionClaimAuthority authority = store;
+            ExecutionClaim original = authority.currentExecutionClaim(taskId);
+            assertNotNull(original);
+            assertEquals(ExecutionClaim.Mode.ORDINARY, original.mode());
+            ExecutionClaim recovery = authority.fenceExecutionClaim(original, "recovery-after-start",
+                    Duration.ofSeconds(30)).orElseThrow();
+
+            allowWorkerExit.countDown();
+            assertTrue(workerExited.await(3, TimeUnit.SECONDS));
+            send.get(3, TimeUnit.SECONDS);
+            await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
+                    assertFalse(((DefaultRequestHandler) requestHandler).isAgentExecutionTracked(taskId)));
+            assertEquals(recovery, authority.currentExecutionClaim(taskId),
+                    "the stale " + (streaming ? "streaming" : "unary")
+                            + " finalizer cannot release its replacement recovery claim");
+        } finally {
+            allowWorkerExit.countDown();
+            requestThread.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void pausedUnaryAndStreamingFinalizersPreserveNewTrackedWorkerAndItsRegistration(boolean streaming)
+            throws Exception {
+        useStore(new InMemoryTaskStore(true));
+        InMemoryTaskStore store = (InMemoryTaskStore) taskStore;
+        String taskId = streaming ? "finalizer-identity-stream" : "finalizer-identity-unary";
+        Task active = Task.builder().id(taskId).contextId(taskId + "-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+
+        ((DefaultRequestHandler) requestHandler).closePublicationReconciler();
+        EventQueueUtil.stop(mainEventBusProcessor);
+        ConcurrentMap<String, Message> observedRegistrations = new ConcurrentHashMap<>();
+        mainEventBusProcessor = new MainEventBusProcessor(mainEventBus, store, PushNotificationSender.NOOP, queueManager) {
+            @Override
+            public void registerInitialMessage(String registeredTaskId, Message message) {
+                super.registerInitialMessage(registeredTaskId, message);
+                observedRegistrations.put(registeredTaskId, message);
+            }
+
+            @Override
+            public void clearInitialMessageAfterEvents(String registeredTaskId) {
+                observedRegistrations.remove(registeredTaskId);
+                super.clearInitialMessageAfterEvents(registeredTaskId);
+            }
+        };
+        EventQueueUtil.start(mainEventBusProcessor);
+        requestHandler = DefaultRequestHandler.builder().agentExecutor(executor).taskStore(taskStore)
+                .queueManager(queueManager).pushConfigStore(pushConfigStore).mainEventBusProcessor(mainEventBusProcessor)
+                .executor(internalExecutor).eventConsumerExecutor(internalExecutor).authorizationRequired(false).build();
+
+        CountDownLatch aWorkerStarted = new CountDownLatch(1);
+        CountDownLatch releaseAWorker = new CountDownLatch(1);
+        CountDownLatch bWorkerStarted = new CountDownLatch(1);
+        CountDownLatch releaseBWorker = new CountDownLatch(1);
+        CountDownLatch aFinalizerEntered = new CountDownLatch(1);
+        CountDownLatch releaseAFinalizer = new CountDownLatch(1);
+        CountDownLatch bFinalizerEntered = new CountDownLatch(1);
+        CountDownLatch releaseBFinalizer = new CountDownLatch(1);
+        CountDownLatch cancelReachedExecutor = new CountDownLatch(1);
+        AtomicInteger finalizerNumber = new AtomicInteger();
+        AtomicInteger launchNumber = new AtomicInteger();
+        agentExecutorExecute = (context, emitter) -> {
+            int launch = launchNumber.incrementAndGet();
+            if (launch == 1) {
+                emitter.startWork();
+                aWorkerStarted.countDown();
+                awaitGateIgnoringInterrupt(releaseAWorker);
+            } else {
+                emitter.startWork();
+                bWorkerStarted.countDown();
+                awaitGateIgnoringInterrupt(releaseBWorker);
+            }
+        };
+        agentExecutorCancel = (context, emitter) -> {
+            cancelReachedExecutor.countDown();
+            emitter.cancel();
+        };
+        ((DefaultRequestHandler) requestHandler).setRequestFinalizerBarrier(ignored -> {
+            if (finalizerNumber.incrementAndGet() == 1) {
+                aFinalizerEntered.countDown();
+                awaitGateIgnoringInterrupt(releaseAFinalizer);
+            } else {
+                bFinalizerEntered.countDown();
+                awaitGateIgnoringInterrupt(releaseBFinalizer);
+            }
+        });
+
+        ExecutorService requests = Executors.newFixedThreadPool(2);
+        try {
+            ServerCallContext context = liveEnabledContext("1.0");
+            Future<?> aRequest = requests.submit(() -> {
+                if (streaming) {
+                    requestHandler.onMessageSendStream(ordinaryParams(active, "finalizer-a"), context);
+                } else {
+                    requestHandler.onMessageSend(ordinaryParams(active, "finalizer-a"), context);
+                }
+            });
+            assertTrue(aWorkerStarted.await(3, TimeUnit.SECONDS));
+            assertTrue(aFinalizerEntered.await(3, TimeUnit.SECONDS), "A is paused in its own finalizer");
+            ExecutionClaimAuthority authority = store;
+            ExecutionClaim aClaim = authority.currentExecutionClaim(taskId);
+            assertNotNull(aClaim);
+            assertEquals(ExecutionClaim.Mode.ORDINARY, aClaim.mode());
+
+            releaseAWorker.countDown();
+            awaitNoExecutionClaim(taskId);
+            Future<?> bRequest = requests.submit(() -> {
+                if (streaming) {
+                    requestHandler.onMessageSendStream(ordinaryParams(active, "finalizer-b"), context);
+                } else {
+                    requestHandler.onMessageSend(ordinaryParams(active, "finalizer-b"), context);
+                }
+            });
+            assertTrue(bWorkerStarted.await(3, TimeUnit.SECONDS));
+            assertTrue(bFinalizerEntered.await(3, TimeUnit.SECONDS), "B installs tracking before its finalizer pauses");
+            ExecutionClaim bClaim = authority.currentExecutionClaim(taskId);
+            assertNotNull(bClaim);
+            assertFalse(aClaim.equals(bClaim));
+            Message bRegistration = Message.builder().messageId("finalizer-b-registration")
+                    .role(Message.Role.ROLE_USER).taskId(taskId).contextId(active.contextId())
+                    .parts(new TextPart("B opening input" )).build();
+            mainEventBusProcessor.registerInitialMessage(taskId, bRegistration);
+
+            releaseAFinalizer.countDown();
+            aRequest.get(3, TimeUnit.SECONDS);
+            DefaultRequestHandler handler = (DefaultRequestHandler) requestHandler;
+            assertTrue(handler.isAgentExecutionTracked(taskId), "A must not remove B's tracking entry");
+            assertEquals(bClaim, authority.currentExecutionClaim(taskId), "A must not release B's exact claim");
+            assertSame(bRegistration, observedRegistrations.get(taskId), "A must not delete B's registration");
+
+            requestHandler.onCancelTask(new CancelTaskParams(taskId), NULL_CONTEXT);
+            assertTrue(cancelReachedExecutor.await(3, TimeUnit.SECONDS), "cancellation reaches the active B worker");
+            assertTrue(handler.isAgentExecutionTracked(taskId), "cancellation notification does not settle B's worker");
+            assertEquals(bClaim, authority.currentExecutionClaim(taskId), "B retains its claim until its worker exits");
+
+            releaseBWorker.countDown();
+            awaitNoExecutionClaim(taskId);
+            releaseBFinalizer.countDown();
+            bRequest.get(3, TimeUnit.SECONDS);
+        } finally {
+            releaseAWorker.countDown();
+            releaseBWorker.countDown();
+            releaseAFinalizer.countDown();
+            releaseBFinalizer.countDown();
+            requests.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedClaimedUnaryOrStreamingSetupDetachesChildBeforeReacquisition(boolean streaming) throws Exception {
+        ChildCountAtClaimReleaseStore store = new ChildCountAtClaimReleaseStore();
+        useStore(store);
+        Task active = Task.builder().id("failed-claimed-setup-" + streaming)
+                .contextId("failed-claimed-setup-context-" + streaming)
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+        EventQueue survivingObserver = queueManager.createOrTap(active.id());
+        assertEquals(1, queueManager.getActiveChildQueueCount(active.id()));
+        store.observeChildCountAtRelease(() -> queueManager.getActiveChildQueueCount(active.id()));
+
+        RejectedExecutionException expectedFailure = new RejectedExecutionException("submission rejected");
+        ((DefaultRequestHandler) requestHandler).closePublicationReconciler();
+        requestHandler = DefaultRequestHandler.builder().agentExecutor(executor).taskStore(store)
+                .queueManager(queueManager).pushConfigStore(pushConfigStore).mainEventBusProcessor(mainEventBusProcessor)
+                .executor(command -> { throw expectedFailure; }).eventConsumerExecutor(internalExecutor)
+                .authorizationRequired(false).build();
+
+        ServerCallContext context = liveEnabledContext("1.0");
+        RuntimeException failure = assertThrows(RejectedExecutionException.class, () -> {
+            if (streaming) {
+                requestHandler.onMessageSendStream(ordinaryParams(active, "failed-stream-setup"), context);
+            } else {
+                requestHandler.onMessageSend(ordinaryParams(active, "failed-unary-setup"), context);
+            }
+        });
+        assertSame(expectedFailure, failure, "setup failure must preserve the executor's original error");
+        assertEquals(1, store.childCountAtFirstRelease(),
+                "the failed request's exact child is detached when the claim is released");
+        assertNull(store.currentExecutionClaim(active.id()), "a worker that never started releases its exact claim");
+        assertFalse(survivingObserver.isClosed());
+        assertEquals(1, queueManager.getActiveChildQueueCount(active.id()),
+                "the failed request's child must be detached before another request can reacquire the claim");
+
+        ((DefaultRequestHandler) requestHandler).closePublicationReconciler();
+        requestHandler = DefaultRequestHandler.builder().agentExecutor(executor).taskStore(store)
+                .queueManager(queueManager).pushConfigStore(pushConfigStore).mainEventBusProcessor(mainEventBusProcessor)
+                .executor(internalExecutor).eventConsumerExecutor(internalExecutor)
+                .authorizationRequired(false).build();
+        agentExecutorExecute = (requestContext, emitter) -> {
+            emitter.addArtifact(List.of(new TextPart("only-surviving-observer")));
+            emitter.complete();
+        };
+
+        requestHandler.onMessageSend(ordinaryParams(active, "after-failed-setup"), context);
+        awaitNoExecutionClaim(active.id());
+
+        boolean receivedRetryArtifact = false;
+        boolean receivedRetryCompletion = false;
+        for (int i = 0; i < 8 && !receivedRetryCompletion; i++) {
+            EventQueueItem item = survivingObserver.dequeueEventItem(5_000);
+            assertNotNull(item, "the surviving observer receives the retry publication");
+            Event event = item.getEvent();
+            if (event instanceof TaskArtifactUpdateEvent) {
+                receivedRetryArtifact = true;
+            } else if (event instanceof TaskStatusUpdateEvent statusUpdate
+                    && statusUpdate.status().state() == TaskState.TASK_STATE_COMPLETED) {
+                receivedRetryCompletion = true;
+            }
+        }
+        assertTrue(receivedRetryArtifact, "the surviving observer receives the retry's artifact publication");
+        assertTrue(receivedRetryCompletion, "the surviving observer receives the retry's completion publication");
+        assertFalse(survivingObserver.isClosed());
+        assertEquals(1, queueManager.getActiveChildQueueCount(active.id()),
+                "only the explicitly retained observer remains attached after retry completion");
+        survivingObserver.close(true);
+    }
+
+    private static final class ChildCountAtClaimReleaseStore extends InMemoryTaskStore {
+        private final AtomicInteger childCountAtFirstRelease = new AtomicInteger(-1);
+        private volatile java.util.function.IntSupplier childCount = () -> -1;
+
+        private ChildCountAtClaimReleaseStore() {
+            super(true);
+        }
+
+        private void observeChildCountAtRelease(java.util.function.IntSupplier childCount) {
+            this.childCount = childCount;
+        }
+
+        private int childCountAtFirstRelease() {
+            return childCountAtFirstRelease.get();
+        }
+
+        @Override
+        public boolean compareAndReleaseExecutionClaim(ExecutionClaim claim) {
+            childCountAtFirstRelease.compareAndSet(-1, childCount.getAsInt());
+            return super.compareAndReleaseExecutionClaim(claim);
+        }
+    }
+
+    private static MessageSendParams ordinaryParams(Task task, String messageId) {
+        Message message = Message.builder().messageId(messageId).role(Message.Role.ROLE_USER)
+                .taskId(task.id()).contextId(task.contextId()).parts(new TextPart("ordinary input")).build();
+        return MessageSendParams.builder().message(message).configuration(DEFAULT_CONFIG).build();
+    }
+
+    private static MessageSendParams ordinaryParamsWithHook(Task task, String messageId) {
+        Message message = Message.builder().messageId(messageId).role(Message.Role.ROLE_USER)
+                .taskId(task.id()).contextId(task.contextId()).parts(new TextPart("ordinary input")).build();
+        return MessageSendParams.builder().message(message)
+                .configuration(MessageSendConfiguration.builder()
+                        .taskPushNotificationConfig(TaskPushNotificationConfig.builder()
+                                .url("https://example.com/push").build())
+                        .build())
+                .build();
+    }
 
     @ParameterizedTest(name = "streaming={0}, role={1}, existing={2}")
     @CsvSource({
@@ -213,6 +902,7 @@ public class DefaultRequestHandlerTest {
 
     @Test
     public void internalLeasedSubmissionUsesTheExactExecutorContextAndMailbox() throws Exception {
+        useStore(new InMemoryTaskStore(true));
         AtomicInteger ordinaryDispatches = new AtomicInteger();
         agentExecutorExecute = (context, emitter) -> ordinaryDispatches.incrementAndGet();
         CountDownLatch liveExecution = new CountDownLatch(1);
@@ -282,6 +972,7 @@ public class DefaultRequestHandlerTest {
 
     @Test
     public void cancelingLiveTrackingSignalsCancellationButWaitsForWorkerExit() throws Exception {
+        useStore(new InMemoryTaskStore(true));
         String taskId = "leased-cancel-waits-for-worker";
         String contextId = taskId + "-context";
         CountDownLatch workerStarted = new CountDownLatch(1);
@@ -330,6 +1021,7 @@ public class DefaultRequestHandlerTest {
 
     @Test
     public void terminalRemovalClosesMailboxAndRetainsStartedWorkersLeaseUntilExit() throws Exception {
+        useStore(new InMemoryTaskStore(true));
         String taskId = "terminal-retains-started-lease";
         String contextId = taskId + "-context";
         CountDownLatch workerStarted = new CountDownLatch(1);
@@ -378,6 +1070,7 @@ public class DefaultRequestHandlerTest {
 
     @Test
     public void staleSubmissionCannotReplaceTrackingForReplacementLease() throws Exception {
+        useStore(new InMemoryTaskStore(true));
         String taskId = "stale-live-tracking";
         String contextId = taskId + "-context";
         CountDownLatch staleWrapperEntered = new CountDownLatch(1);
@@ -459,6 +1152,7 @@ public class DefaultRequestHandlerTest {
     @ValueSource(booleans = { false, true })
     public void shutdownOrTerminalRemovalBeforeWorkerStartSkipsTheLeasedExecutor(boolean terminalRemoval)
             throws Exception {
+        useStore(new InMemoryTaskStore(true));
         String taskId = terminalRemoval ? "terminal-before-start" : "shutdown-before-start";
         String contextId = taskId + "-context";
         CountDownLatch wrapperEntered = new CountDownLatch(1);
@@ -510,6 +1204,7 @@ public class DefaultRequestHandlerTest {
 
     @Test
     public void asynchronousWrapperFailureRemovesExactLiveTrackingEntry() throws Exception {
+        useStore(new InMemoryTaskStore(true));
         String taskId = "leased-async-wrapper-failure";
         String contextId = taskId + "-context";
         CountDownLatch submissionDone = new CountDownLatch(1);
@@ -538,6 +1233,7 @@ public class DefaultRequestHandlerTest {
 
     @Test
     public void synchronousWrapperFailureReleasesTheExactLiveLease() {
+        useStore(new InMemoryTaskStore(true));
         String taskId = "leased-sync-wrapper-failure";
         String contextId = taskId + "-context";
         DefaultRequestHandler handler = (DefaultRequestHandler) requestHandler;
@@ -670,10 +1366,40 @@ public class DefaultRequestHandlerTest {
                 .build();
     }
 
+    private void useStore(InMemoryTaskStore store) {
+        if (requestHandler != null) {
+            ((DefaultRequestHandler) requestHandler).closePublicationReconciler();
+        }
+        if (mainEventBusProcessor != null) {
+            EventQueueUtil.stop(mainEventBusProcessor);
+        }
+        taskStore = store;
+        mainEventBus = new MainEventBus();
+        queueManager = new InMemoryQueueManager(store, mainEventBus);
+        mainEventBusProcessor = new MainEventBusProcessor(mainEventBus, store, PushNotificationSender.NOOP,
+                queueManager);
+        EventQueueUtil.start(mainEventBusProcessor);
+        requestHandler = DefaultRequestHandler.builder()
+                .agentExecutor(executor)
+                .taskStore(taskStore)
+                .queueManager(queueManager)
+                .pushConfigStore(pushConfigStore)
+                .pushNotificationsEnabled(true)
+                .mainEventBusProcessor(mainEventBusProcessor)
+                .executor(internalExecutor)
+                .eventConsumerExecutor(internalExecutor)
+                .authorizationRequired(false)
+                .build();
+    }
+
     @AfterEach
     public void cleanup() {
         agentExecutorExecute = null;
         agentExecutorCancel = null;
+
+        if (requestHandler != null) {
+            ((DefaultRequestHandler) requestHandler).closePublicationReconciler();
+        }
 
         // Stop MainEventBusProcessor background thread
         if (mainEventBusProcessor != null) {
@@ -1996,6 +2722,7 @@ public class DefaultRequestHandlerTest {
         // in a non-terminal (SUBMITTED) state and stored in taskStore.
         CountDownLatch firstAgentStarted = new CountDownLatch(1);
         CountDownLatch releaseFirstAgent = new CountDownLatch(1);
+        CountDownLatch firstAgentExited = new CountDownLatch(1);
 
         agentExecutorExecute = (context, emitter) -> {
             emitter.startWork();
@@ -2004,8 +2731,9 @@ public class DefaultRequestHandlerTest {
                 releaseFirstAgent.await(10, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+            } finally {
+                firstAgentExited.countDown();
             }
-            emitter.complete();
         };
 
         Message initialMessage = Message.builder()
@@ -2030,6 +2758,9 @@ public class DefaultRequestHandlerTest {
 
         // Wait until the first agent is actively running (task is non-terminal/WORKING)
         assertTrue(firstAgentStarted.await(5, TimeUnit.SECONDS), "First agent should start");
+        releaseFirstAgent.countDown();
+        assertTrue(firstAgentExited.await(5, TimeUnit.SECONDS), "First ordinary executor should exit");
+        awaitNoExecutionClaim(existingTask.id());
 
         // Capture the contextId that the agent sees in its RequestContext on the follow-up call
         AtomicReference<String> observedContextId = new AtomicReference<>();
@@ -2055,11 +2786,8 @@ public class DefaultRequestHandlerTest {
             .configuration(DEFAULT_CONFIG)
             .build();
 
-        // Release the first agent so the task reaches a non-terminal state that
-        // allows a follow-up (the test uses WORKING state, then we send a second message;
-        // but the spec only allows follow-up to non-terminal tasks so we send before
-        // completion by driving the task to SUBMITTED first via direct store manipulation).
-        // Instead: pre-store the task directly to control state precisely.
+        // Preserve an active task after the first ordinary worker exits, then verify the next
+        // ordinary launch uses the stored context identity.
         Task workingTask = new Task(
             existingTask.id(),
             originalContextId,
@@ -2085,14 +2813,31 @@ public class DefaultRequestHandlerTest {
         assertEquals(originalContextId, observedContextId.get(),
             "Agent should see the original contextId, not a freshly generated one");
 
-        // Cleanup: release the first agent
-        releaseFirstAgent.countDown();
+        // The first executor is already quiescent before this follow-up is admitted.
     }
 
     // ── Protocol version propagation tests ──────────────────────────────────────
 
     private static ServerCallContext contextWithVersion(String version) {
         return new ServerCallContext(null, Map.of(), Set.of(), version);
+    }
+
+    private static ServerCallContext liveEnabledContext(String version) {
+        ServerCallContext context = contextWithVersion(version);
+        attachLiveRegistration(context);
+        return context;
+    }
+
+    private static void attachLiveRegistration(ServerCallContext context) {
+        context.attachInterfaceRegistration(new InterfaceRegistration(TransportProtocol.JSONRPC, "http://example.com",
+                null, Set.of("0.3", "1.0", "1.1"), true));
+    }
+
+    private static ServerCallContext registeredContext(String version, Set<String> versions) {
+        ServerCallContext context = contextWithVersion(version);
+        context.attachInterfaceRegistration(new InterfaceRegistration(TransportProtocol.JSONRPC, "http://example.com",
+                null, versions, versions.contains("1.1")));
+        return context;
     }
 
     static ServerCallContext contextWithEffectiveCard(boolean pushNotifications) {
@@ -2269,6 +3014,7 @@ public class DefaultRequestHandlerTest {
         // Arrange: create an initial task (no push config) — agent stays active
         CountDownLatch agentStarted = new CountDownLatch(1);
         CountDownLatch agentRelease = new CountDownLatch(1);
+        CountDownLatch agentExited = new CountDownLatch(1);
 
         agentExecutorExecute = (context, emitter) -> {
             emitter.startWork();
@@ -2277,8 +3023,9 @@ public class DefaultRequestHandlerTest {
                 agentRelease.await(10, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+            } finally {
+                agentExited.countDown();
             }
-            emitter.complete();
         };
 
         MessageSendParams initialParams = MessageSendParams.builder()
@@ -2290,6 +3037,9 @@ public class DefaultRequestHandlerTest {
         assertInstanceOf(Task.class, initialResult);
         Task existingTask = (Task) initialResult;
         assertTrue(agentStarted.await(5, TimeUnit.SECONDS), "Agent should start");
+        agentRelease.countDown();
+        assertTrue(agentExited.await(5, TimeUnit.SECONDS), "First ordinary executor should exit");
+        awaitNoExecutionClaim(existingTask.id());
 
         try {
             // Now set up agent for the follow-up
@@ -2327,6 +3077,17 @@ public class DefaultRequestHandlerTest {
         } finally {
             agentRelease.countDown();
         }
+    }
+
+    private void awaitNoExecutionClaim(String taskId) throws InterruptedException {
+        if (!(taskStore instanceof org.a2aproject.sdk.server.tasks.ExecutionClaimAuthority authority)) {
+            return;
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (authority.currentExecutionClaim(taskId) != null && System.nanoTime() < deadline) {
+            Thread.sleep(5);
+        }
+        assertNull(authority.currentExecutionClaim(taskId), "ordinary claim must release after worker and output drain");
     }
 
     /**

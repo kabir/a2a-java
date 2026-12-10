@@ -49,9 +49,45 @@ public final class TaskMutationAuthority {
         }
     }
 
+    public CommittedMutation mutateWithExecutionClaim(String taskId, ExecutionClaim claim, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback) {
+        if (!(store instanceof ExecutionClaimAuthority claimAuthority)) {
+            throw new TaskMutationNotCommittedException(taskId,
+                    "task store does not support fenced execution claims");
+        }
+        try {
+            return claimAuthority.mutateWithExecutionClaim(taskId, claim, plannerErrors(mutation), slotCallback);
+        } catch (PlannerRejection rejection) {
+            throw rejection.protocolError;
+        } catch (TaskMutationNotCommittedException failure) {
+            rethrowPlannerError(failure);
+            throw failure;
+        }
+    }
+
+    public CommittedMutation mutateWithoutExecutionClaim(String taskId, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback) {
+        if (!(store instanceof ExecutionClaimAuthority claimAuthority)) {
+            return mutate(taskId, mutation, slotCallback);
+        }
+        try {
+            return claimAuthority.mutateWithoutExecutionClaim(taskId, plannerErrors(mutation), slotCallback);
+        } catch (PlannerRejection rejection) {
+            throw rejection.protocolError;
+        } catch (TaskMutationNotCommittedException failure) {
+            rethrowPlannerError(failure);
+            throw failure;
+        }
+    }
+
     /** Mutates with trusted local executor-proposal provenance retained by stores and terminal observers. */
     public CommittedMutation mutateTaskProposal(String taskId, TaskMutation mutation,
             TaskCommitSlotCallback slotCallback) {
+        return mutateTaskProposal(taskId, mutation, slotCallback, null);
+    }
+
+    public CommittedMutation mutateTaskProposal(String taskId, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback, @Nullable ExecutionClaim claim) {
         TaskMutation proposal = new TaskMutation() {
             @Override
             public MutationPlan plan(@Nullable TaskSnapshot current) {
@@ -63,7 +99,14 @@ public final class TaskMutationAuthority {
                 return true;
             }
         };
-        return mutate(taskId, proposal, slotCallback);
+        if (claim == null) {
+            return mutate(taskId, proposal, slotCallback);
+        }
+        if (!(store instanceof ExecutionClaimAuthority claimAuthority)) {
+            throw new TaskMutationNotCommittedException(taskId,
+                    "task store does not support fenced execution claims");
+        }
+        return mutateWithExecutionClaim(taskId, claim, proposal, slotCallback);
     }
 
     private static TaskMutation plannerErrors(TaskMutation mutation) {

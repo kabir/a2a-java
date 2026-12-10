@@ -3,6 +3,7 @@ package org.a2aproject.sdk.compat03.transport.jsonrpc.handler;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -17,6 +18,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import mutiny.zero.ZeroPublisher;
@@ -68,7 +70,18 @@ import org.a2aproject.sdk.compat03.spec.Task_v0_3;
 import org.a2aproject.sdk.compat03.spec.TextPart_v0_3;
 import org.a2aproject.sdk.compat03.spec.UnsupportedOperationError_v0_3;
 import org.a2aproject.sdk.server.ServerCallContext;
+import org.a2aproject.sdk.server.agentexecution.AgentExecutor;
 import org.a2aproject.sdk.server.auth.UnauthenticatedUser;
+import org.a2aproject.sdk.server.events.EventQueueUtil;
+import org.a2aproject.sdk.server.events.InMemoryQueueManager;
+import org.a2aproject.sdk.server.events.MainEventBus;
+import org.a2aproject.sdk.server.events.MainEventBusProcessor;
+import org.a2aproject.sdk.server.tasks.ExecutionClaim;
+import org.a2aproject.sdk.server.tasks.InMemoryPushNotificationConfigStore;
+import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
+import org.a2aproject.sdk.server.tasks.PushNotificationSender;
+import org.a2aproject.sdk.server.version.InterfaceRegistration;
+import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.server.util.async.AsyncUtils;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -88,6 +101,108 @@ public class JSONRPCHandler_v0_3_Test extends AbstractA2ARequestHandlerTest_v0_3
 
     private final ServerCallContext callContext = new ServerCallContext(
             UnauthenticatedUser.INSTANCE, Map.of("foo", "bar"), new HashSet<>(), A2AProtocol_v0_3.PROTOCOL_VERSION);
+
+    @Test
+    public void liveCohortContentionSurvivesUnaryAndStreamingV03Conversion() throws Exception {
+        InMemoryTaskStore enabledStore = new InMemoryTaskStore(true);
+        MainEventBus bus = new MainEventBus();
+        InMemoryQueueManager queues = new InMemoryQueueManager(enabledStore, bus);
+        MainEventBusProcessor processor = new MainEventBusProcessor(bus, enabledStore, PushNotificationSender.NOOP,
+                queues);
+        EventQueueUtil.start(processor);
+        AtomicInteger launches = new AtomicInteger();
+        AgentExecutor losingExecutor = new AgentExecutor() {
+            @Override
+            public void execute(org.a2aproject.sdk.server.agentexecution.RequestContext context,
+                    org.a2aproject.sdk.server.tasks.AgentEmitter emitter) {
+                launches.incrementAndGet();
+            }
+
+            @Override
+            public void cancel(org.a2aproject.sdk.server.agentexecution.RequestContext context,
+                    org.a2aproject.sdk.server.tasks.AgentEmitter emitter) {
+            }
+        };
+        org.a2aproject.sdk.server.requesthandlers.DefaultRequestHandler backend =
+                org.a2aproject.sdk.server.requesthandlers.DefaultRequestHandler.builder()
+                        .agentExecutor(losingExecutor).taskStore(enabledStore).queueManager(queues)
+                        .pushConfigStore(new InMemoryPushNotificationConfigStore()).mainEventBusProcessor(processor)
+                        .executor(internalExecutor).eventConsumerExecutor(internalExecutor)
+                        .authorizationRequired(false).build();
+        JSONRPCHandler_v0_3 adapter = new JSONRPCHandler_v0_3(CARD, internalExecutor,
+                new Convert_v0_3_To10RequestHandler(backend));
+        ServerCallContext legacyContext = new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), new HashSet<>(),
+                A2AProtocol_v0_3.PROTOCOL_VERSION);
+        legacyContext.attachInterfaceRegistration(new InterfaceRegistration(TransportProtocol.JSONRPC,
+                "http://legacy.example", null, java.util.Set.of("0.3", "1.0"), false));
+
+        String unaryId = "v03-live-unary";
+        String unaryContextId = "v03-live-unary-context";
+        org.a2aproject.sdk.spec.Task unaryTask = org.a2aproject.sdk.spec.Task.builder().id(unaryId)
+                .contextId(unaryContextId)
+                .status(new org.a2aproject.sdk.spec.TaskStatus(org.a2aproject.sdk.spec.TaskState.TASK_STATE_WORKING))
+                .history(List.of()).build();
+        enabledStore.save(unaryTask, false);
+        ExecutionClaim unaryLive = enabledStore.acquireExecutionClaim(unaryId, "live-owner",
+                ExecutionClaim.Mode.LIVE, java.time.Duration.ofMinutes(1)).orElseThrow();
+        var unaryBefore = enabledStore.get(unaryId);
+        Message_v0_3 unaryMessage = new Message_v0_3.Builder(MESSAGE).taskId(unaryId).contextId(unaryContextId).build();
+
+        SendMessageResponse_v0_3 unaryResponse = adapter.onMessageSend(new SendMessageRequest_v0_3("unary",
+                new MessageSendParams_v0_3(unaryMessage, null, null)), legacyContext);
+
+        assertInstanceOf(UnsupportedOperationError_v0_3.class, unaryResponse.getError());
+        assertSame(unaryBefore, enabledStore.get(unaryId));
+        assertNull(queues.get(unaryId));
+        assertEquals(unaryLive, enabledStore.currentExecutionClaim(unaryId));
+
+        String streamId = "v03-live-stream";
+        String streamContextId = "v03-live-stream-context";
+        org.a2aproject.sdk.spec.Task streamTask = org.a2aproject.sdk.spec.Task.builder().id(streamId)
+                .contextId(streamContextId)
+                .status(new org.a2aproject.sdk.spec.TaskStatus(org.a2aproject.sdk.spec.TaskState.TASK_STATE_WORKING))
+                .history(List.of()).build();
+        enabledStore.save(streamTask, false);
+        ExecutionClaim streamLive = enabledStore.acquireExecutionClaim(streamId, "live-owner",
+                ExecutionClaim.Mode.LIVE, java.time.Duration.ofMinutes(1)).orElseThrow();
+        var streamBefore = enabledStore.get(streamId);
+        Message_v0_3 streamMessage = new Message_v0_3.Builder(MESSAGE).taskId(streamId)
+                .contextId(streamContextId).build();
+        CountDownLatch streamComplete = new CountDownLatch(1);
+        AtomicReference<SendStreamingMessageResponse_v0_3> streamResponse = new AtomicReference<>();
+        adapter.onMessageSendStream(new SendStreamingMessageRequest_v0_3("stream",
+                new MessageSendParams_v0_3(streamMessage, null, null)), legacyContext)
+                .subscribe(new Flow.Subscriber<>() {
+                    @Override
+                    public void onSubscribe(Flow.Subscription subscription) {
+                        subscription.request(Long.MAX_VALUE);
+                    }
+
+                    @Override
+                    public void onNext(SendStreamingMessageResponse_v0_3 item) {
+                        streamResponse.set(item);
+                    }
+
+                    @Override
+                    public void onError(Throwable failure) {
+                        fail(failure);
+                    }
+
+                    @Override
+                    public void onComplete() {
+                        streamComplete.countDown();
+                    }
+                });
+
+        assertTrue(streamComplete.await(5, TimeUnit.SECONDS));
+        assertNotNull(streamResponse.get());
+        assertInstanceOf(UnsupportedOperationError_v0_3.class, streamResponse.get().getError());
+        assertSame(streamBefore, enabledStore.get(streamId));
+        assertNull(queues.get(streamId));
+        assertEquals(streamLive, enabledStore.currentExecutionClaim(streamId));
+        assertEquals(0, launches.get());
+        EventQueueUtil.stop(processor);
+    }
 
     // ========================================
     // GetTask Tests

@@ -2,12 +2,17 @@ package org.a2aproject.sdk.server.requesthandlers;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,10 +31,27 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.a2aproject.sdk.server.agentexecution.LiveAgentExecutor;
 import org.a2aproject.sdk.server.agentexecution.LiveInputSession;
 import org.a2aproject.sdk.server.agentexecution.RequestContext;
+import org.a2aproject.sdk.server.events.InMemoryQueueManager;
+import org.a2aproject.sdk.server.events.ClaimedEventQueueItem;
+import org.a2aproject.sdk.server.events.EventQueue;
+import org.a2aproject.sdk.server.events.EventQueueItem;
+import org.a2aproject.sdk.server.events.EventQueueUtil;
+import org.a2aproject.sdk.server.events.MainEventBus;
+import org.a2aproject.sdk.server.events.MainEventBusProcessor;
 import org.a2aproject.sdk.server.tasks.AgentEmitter;
+import org.a2aproject.sdk.server.tasks.ExecutionClaim;
+import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
+import org.a2aproject.sdk.server.tasks.InMemoryTaskStoreTestSupport;
+import org.a2aproject.sdk.server.tasks.InMemoryTaskStoreTestSupport.FaultInjectingStore;
 import org.a2aproject.sdk.server.tasks.LiveInput;
 import org.a2aproject.sdk.server.tasks.PendingTaskInput;
+import org.a2aproject.sdk.server.tasks.ProcessLocalExecutionRecovery;
+import org.a2aproject.sdk.server.tasks.PushNotificationSender;
 import org.a2aproject.sdk.spec.Message;
+import org.a2aproject.sdk.spec.Task;
+import org.a2aproject.sdk.spec.TaskState;
+import org.a2aproject.sdk.spec.TaskStatus;
+import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
 import org.a2aproject.sdk.spec.TextPart;
 import org.junit.jupiter.api.Test;
 
@@ -37,6 +59,324 @@ class Phase5ExecutorSessionTest {
 
     private static final String TASK_ID = "phase5-task";
     private static final String CONTEXT_ID = "phase5-context";
+
+    @Test
+    void storeBackedLiveAndOrdinaryClaimsHaveOneWinnerInEitherOrder() {
+        InMemoryTaskStore store = new InMemoryTaskStore(true);
+        LiveExecutorRegistry registry = new LiveExecutorRegistry(LiveExecutorRegistry.authorityFor(store));
+        try {
+            LiveExecutorRegistry.Lease live = registry.reserve(TASK_ID, liveExecutor(), context());
+            ExecutionClaim liveClaim = store.currentExecutionClaim(TASK_ID);
+            assertNotNull(liveClaim);
+            assertEquals(ExecutionClaim.Mode.LIVE, liveClaim.mode());
+            assertTrue(store.acquireExecutionClaim(TASK_ID, "ordinary-after-live", ExecutionClaim.Mode.ORDINARY,
+                    java.time.Duration.ofMinutes(1)).isEmpty());
+
+            registry.executorExited(live);
+            ExecutionClaim ordinary = store.acquireExecutionClaim(TASK_ID, "ordinary-first",
+                    ExecutionClaim.Mode.ORDINARY, java.time.Duration.ofMinutes(1)).orElseThrow();
+            assertEquals(ExecutionClaim.Mode.ORDINARY, ordinary.mode());
+            assertThrows(IllegalStateException.class,
+                    () -> registry.reserve(TASK_ID, liveExecutor(), context()));
+            assertEquals(ordinary, store.currentExecutionClaim(TASK_ID),
+                    "failed live reservation must leave the ordinary winner's exact claim intact");
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
+    void replacedLiveClaimStopsReadsAndDiscardsUnreadMailboxAfterFencing() throws Exception {
+        InMemoryTaskStore store = new InMemoryTaskStore(true);
+        LiveExecutorRegistry registry = new LiveExecutorRegistry(LiveExecutorRegistry.authorityFor(store));
+        try {
+            LiveExecutorRegistry.Lease lease = registry.reserve(TASK_ID, liveExecutor(), context());
+            lease.session().markReady();
+            LiveExecutorRegistry.InputReservation input = registry.tryReserveInput(lease, pending("unread"), "unread");
+            assertNotNull(input);
+            assertTrue(input.commit(new LiveInput.BatchRange(1, 1)));
+            assertEquals(1, lease.queuedInputCount());
+
+            ExecutionClaim live = store.currentExecutionClaim(TASK_ID);
+            assertNotNull(live);
+            ExecutionClaim recovery = store.fenceExecutionClaim(live, "recovery-owner",
+                    java.time.Duration.ofMinutes(1)).orElseThrow();
+            assertTrue(lease.session().read().toCompletableFuture().get(2, TimeUnit.SECONDS).isEmpty(),
+                    "a replaced owner cannot read its queued input");
+            assertEquals(0, lease.queuedInputCount(), "the mailbox is discarded only after the store fence");
+            assertEquals(recovery, store.currentExecutionClaim(TASK_ID),
+                    "stale lease cleanup cannot release the replacement recovery claim");
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
+    void expiredStartedLiveWorkerPreservesUnreadInputUntilScannerFencesAndTerminalizes() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-09T00:00:00Z"));
+        InMemoryTaskStore store = InMemoryTaskStoreTestSupport.withClock(clock);
+        String taskId = "expired-live-unread-before-scan";
+        Task active = Task.builder().id(taskId).contextId(taskId + "-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+        MainEventBus bus = new MainEventBus();
+        InMemoryQueueManager queues = new InMemoryQueueManager(store, bus);
+        MainEventBusProcessor processor = new MainEventBusProcessor(bus, store, PushNotificationSender.NOOP, queues);
+        LiveExecutorRegistry registry = new LiveExecutorRegistry(LiveExecutorRegistry.authorityFor(store, processor));
+        ProcessLocalExecutionRecovery recovery = new ProcessLocalExecutionRecovery(store, processor);
+        try {
+            LiveExecutorRegistry.Lease lease = registry.reserve(taskId, liveExecutor(),
+                    context(taskId, taskId + "-context"));
+            LiveExecutorRegistry.InputReservation opening = registry.tryReserveOpeningInput(lease,
+                    pending("opening", taskId, taskId + "-context"), "opening");
+            assertNotNull(opening);
+            assertTrue(opening.commit(new LiveInput.BatchRange(1, 1)));
+            registry.claimSubmission(lease);
+            assertTrue(registry.startExecution(lease), "the worker has started under the live claim");
+            lease.session().markReady();
+
+            LiveExecutorRegistry.InputReservation accepted = registry.tryReserveInput(lease,
+                    pending("accepted-unread", taskId, taskId + "-context"), "accepted-unread");
+            assertNotNull(accepted);
+            assertTrue(accepted.commit(new LiveInput.BatchRange(2, 2)));
+            ExecutionClaim live = store.currentExecutionClaim(taskId);
+            assertNotNull(live);
+            clock.advance(Duration.ofMinutes(11));
+
+            assertTrue(lease.session().read().toCompletableFuture().get(2, TimeUnit.SECONDS).isEmpty(),
+                    "expiry stops delivery even before the scanner has installed a replacement fence");
+            assertEquals(1, lease.queuedInputCount(), "expiry must preserve accepted unread input");
+            assertEquals(live, store.currentExecutionClaim(taskId), "expiry alone does not replace the recorded claim");
+
+            registry.executorExited(lease);
+            assertEquals(1, lease.queuedInputCount(), "worker exit still leaves the input for recovery fencing");
+            assertEquals(live, store.currentExecutionClaim(taskId), "worker exit must not release an expired claim");
+            assertTrue(store.acquireExecutionClaim(taskId, "replacement-ordinary", ExecutionClaim.Mode.ORDINARY,
+                    Duration.ofMinutes(1)).isEmpty());
+            assertTrue(store.acquireExecutionClaim(taskId, "replacement-live", ExecutionClaim.Mode.LIVE,
+                    Duration.ofMinutes(1)).isEmpty());
+
+            recovery.scanExpiredClaims();
+            assertEquals(TaskState.TASK_STATE_FAILED, store.get(taskId).status().state());
+            assertNull(store.currentExecutionClaim(taskId));
+            assertEquals(0, lease.queuedInputCount(), "the exact fence discards unread input after recovery owns the task");
+        } finally {
+            recovery.close();
+            registry.close();
+        }
+    }
+
+    @Test
+    void workerExitAfterRecoveryFenceRemovesTheRevokedExpiredLease() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-09T00:00:00Z"));
+        InMemoryTaskStore store = InMemoryTaskStoreTestSupport.withClock(clock);
+        String taskId = "expired-live-read-fenced-before-exit";
+        Task active = Task.builder().id(taskId).contextId(taskId + "-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).build();
+        store.save(active, false);
+        LiveExecutorRegistry registry = new LiveExecutorRegistry(LiveExecutorRegistry.authorityFor(store));
+        try {
+            LiveExecutorRegistry.Lease lease = registry.reserve(taskId, liveExecutor(),
+                    context(taskId, taskId + "-context"));
+            LiveExecutorRegistry.InputReservation opening = registry.tryReserveOpeningInput(lease,
+                    pending("opening", taskId, taskId + "-context"), "opening");
+            assertNotNull(opening);
+            assertTrue(opening.commit(new LiveInput.BatchRange(1, 1)));
+            registry.claimSubmission(lease);
+            assertTrue(registry.startExecution(lease), "the live worker starts before lease expiry");
+            lease.session().markReady();
+
+            ExecutionClaim live = store.currentExecutionClaim(taskId);
+            assertNotNull(live);
+            clock.advance(Duration.ofMinutes(11));
+            assertTrue(lease.session().read().toCompletableFuture().get(2, TimeUnit.SECONDS).isEmpty(),
+                    "a read after expiry is stopped while the exact LIVE claim remains recorded");
+            assertEquals(live, store.currentExecutionClaim(taskId));
+
+            ExecutionClaim recovery = store.fenceExecutionClaim(live, "recovery-after-expired-read",
+                    Duration.ofMinutes(1)).orElseThrow();
+            assertEquals(recovery, store.currentExecutionClaim(taskId), "the fence installs the recovery claim");
+            registry.executorExited(lease);
+            assertEquals(recovery, store.currentExecutionClaim(taskId),
+                    "stale worker teardown must preserve the exact recovery claim");
+
+            assertTrue(store.compareAndReleaseExecutionClaim(recovery));
+            LiveExecutorRegistry.Lease replacement = registry.reserve(taskId, liveExecutor(),
+                    context(taskId, taskId + "-context"));
+            assertNotNull(replacement,
+                    "worker teardown must remove its exact revoked registry entry before a later reservation");
+            registry.executorExited(replacement);
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
+    void fenceSettlesAnAlreadyPendingReadAndWinsOrFollowsInputReservationAtomically() throws Exception {
+        InMemoryTaskStore store = new InMemoryTaskStore(true);
+        LiveExecutorRegistry registry = new LiveExecutorRegistry(LiveExecutorRegistry.authorityFor(store));
+        try {
+            LiveExecutorRegistry.Lease pendingReadLease = readyLease(registry, liveExecutor());
+            CompletableFuture<Optional<LiveInput>> pendingRead = pendingReadLease.session().read().toCompletableFuture();
+            ExecutionClaim pendingReadClaim = store.currentExecutionClaim(TASK_ID);
+            assertNotNull(pendingReadClaim);
+            store.fenceExecutionClaim(pendingReadClaim, "fence-pending-read", java.time.Duration.ofSeconds(30))
+                    .orElseThrow();
+            assertTrue(pendingRead.get(2, TimeUnit.SECONDS).isEmpty(),
+                    "fencing settles a read that was registered before the owner was revoked");
+
+            String reservationFirstTask = "reservation-first";
+            LiveExecutorRegistry.Lease reservationFirst = registry.reserve(reservationFirstTask, liveExecutor(),
+                    context(reservationFirstTask, "reservation-first-context"));
+            reservationFirst.session().markReady();
+            LiveExecutorRegistry.InputReservation reserved = registry.tryReserveInput(reservationFirst,
+                    pending("reserved-before-fence", reservationFirstTask, "reservation-first-context"),
+                    "reserved-before-fence");
+            assertNotNull(reserved);
+            ExecutionClaim reservationFirstClaim = store.currentExecutionClaim(reservationFirstTask);
+            assertNotNull(reservationFirstClaim);
+            store.fenceExecutionClaim(reservationFirstClaim, "fence-after-reservation", java.time.Duration.ofSeconds(30))
+                    .orElseThrow();
+            assertFalse(reserved.commit(new LiveInput.BatchRange(1, 1)),
+                    "the fence linearized after reservation but before local delivery");
+            assertEquals(0, reservationFirst.queuedInputCount());
+
+            String fenceFirstTask = "fence-first";
+            LiveExecutorRegistry.Lease fenceFirst = registry.reserve(fenceFirstTask, liveExecutor(),
+                    context(fenceFirstTask, "fence-first-context"));
+            fenceFirst.session().markReady();
+            ExecutionClaim fenceFirstClaim = store.currentExecutionClaim(fenceFirstTask);
+            assertNotNull(fenceFirstClaim);
+            store.fenceExecutionClaim(fenceFirstClaim, "fence-before-reservation", java.time.Duration.ofSeconds(30))
+                    .orElseThrow();
+            assertNull(registry.tryReserveInput(fenceFirst,
+                    pending("after-fence", fenceFirstTask, "fence-first-context"), "after-fence"),
+                    "a fence that linearizes first rejects the reservation");
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
+    void unknownQueuedLiveWriteRevokesPendingReadOutsideLocksAndLetsWorkerExit() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-10T00:00:00Z"));
+        FaultInjectingStore store = InMemoryTaskStoreTestSupport.withUnknownAfterReplacement(clock);
+        String taskId = "unknown-live-write-pending-read";
+        store.save(Task.builder().id(taskId).contextId(taskId + "-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).generation(1).history(List.of()).build(), false);
+        MainEventBus bus = new MainEventBus();
+        InMemoryQueueManager queues = new InMemoryQueueManager(store, bus);
+        MainEventBusProcessor processor = new MainEventBusProcessor(bus, store, PushNotificationSender.NOOP, queues);
+        LiveExecutorRegistry registry = new LiveExecutorRegistry(LiveExecutorRegistry.authorityFor(store, processor));
+        java.util.concurrent.ExecutorService readProbe = Executors.newSingleThreadExecutor();
+        try {
+            LiveExecutorRegistry.Lease lease = registry.reserve(taskId, liveExecutor(),
+                    context(taskId, taskId + "-context"));
+            LiveExecutorRegistry.InputReservation opening = registry.tryReserveOpeningInput(lease,
+                    pending("opening", taskId, taskId + "-context"), "opening");
+            assertNotNull(opening);
+            assertTrue(opening.commit(new LiveInput.BatchRange(1, 1)));
+            registry.claimSubmission(lease);
+            assertTrue(registry.startExecution(lease));
+            lease.session().markReady();
+            ExecutionClaim live = store.currentExecutionClaim(taskId);
+            assertNotNull(live);
+
+            CompletableFuture<Optional<LiveInput>> pendingRead = lease.session().read().toCompletableFuture();
+            CountDownLatch readSettled = new CountDownLatch(1);
+            AtomicReference<Throwable> crossThreadReadFailure = new AtomicReference<>();
+            pendingRead.whenComplete((value, failure) -> {
+                try {
+                    if (failure != null) {
+                        throw new AssertionError("pending read failed", failure);
+                    }
+                    assertTrue(value.isEmpty(), "revocation completes the pending read as closed");
+                    assertNotNull(readProbe.submit(() -> store.readSnapshot(taskId)).get(2, TimeUnit.SECONDS),
+                            "a different thread can read the task while read completion runs");
+                } catch (Throwable problem) {
+                    crossThreadReadFailure.set(problem);
+                } finally {
+                    readSettled.countDown();
+                }
+            });
+
+            EventQueue producer = queues.createOrTap(taskId);
+            EventQueue main = queues.get(taskId);
+            assertNotNull(main);
+            EventQueue observer = main.tap();
+            store.failAfterNextReplacement();
+            producer.enqueueItem(new ClaimedEventQueueItem(TaskStatusUpdateEvent.builder().taskId(taskId)
+                    .contextId(taskId + "-context")
+                    .status(new TaskStatus(TaskState.TASK_STATE_INPUT_REQUIRED)).build(), live));
+            EventQueueUtil.start(processor);
+
+            assertTrue(readSettled.await(3, TimeUnit.SECONDS),
+                    "unknown-outcome revocation closes an already registered LIVE read");
+            assertNull(crossThreadReadFailure.get(), "mailbox completion must run outside task and registry locks");
+            assertTrue(pendingRead.get(1, TimeUnit.SECONDS).isEmpty());
+            assertTrue(main.awaitDrained(3, TimeUnit.SECONDS));
+            EventQueueItem recovery = observer.dequeueEventItem(3_000);
+            assertNotNull(recovery);
+            assertEquals(TaskState.TASK_STATE_FAILED,
+                    assertInstanceOf(TaskStatusUpdateEvent.class, recovery.getEvent()).status().state());
+
+            registry.executorExited(lease);
+            long claimReleaseDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (store.currentExecutionClaim(taskId) != null && System.nanoTime() < claimReleaseDeadline) {
+                Thread.sleep(10);
+            }
+            assertNull(store.currentExecutionClaim(taskId));
+            LiveExecutorRegistry.Lease replacement = registry.reserve(taskId, liveExecutor(),
+                    context(taskId, taskId + "-context"));
+            assertNotNull(replacement, "the revoked worker can exit and release its exact registry entry");
+            registry.executorExited(replacement);
+            observer.close(true);
+            producer.close(true);
+        } finally {
+            readProbe.shutdownNow();
+            registry.close();
+            EventQueueUtil.stop(processor);
+        }
+    }
+
+    @Test
+    void queuedWorkerStartAndFenceHaveOneAuthorityOrderedOutcome() {
+        InMemoryTaskStore store = new InMemoryTaskStore(true);
+        LiveExecutorRegistry registry = new LiveExecutorRegistry(LiveExecutorRegistry.authorityFor(store));
+        try {
+            LiveExecutorRegistry.Lease fenceFirst = registry.reserve(TASK_ID, liveExecutor(), context());
+            LiveExecutorRegistry.InputReservation opening = registry.tryReserveOpeningInput(fenceFirst,
+                    pending("opening-fence-first", TASK_ID, CONTEXT_ID), "opening-fence-first");
+            assertNotNull(opening);
+            assertTrue(opening.commit(new LiveInput.BatchRange(1, 1)));
+            registry.claimSubmission(fenceFirst);
+            ExecutionClaim oldFenceFirst = store.currentExecutionClaim(TASK_ID);
+            assertNotNull(oldFenceFirst);
+            ExecutionClaim recoveryFirst = store.fenceExecutionClaim(oldFenceFirst, "recovery-before-worker",
+                    java.time.Duration.ofSeconds(30)).orElseThrow();
+            assertFalse(registry.startExecution(fenceFirst), "a queued worker cannot start after fencing wins");
+            assertEquals(recoveryFirst, store.currentExecutionClaim(TASK_ID));
+
+            String startFirstTask = "worker-start-first";
+            LiveExecutorRegistry.Lease startFirst = registry.reserve(startFirstTask, liveExecutor(),
+                    context(startFirstTask, "worker-start-context"));
+            LiveExecutorRegistry.InputReservation secondOpening = registry.tryReserveOpeningInput(startFirst,
+                    pending("opening-start-first", startFirstTask, "worker-start-context"), "opening-start-first");
+            assertNotNull(secondOpening);
+            assertTrue(secondOpening.commit(new LiveInput.BatchRange(1, 1)));
+            registry.claimSubmission(startFirst);
+            assertTrue(registry.startExecution(startFirst), "the exact worker-start permit wins before fencing");
+            ExecutionClaim oldStartFirst = store.currentExecutionClaim(startFirstTask);
+            assertNotNull(oldStartFirst);
+            ExecutionClaim recoveryAfterStart = store.fenceExecutionClaim(oldStartFirst, "recovery-after-worker-start",
+                    java.time.Duration.ofSeconds(30)).orElseThrow();
+            registry.executorExited(startFirst);
+            assertEquals(recoveryAfterStart, store.currentExecutionClaim(startFirstTask),
+                    "the started worker's stale teardown cannot release its replacement recovery claim");
+        } finally {
+            registry.close();
+        }
+    }
 
     @Test
     void shutdownWinsAnOutstandingAuthorityReservationWithoutWaitingUnderTheLifecycleLock() throws Exception {
@@ -511,10 +851,14 @@ class Phase5ExecutorSessionTest {
     }
 
     private static PendingTaskInput pending(String text) {
+        return pending(text, TASK_ID, CONTEXT_ID);
+    }
+
+    private static PendingTaskInput pending(String text, String taskId, String contextId) {
         Message message = Message.builder().messageId("message-" + text).role(Message.Role.ROLE_USER)
                 .parts(List.of(new TextPart(text))).build();
         return new PendingTaskInput(message, List.of(), null, Map.of(),
-                new PendingTaskInput.Admission(TASK_ID, CONTEXT_ID, null, true, false));
+                new PendingTaskInput.Admission(taskId, contextId, null, true, false));
     }
 
     private static LiveAgentExecutor liveExecutor() {
@@ -582,6 +926,33 @@ class Phase5ExecutorSessionTest {
 
         int releaseCount() {
             return releases.get();
+        }
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant instant;
+
+        MutableClock(Instant instant) {
+            this.instant = instant;
+        }
+
+        synchronized void advance(Duration duration) {
+            instant = instant.plus(duration);
+        }
+
+        @Override
+        public synchronized Instant instant() {
+            return instant;
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneId.of("UTC");
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
         }
     }
 }
