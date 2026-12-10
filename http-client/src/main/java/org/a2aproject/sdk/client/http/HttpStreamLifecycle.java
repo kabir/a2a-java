@@ -98,6 +98,11 @@ public final class HttpStreamLifecycle implements AutoCloseable {
             return next;
         }
         if (failure != next) {
+            for (Throwable suppressed : failure.getSuppressed()) {
+                if (suppressed == next) {
+                    return failure;
+                }
+            }
             failure.addSuppressed(next);
         }
         return failure;

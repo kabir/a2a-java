@@ -2301,3 +2301,117 @@ Requested model/settings: Luna (`gpt-6-luna`), implementation role, medium
 reasoning, normal speed. Runtime model metadata was unavailable. Stop for
 independent Sol (`gpt-6-sol`) medium/normal correction review; slice 3 and overall
 T02 acceptance, public bindings and wire gates remain open.
+
+### P5-T08 REST RC groundwork implemented; independent review pending — 2026-12-10
+
+The pinned REST body mapping and controlled HTTP-leg lifecycles are implemented
+in the client and server REST transports. Tests cover sendMessage/subscribe,
+tenant and version handling, opener/input authorization including revocation
+before input, SSE writer/consumer cleanup, cancellation before headers, late
+short-call completion after close, half-close with the downlink open, and the
+default-disabled direct dispatch path. No route or shared HTTP/exchange contract
+was changed; `ClientFeature.LIVE` remains unadvertised for the later T08a gate.
+
+The final focused selector executed 243 tests: 178 passed and 65 failed, all in
+the unchanged `A2AServerRoutesTest` helper because its no-more-interactions check
+does not account for existing `ended()`/`closed()` calls. The multiversion `verify`
+executed 32 tests: 31 passed and one inline-webhook notification assertion failed
+in `Phase3RestMutationTest`; `Phase4RESTCursorTest` passed 10/10. Exact reports,
+commands, failures, model settings, the T08a boundary, and patch replay proof are
+in the [P5-T08 handoff](phase-5/handoffs/P5-T08.md), including the candidate
+patch fingerprint and replay evidence.
+
+Requested model/settings were Luna (`gpt-6-luna`), implementation role, medium
+reasoning, normal speed; runtime model metadata was unavailable. The assignment
+window was 15:30:04–17:30:04 UTC. No commit was made. Stop for independent Sol
+review; T08a and all other Phase 5 tasks remain unstarted/unaccepted.
+
+### P5-T08 lifecycle review corrections — 2026-12-10
+
+Corrected all three lifecycle findings from the independent review. The REST
+client now tracks admitted input writes before starting HTTP, closes and settles
+the session when its downlink terminates, and lets half-close wait through
+short-call completion. The REST handler closes failed openers and validates a
+direct request's top-level tenant before allocating its exchange. Rejected
+inputs on an existing bound exchange remain request-local and do not close it.
+
+The focused selector `mvn -B -ntp -Dmaven.test.failure.ignore=false -pl
+transport/rest,client/transport/rest -am -Dtest=Phase5RestLiveTransportTest
+-Dsurefire.failIfNoSpecifiedTests=false test` passed 19/19 (client 7/7, server
+12/12); `git diff --check` passed. Its initial attempt hit a test-source type
+error (`CompletionStage` assigned to `CompletableFuture`) and a MapStruct class
+diagnostic; after correcting the test type, the same selector passed. The earlier
+route and multiversion results were not rerun. The adjacent `HttpStreamLifecycleTest,
+RestHandlerTest,RestTransportCloseTest,Phase5RestLiveTransportTest` selector also
+passed 148/148 (HTTP 6, client REST 21, server REST 121); log:
+`/tmp/p5-t08-correction-regressions.log`. No commit was made; stop for
+independent Sol correction re-review. T08a and all other Phase 5 tasks remain
+unstarted. Requested model/settings: Luna (`gpt-6-luna`), correction role,
+medium reasoning, normal speed per policy; runtime model telemetry is
+unavailable, not asserted as verified observation. Correction work was
+conservatively bounded to 2026-12-10 16:00–18:00 UTC because its exact start was
+not captured; it stopped at 16:15 UTC.
+
+### P5-T08 cancellation-failure correction — 2026-12-10
+
+Fixed the remaining Sol re-review finding in REST client session cleanup.
+`closeWithCause()` now attempts each cancellation independently, aggregates
+failures onto the original close cause, logs/reports them after settling pending
+inputs and releasing session ownership. The new deterministic client test failed
+before the fix with an unresolved dispatched input; its first harness attempt
+also surfaced the expected `HttpStreamLifecycle.close()` error before reaching
+that assertion.
+
+The focused selector passed 20/20 (client REST 8/8, server REST 12/12). The
+adjacent selector passed 149/149 (HTTP lifecycle 6/6, client REST 22/22, server
+REST 121/121). Failure-ignore was disabled in both. Exact commands, owning
+Surefire reports, red-test logs and patch replay evidence are in the [P5-T08
+handoff](phase-5/handoffs/P5-T08.md#cancellation-failure-correction--2026-12-10).
+The 65 unchanged-base route failures remain established and the earlier webhook
+failure remains inconclusive; neither was rerun. Correction assignment window
+was 2026-12-10 16:15–18:15 UTC; work stopped at 16:26 UTC. No commit was made;
+stop for independent Sol re-review. T08a and the public REST/HTTP wire gates
+remain open.
+
+### P5-T08 transport-wide cleanup correction — 2026-12-10
+
+Assignment window: approximately 16:32–18:32 UTC; work stopped at 16:38 UTC.
+The remaining transport-wide `RestTransport.close()` finding is corrected. A
+deterministic two-session regression reproduces the pre-fix stranded-input defect
+without depending on active-session iteration order. Transport close now
+continues through active sessions, observations and stream cleanup after a
+failure, then reports aggregated failures. The adjacent HTTP lifecycle selector
+also retains one copy of identical cancellation throwable objects in its
+suppression tree, preserving the existing single-session failure shape.
+
+Failure-ignore-disabled focused and adjacent selectors pass 21/21 and 150/150.
+Exact commands, owning Surefire reports, the pre-fix reproduction, and correction
+and complete patch fingerprints/replay checks are in the [P5-T08 handoff](phase-5/handoffs/P5-T08.md#transport-wide-cleanup-correction--2026-12-10).
+No commit was made. Stop for independent Sol re-review; T08a, public REST
+exposure and HTTP wire gates remain open. Requested model/settings: Luna
+(`gpt-6-luna`), implementation, medium reasoning, normal speed; serving
+metadata was unavailable and is not claimed as telemetry.
+
+### P5-T08 duplicate cleanup-failure suppression correction — 2026-12-10
+
+The follow-up to the transport-wide cleanup review is implemented but awaits
+independent Sol re-review. A public `RestTransport.close()` regression reproduces
+the duplicate secondary throwable with `A, B, B, C` before the fix (one test,
+one assertion failure), then passes after an identity guard is added to
+`accumulateCleanupFailure()`. The first throwable remains primary; the two
+distinct later throwables appear once each in order. Failure-ignore-disabled
+focused and adjacent selectors pass 22/22 and 151/151. The [T08 handoff](phase-5/handoffs/P5-T08.md#duplicate-cleanup-failure-suppression-correction--2026-12-10)
+records exact commands, reports, patch hashes and replay checks. No commit was
+made. T08a, public REST exposure and HTTP wire gates remain open. Requested
+model/settings: Luna (`gpt-6-luna`), correction role, medium reasoning, normal
+speed per policy; observed serving-model telemetry was unavailable.
+
+### P5-T08 accepted within the REST controlled-leg scope — 2026-12-10
+
+Independent Sol review `01a260da-b8e1-7cd3-add6-85c4e86ff48f` accepted the final
+correction at tree `e43bc68c27a97736b9a2789cff0f5fe4b9d85faf`. Independent selectors
+passed 22/22 focused and 151/151 adjacent tests with zero failures, errors, or
+skips. The 65 route failures remain established on the unchanged base and the
+earlier webhook failure remains inconclusive. See the
+[T08 acceptance and provenance](phase-5/handoffs/P5-T08.md#independent-acceptance--2026-12-10).
+Commit pending. T08a, public REST exposure and HTTP wire gates remain open.

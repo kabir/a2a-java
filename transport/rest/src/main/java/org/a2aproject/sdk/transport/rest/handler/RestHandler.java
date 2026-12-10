@@ -13,9 +13,12 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Flow;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -50,6 +53,9 @@ import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.auth.TaskOperation;
 import org.a2aproject.sdk.server.multitenancy.AgentCardRouter;
 import org.a2aproject.sdk.server.multitenancy.TenantNotFoundException;
+import org.a2aproject.sdk.server.requesthandlers.LiveAcceptanceResult;
+import org.a2aproject.sdk.server.requesthandlers.LiveOpenParams;
+import org.a2aproject.sdk.server.requesthandlers.LiveRequestExchange;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
 import org.a2aproject.sdk.server.util.CdiUtils;
 import org.a2aproject.sdk.server.util.async.Internal;
@@ -369,6 +375,241 @@ public class RestHandler {
             return new HTTPRestStreamingResponse(ZeroPublisher.fromItems(new HTTPRestErrorResponse(e, context.getVersionPolicy()).toJson()));
         } catch (Throwable throwable) {
             return new HTTPRestStreamingResponse(ZeroPublisher.fromItems(new HTTPRestErrorResponse(internalError(throwable), context.getVersionPolicy()).toJson()));
+        }
+    }
+
+    /**
+     * Processes one pinned 1.1 REST live leg against an explicitly supplied exchange.
+     *
+     * <p>This is the controlled adapter seam for binding work. An unbound exchange receives its
+     * single opener and returns the long-lived SSE downlink. A bound exchange accepts one input and
+     * returns only its short-call Task acknowledgement. The caller owns exchange association; this
+     * method intentionally does not retain or discover exchanges across HTTP calls.
+     */
+    HTTPRestResponse dispatchLiveLeg(ServerCallContext context, String tenant, String body,
+            LiveRequestExchange exchange) {
+        try {
+            if (context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
+                throw new UnsupportedOperationError();
+            }
+            EffectiveAgentCard effectiveCard = preflight(tenant, context, STREAMING);
+            org.a2aproject.sdk.grpc.StreamRequest.Builder request = org.a2aproject.sdk.grpc.StreamRequest
+                    .newBuilder();
+            parseRequestBody(body, request);
+            String effectiveTenant = Utils.defaultIfNull(effectiveCard.tenant(), "");
+            requireMatchingLiveTenant(request.getTenant(), effectiveTenant);
+
+            org.a2aproject.sdk.spec.StreamRequest mapped = mapLiveRequest(request.build(), effectiveTenant);
+            if (exchange.isBound()) {
+                if (!(mapped.payload() instanceof org.a2aproject.sdk.spec.StreamRequest.Send send)) {
+                    throw new UnsupportedOperationError();
+                }
+                SendInputParams input = send.sendMessage();
+                Message message = input.message();
+                if (message != null) {
+                    InputModeValidator.validate(message, effectiveCard.card());
+                }
+                String taskId = liveInputTaskId(input);
+                requestHandler.authorizeTaskAccess(taskId, context, TaskOperation.MESSAGE_SEND_STREAM);
+                LiveAcceptanceResult accepted = exchange.submitInput(input);
+                Task projected = VersionedOutputProjector.projectTask(accepted.snapshot(), context.getVersionPolicy());
+                return createSuccessResponse(200,
+                        org.a2aproject.sdk.grpc.Task.newBuilder(ProtoUtils.ToProto.task(projected)),
+                        context.getVersionPolicy());
+            }
+
+            LiveOpenParams opener;
+            if (mapped.payload() instanceof org.a2aproject.sdk.spec.StreamRequest.Send send) {
+                SendInputParams input = send.sendMessage();
+                Message message = input.message();
+                if (message != null) {
+                    InputModeValidator.validate(message, effectiveCard.card());
+                }
+                requestHandler.authorizeTaskAccess(liveInputTaskIdOrNull(input), context,
+                        TaskOperation.MESSAGE_SEND_STREAM);
+                opener = LiveOpenParams.input(input);
+            } else {
+                org.a2aproject.sdk.spec.ObserveTaskParams subscription =
+                        ((org.a2aproject.sdk.spec.StreamRequest.Subscribe) mapped.payload()).subscribe();
+                requestHandler.authorizeTaskAccess(subscription.id(), context, TaskOperation.SUBSCRIBE_TO_TASK);
+                opener = LiveOpenParams.subscribe(subscription);
+            }
+            try {
+                exchange.open(opener);
+                HTTPRestStreamingResponse response = createStreamingResponse(exchange.observation(),
+                        context.getVersionPolicy());
+                return new HTTPRestStreamingResponse(closePublisherOnTermination(response.getPublisher(), exchange));
+            } catch (RuntimeException | Error failure) {
+                try {
+                    exchange.close();
+                } catch (RuntimeException | Error closeFailure) {
+                    if (closeFailure != failure) {
+                        failure.addSuppressed(closeFailure);
+                    }
+                }
+                throw failure;
+            }
+        } catch (A2AError error) {
+            return createErrorResponse(error, context.getVersionPolicy());
+        } catch (Throwable failure) {
+            return createErrorResponse(internalError(failure), context.getVersionPolicy());
+        }
+    }
+
+    /** Direct-call probe for the existing default-disabled live handler contract; no HTTP route is registered here. */
+    HTTPRestResponse dispatchLiveOpener(ServerCallContext context, String tenant, String body) {
+        LiveRequestExchange exchange;
+        try {
+            if (context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
+                throw new UnsupportedOperationError();
+            }
+            EffectiveAgentCard effectiveCard = preflight(tenant, context, STREAMING);
+            org.a2aproject.sdk.grpc.StreamRequest.Builder request = org.a2aproject.sdk.grpc.StreamRequest
+                    .newBuilder();
+            parseRequestBody(body, request);
+            requireMatchingLiveTenant(request.getTenant(), Utils.defaultIfNull(effectiveCard.tenant(), ""));
+            mapLiveRequest(request.build(), Utils.defaultIfNull(effectiveCard.tenant(), ""));
+            exchange = requestHandler.onOpenLiveExchange(context);
+        } catch (A2AError error) {
+            return createErrorResponse(error, context.getVersionPolicy());
+        } catch (Throwable failure) {
+            return createErrorResponse(internalError(failure), context.getVersionPolicy());
+        }
+        return dispatchLiveLeg(context, tenant, body, exchange);
+    }
+
+    private static org.a2aproject.sdk.spec.StreamRequest mapLiveRequest(
+            org.a2aproject.sdk.grpc.StreamRequest request, String tenant) throws A2AError {
+        return switch (request.getPayloadCase()) {
+            case SEND_MESSAGE -> {
+                var send = request.getSendMessage();
+                requireMatchingLiveTenant(send.getTenant(), tenant);
+                var withTenant = send.toBuilder().setTenant(tenant).build();
+                yield new org.a2aproject.sdk.spec.StreamRequest(tenant,
+                        new org.a2aproject.sdk.spec.StreamRequest.Send(ProtoUtils.FromProto.sendInputParams(withTenant)));
+            }
+            case SUBSCRIBE -> {
+                var subscribe = request.getSubscribe();
+                requireMatchingLiveTenant(subscribe.getTenant(), tenant);
+                var withTenant = subscribe.toBuilder().setTenant(tenant).build();
+                yield new org.a2aproject.sdk.spec.StreamRequest(tenant,
+                        new org.a2aproject.sdk.spec.StreamRequest.Subscribe(
+                                ProtoUtils.FromProto.observeTaskParams(withTenant)));
+            }
+            case PAYLOAD_NOT_SET -> throw new InvalidParamsError("StreamRequest requires sendMessage or subscribe");
+        };
+    }
+
+    private static void requireMatchingLiveTenant(String requestedTenant, String effectiveTenant)
+            throws InvalidParamsError {
+        if (!requestedTenant.isEmpty() && !Objects.equals(requestedTenant, effectiveTenant)) {
+            throw new InvalidParamsError("StreamRequest tenant does not match the selected REST tenant");
+        }
+    }
+
+    private static String liveInputTaskId(SendInputParams input) throws InvalidParamsError {
+        String taskId = liveInputTaskIdOrNull(input);
+        if (taskId == null || taskId.isBlank()) {
+            throw new InvalidParamsError("Live input must name the task bound to this exchange");
+        }
+        return taskId;
+    }
+
+    private static @Nullable String liveInputTaskIdOrNull(SendInputParams input) {
+        return input.message() != null ? input.message().taskId()
+                : input.artifactUpdates().get(0).taskId();
+    }
+
+    private static <T> Flow.Publisher<T> closePublisherOnTermination(Flow.Publisher<T> publisher,
+            LiveRequestExchange exchange) {
+        AtomicBoolean closed = new AtomicBoolean();
+        Runnable close = () -> {
+            if (closed.compareAndSet(false, true)) {
+                exchange.close();
+            }
+        };
+        return subscriber -> {
+            AtomicReference<Flow.Subscription> upstream = new AtomicReference<>();
+            AtomicBoolean upstreamCancelled = new AtomicBoolean();
+            try {
+                publisher.subscribe(new Flow.Subscriber<>() {
+                    @Override
+                    public void onSubscribe(Flow.Subscription subscription) {
+                        upstream.set(subscription);
+                        try {
+                            subscriber.onSubscribe(new Flow.Subscription() {
+                                @Override
+                                public void request(long count) {
+                                    subscription.request(count);
+                                }
+
+                                @Override
+                                public void cancel() {
+                                    try {
+                                        cancelUpstreamOnce(subscription, upstreamCancelled);
+                                    } finally {
+                                        close.run();
+                                    }
+                                }
+                            });
+                        } catch (RuntimeException | Error failure) {
+                            cancelAfterCallbackFailure(subscription, upstreamCancelled, close, failure);
+                            throw failure;
+                        }
+                    }
+
+                    @Override
+                    public void onNext(T item) {
+                        try {
+                            subscriber.onNext(item);
+                        } catch (RuntimeException | Error failure) {
+                            cancelAfterCallbackFailure(upstream.get(), upstreamCancelled, close, failure);
+                            throw failure;
+                        }
+                    }
+
+                    @Override
+                    public void onError(Throwable failure) {
+                        try {
+                            subscriber.onError(failure);
+                        } finally {
+                            close.run();
+                        }
+                    }
+
+                    @Override
+                    public void onComplete() {
+                        try {
+                            subscriber.onComplete();
+                        } finally {
+                            close.run();
+                        }
+                    }
+                });
+            } catch (RuntimeException failure) {
+                close.run();
+                throw failure;
+            }
+        };
+    }
+
+    private static void cancelAfterCallbackFailure(Flow.@Nullable Subscription subscription,
+            AtomicBoolean upstreamCancelled, Runnable close, Throwable failure) {
+        try {
+            cancelUpstreamOnce(subscription, upstreamCancelled);
+        } catch (RuntimeException | Error cancelFailure) {
+            if (cancelFailure != failure) {
+                failure.addSuppressed(cancelFailure);
+            }
+        } finally {
+            close.run();
+        }
+    }
+
+    private static void cancelUpstreamOnce(Flow.@Nullable Subscription subscription,
+            AtomicBoolean upstreamCancelled) {
+        if (subscription != null && upstreamCancelled.compareAndSet(false, true)) {
+            subscription.cancel();
         }
     }
 
