@@ -6,6 +6,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.util.Map;
+import java.util.List;
 import java.util.Set;
 
 import io.vertx.core.http.HttpServerRequest;
@@ -16,6 +17,9 @@ import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.auth.UnauthenticatedUser;
 import org.a2aproject.sdk.server.version.InterfaceRegistration;
 import org.a2aproject.sdk.server.version.InterfaceRegistrationResolver;
+import org.a2aproject.sdk.spec.AgentCapabilities;
+import org.a2aproject.sdk.spec.AgentCard;
+import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.junit.jupiter.api.Test;
 
@@ -78,6 +82,49 @@ class VersionRouterTest {
         assertEquals("1.1", VersionRouter.resolveVersion(mockRc("  ", " 1.1 ")));
         assertEquals("1.0", VersionRouter.resolveVersion(mockRc(" 1.0 ", "1.1")));
         assertEquals("0.3", VersionRouter.resolveVersion(mockRc("  ", "  ")));
+    }
+
+    @Test
+    void registeredCardKeepsEveryEligibleTupleOnAMixedBindingCard() {
+        AgentCard card = card(false, List.of(
+                new AgentInterface("GRPC", "grpc://fixture", null, "1.0"),
+                new AgentInterface("GRPC", "grpc://fixture", null, "1.1"),
+                new AgentInterface("JSONRPC", "https://legacy", null, "1.0")));
+        InterfaceRegistration registration = new InterfaceRegistration(TransportProtocol.GRPC,
+                "grpc://fixture", null, Set.of("1.0", "1.1"), true);
+
+        AgentCard exposed = VersionRouter.filterRegisteredCard(card, TransportProtocol.GRPC,
+                registration, "grpc://fixture", null);
+
+        assertEquals(List.of(
+                new AgentInterface("GRPC", "grpc://fixture", null, "1.0"),
+                new AgentInterface("GRPC", "grpc://fixture", null, "1.1"),
+                new AgentInterface("JSONRPC", "https://legacy", null, "1.0")), exposed.supportedInterfaces());
+    }
+
+    @Test
+    void fixedAndDynamicStreamingRegistrationsReportTheirIncompleteTuple() {
+        InterfaceRegistration fixed = new InterfaceRegistration(TransportProtocol.GRPC,
+                "grpc://fixture", null, Set.of("1.1"), true, true);
+        IllegalStateException fixedFailure = assertThrows(IllegalStateException.class,
+                () -> VersionRouter.validateStreamingCard(card(true,
+                        List.of(new AgentInterface("GRPC", "grpc://wrong", null, "1.1"))),
+                        fixed, "grpc://fixture", null));
+        assertEquals(true, fixedFailure.getMessage().contains("(GRPC, grpc://fixture, null, 1.1)"));
+
+        InterfaceRegistration dynamic = new InterfaceRegistration(TransportProtocol.GRPC,
+                "grpc://fixture", "acme", Set.of("1.1"), true, true);
+        IllegalStateException dynamicFailure = assertThrows(IllegalStateException.class,
+                () -> VersionRouter.validateStreamingCard(card(true,
+                        List.of(new AgentInterface("GRPC", "grpc://fixture", "other", "1.1"))),
+                        dynamic, "grpc://fixture", "/acme/"));
+        assertEquals(true, dynamicFailure.getMessage().contains("(GRPC, grpc://fixture, acme, 1.1)"));
+    }
+
+    private static AgentCard card(boolean streaming, List<AgentInterface> interfaces) {
+        return AgentCard.builder().name("fixture").description("fixture").version("1")
+                .supportedInterfaces(interfaces).capabilities(AgentCapabilities.builder().streaming(streaming).build())
+                .defaultInputModes(List.of("text")).defaultOutputModes(List.of("text")).skills(List.of()).build();
     }
 
     @Test

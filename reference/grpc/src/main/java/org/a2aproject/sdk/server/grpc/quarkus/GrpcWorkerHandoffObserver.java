@@ -8,7 +8,8 @@ public class GrpcWorkerHandoffObserver {
 
     public enum Handoff {
         SDK_HANDLER,
-        LONG_POLL
+        LONG_POLL,
+        LIVE_CONTROL
     }
 
     public void beforeInvocation(Handoff handoff) {

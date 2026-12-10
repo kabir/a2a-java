@@ -42,7 +42,7 @@ public class GrpcRequestContextLeaseInterceptor implements ServerInterceptor, Pr
     @Override
     public <ReqT, RespT> Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call, Metadata headers,
             ServerCallHandler<ReqT, RespT> next) {
-        if (!isGetTask(call)) {
+        if (!isRetainedCall(call)) {
             return next.startCall(call, headers);
         }
 
@@ -120,12 +120,20 @@ public class GrpcRequestContextLeaseInterceptor implements ServerInterceptor, Pr
 
             @Override
             public void onCancel() {
-                invoke(downstream::onCancel);
+                try {
+                    invoke(downstream::onCancel);
+                } finally {
+                    lease.finishCall();
+                }
             }
 
             @Override
             public void onComplete() {
-                invoke(downstream::onComplete);
+                try {
+                    invoke(downstream::onComplete);
+                } finally {
+                    lease.finishCall();
+                }
             }
 
             private void invoke(Runnable callback) {
@@ -149,9 +157,10 @@ public class GrpcRequestContextLeaseInterceptor implements ServerInterceptor, Pr
         };
     }
 
-    private static boolean isGetTask(ServerCall<?, ?> call) {
-        return A2AServiceGrpc.getGetTaskMethod().getFullMethodName()
-                .equals(call.getMethodDescriptor().getFullMethodName());
+    private static boolean isRetainedCall(ServerCall<?, ?> call) {
+        String methodName = call.getMethodDescriptor().getFullMethodName();
+        return A2AServiceGrpc.getGetTaskMethod().getFullMethodName().equals(methodName)
+                || A2AServiceGrpc.getSendLiveMessageMethod().getFullMethodName().equals(methodName);
     }
 
     private static Throwable combine(@Nullable Throwable prior, Throwable additional) {
@@ -172,6 +181,14 @@ public class GrpcRequestContextLeaseInterceptor implements ServerInterceptor, Pr
         return retainCurrent(true);
     }
 
+    static WorkerReference retainForLiveControl() {
+        return retainCurrent(true);
+    }
+
+    static int activeLeaseCount() {
+        return ACTIVE_STATES.size();
+    }
+
     private static WorkerReference retainCurrent(boolean requireReferenceOwner) {
         ManagedContext requestContext = Arc.container().requestContext();
         RequestLease contextLease = REQUEST_LEASE.get();
@@ -189,8 +206,9 @@ public class GrpcRequestContextLeaseInterceptor implements ServerInterceptor, Pr
         }
 
         String methodName = GrpcContextKeys.GRPC_METHOD_NAME_KEY.get();
-        if (requireReferenceOwner && A2AServiceGrpc.getGetTaskMethod().getFullMethodName().equals(methodName)) {
-            throw new IllegalStateException("Reference gRPC GetTask has no owned Arc request context lease");
+        if (requireReferenceOwner && (A2AServiceGrpc.getGetTaskMethod().getFullMethodName().equals(methodName)
+                || A2AServiceGrpc.getSendLiveMessageMethod().getFullMethodName().equals(methodName))) {
+            throw new IllegalStateException("Reference gRPC call has no owned Arc request context lease");
         }
         return WorkerReference.unleased();
     }

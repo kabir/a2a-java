@@ -1,5 +1,7 @@
 package org.a2aproject.sdk.server.grpc.quarkus;
 
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -12,10 +14,12 @@ import jakarta.inject.Inject;
 
 import io.quarkus.grpc.GrpcService;
 import io.quarkus.grpc.RegisterInterceptor;
+import io.quarkus.runtime.LaunchMode;
 import io.quarkus.runtime.StartupEvent;
 import io.quarkus.security.Authenticated;
 import io.smallrye.common.annotation.Blocking;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
+import org.a2aproject.sdk.server.AgentCardResolver;
 import org.a2aproject.sdk.server.ExtendedAgentCard;
 import org.a2aproject.sdk.server.PublicAgentCard;
 import org.a2aproject.sdk.server.common.quarkus.ReferenceLongPollAdmission;
@@ -33,6 +37,7 @@ import org.a2aproject.sdk.spec.VersionNotSupportedError;
 import org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys;
 import org.a2aproject.sdk.transport.grpc.handler.CallContextFactory;
 import org.a2aproject.sdk.transport.grpc.handler.GrpcHandler;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.eclipse.microprofile.context.ThreadContext;
 import org.jspecify.annotations.Nullable;
 
@@ -91,6 +96,7 @@ import org.jspecify.annotations.Nullable;
 @RegisterInterceptor(GrpcRequestContextLeaseInterceptor.class)
 @RegisterInterceptor(GrpcTerminalDeliveryInterceptor.class)
 @RegisterInterceptor(GrpcTerminalCallbackInterceptor.class)
+@RegisterInterceptor(GrpcLiveEarlyHeadersInterceptor.class)
 @Authenticated
 @Blocking
 public class QuarkusGrpcHandler extends GrpcHandler {
@@ -117,6 +123,15 @@ public class QuarkusGrpcHandler extends GrpcHandler {
 
     @Inject
     @Nullable ReferenceLongPollAdmission referenceLongPollAdmission;
+
+    @Inject
+    ReferenceLiveControlAdmission referenceLiveControlAdmission;
+
+    @ConfigProperty(name = "a2a.grpc.live.fixture.enabled", defaultValue = "false")
+    boolean liveFixtureEnabled;
+
+    @ConfigProperty(name = "a2a.grpc.live.fixture.endpoint", defaultValue = "disabled")
+    String liveFixtureEndpoint;
 
     /**
      * Constructs a new QuarkusGrpcHandler with CDI-injected dependencies.
@@ -163,9 +178,21 @@ public class QuarkusGrpcHandler extends GrpcHandler {
     @PermitAll
     void validateRegistrationAtStartup(@Observes StartupEvent event) {
         VersionRouter.validateDefaultRegistration(interfaceRegistrationResolvers, taskAuthority, TransportProtocol.GRPC);
+        Instance<InterfaceRegistrationResolver> resolvers = interfaceRegistrationResolvers;
+        if (resolvers != null && !resolvers.isUnsatisfied()) {
+            InterfaceRegistration registration = resolvers.get().resolve(TransportProtocol.GRPC, null);
+            if (registration != null && registration.versions().contains("1.1")) {
+                AgentCard card = createAgentCardResolver().resolveEffectiveCard(null);
+                VersionRouter.validateStreamingCard(card, registration, registration.endpoint(), null);
+            }
+        }
+        if (liveFixtureEnabled) {
+            validateLiveFixtureAtStartup();
+        }
     }
 
     @Override
+    @PermitAll
     protected @Nullable InterfaceRegistration getInterfaceRegistration(@Nullable String tenant) {
         Instance<InterfaceRegistrationResolver> resolvers = interfaceRegistrationResolvers;
         if (resolvers == null || resolvers.isUnsatisfied()) {
@@ -180,6 +207,128 @@ public class QuarkusGrpcHandler extends GrpcHandler {
         VersionRouter.requireAvailableAdapters(registration);
         VersionRouter.requireTaskAuthority(registration, taskAuthority);
         return registration;
+    }
+
+    @Override
+    protected boolean isLiveFixtureEnabled() {
+        return liveFixtureEnabled && LaunchMode.current() != LaunchMode.NORMAL;
+    }
+
+    @Override
+    protected String getLiveFixtureEndpoint() {
+        return liveFixtureEndpoint;
+    }
+
+    @Override
+    @PermitAll
+    protected @Nullable InterfaceRegistration getLiveFixtureRegistration(@Nullable String tenant) {
+        if (!isLiveFixtureEnabled()) {
+            return null;
+        }
+        InterfaceRegistration tenantRegistration = getInterfaceRegistration(tenant);
+        if (tenantRegistration == null) {
+            throw new IllegalStateException("Live gRPC fixture requires an explicitly registered tenant");
+        }
+        InterfaceRegistration fixtureRegistration = new InterfaceRegistration(TransportProtocol.GRPC,
+                liveFixtureEndpoint, AgentCardResolver.normalizeTenantForResolution(tenant), Set.of("1.1"), true, true);
+        VersionRouter.requireTaskAuthority(fixtureRegistration, taskAuthority);
+        return fixtureRegistration;
+    }
+
+    @Override
+    @PermitAll
+    protected @Nullable AgentCard getLiveFixtureAgentCard(@Nullable String tenant,
+            InterfaceRegistration registration) {
+        AgentCard card = createAgentCardResolver().resolveEffectiveCard(tenant);
+        if (!card.capabilities().streaming()) {
+            throw new IllegalStateException("Live gRPC fixture requires streaming capability for tuple (GRPC, "
+                    + registration.endpoint() + ", " + registration.tenant() + ", 1.1)");
+        }
+        return AgentCard.builder(card).supportedInterfaces(registration.supportedInterfaces()).build();
+    }
+
+    @Override
+    protected @Nullable AutoCloseable admitLiveFixtureCall() {
+        ReferenceLiveControlAdmission.CallPermit callPermit = referenceLiveControlAdmission.admitCall();
+        GrpcRequestContextLeaseInterceptor.WorkerReference requestReference = null;
+        try {
+            requestReference = GrpcRequestContextLeaseInterceptor.retainForLiveControl();
+            Executor contextualExecutor = threadContext.currentContextExecutor();
+            return new LiveControlPermit(callPermit, requestReference, io.grpc.Context.current(), contextualExecutor);
+        } catch (RuntimeException | Error failure) {
+            if (requestReference != null) {
+                requestReference.run();
+            }
+            callPermit.close();
+            throw failure;
+        }
+    }
+
+    @Override
+    protected void executeLiveFixtureControl(AutoCloseable admission, Runnable callback, Runnable skipped) {
+        LiveControlPermit permit = (LiveControlPermit) admission;
+        permit.callPermit.execute(() -> {
+            io.grpc.Context previous = permit.grpcContext.attach();
+            try {
+                permit.contextualExecutor.execute(() -> {
+                handoffObserver.beforeInvocation(GrpcWorkerHandoffObserver.Handoff.LIVE_CONTROL);
+                if (permit.requestReference.beginInvocation()) {
+                    callback.run();
+                } else {
+                    handoffObserver.afterSkippedInvocation(GrpcWorkerHandoffObserver.Handoff.LIVE_CONTROL);
+                    skipped.run();
+                }
+            });
+            } finally {
+                permit.grpcContext.detach(previous);
+            }
+        });
+    }
+
+    @Override
+    @PermitAll
+    protected AgentCardResolver createAgentCardResolver() {
+        AgentCardResolver resolver = super.createAgentCardResolver();
+        Instance<InterfaceRegistrationResolver> registrations = interfaceRegistrationResolvers;
+        if (registrations == null || registrations.isUnsatisfied()) {
+            return resolver;
+        }
+        return resolver.withExposurePolicy((card, tenant) -> {
+            InterfaceRegistration registration = registrations.get().resolve(TransportProtocol.GRPC, tenant);
+            String endpoint = registration == null ? "" : registration.endpoint();
+            return VersionRouter.filterRegisteredCard(card, TransportProtocol.GRPC,
+                    registration, endpoint, tenant);
+        });
+    }
+
+    private void validateLiveFixtureAtStartup() {
+        if (LaunchMode.current() == LaunchMode.NORMAL) {
+            throw new IllegalStateException("The process-local gRPC live fixture is available only in test or dev mode");
+        }
+        if (liveFixtureEndpoint == null || liveFixtureEndpoint.isBlank()) {
+            throw new IllegalStateException("a2a.grpc.live.fixture.endpoint is required when the live fixture is enabled");
+        }
+        if (interfaceRegistrationResolvers == null || interfaceRegistrationResolvers.isUnsatisfied()) {
+            throw new IllegalStateException("The live gRPC fixture requires an explicit interface registration");
+        }
+        InterfaceRegistration registration = interfaceRegistrationResolvers.get().resolve(TransportProtocol.GRPC, null);
+        if (registration == null) {
+            throw new IllegalStateException("Live gRPC fixture requires a default gRPC registration");
+        }
+        VersionRouter.requireAvailableAdapters(registration);
+        VersionRouter.requireTaskAuthority(registration, taskAuthority);
+        InterfaceRegistration fixtureRegistration = new InterfaceRegistration(TransportProtocol.GRPC,
+                liveFixtureEndpoint, null, Set.of("1.1"), true, true);
+        VersionRouter.requireAvailableAdapters(fixtureRegistration);
+        VersionRouter.requireTaskAuthority(fixtureRegistration, taskAuthority);
+        AgentCard publicCard = CdiUtils.resolveDefault(agentCard);
+        AgentCard card = AgentCard.builder(publicCard)
+                .supportedInterfaces(fixtureRegistration.supportedInterfaces()).build();
+        if (!card.capabilities().streaming()) {
+            throw new IllegalStateException("Live gRPC fixture requires streaming capability for tuple (GRPC, "
+                    + liveFixtureEndpoint + ", null, 1.1)");
+        }
+        VersionRouter.validateStreamingCard(card, fixtureRegistration, liveFixtureEndpoint, null);
     }
 
     private static @Nullable String requestedVersion() {
@@ -268,5 +417,27 @@ public class QuarkusGrpcHandler extends GrpcHandler {
     @Override
     protected @Nullable AgentCardRouter getAgentCardRouter() {
         return agentCardRouter;
+    }
+
+    private static final class LiveControlPermit implements AutoCloseable {
+        private final ReferenceLiveControlAdmission.CallPermit callPermit;
+        private final GrpcRequestContextLeaseInterceptor.WorkerReference requestReference;
+        private final io.grpc.Context grpcContext;
+        private final Executor contextualExecutor;
+
+        private LiveControlPermit(ReferenceLiveControlAdmission.CallPermit callPermit,
+                GrpcRequestContextLeaseInterceptor.WorkerReference requestReference,
+                io.grpc.Context grpcContext, Executor contextualExecutor) {
+            this.callPermit = callPermit;
+            this.requestReference = requestReference;
+            this.grpcContext = grpcContext;
+            this.contextualExecutor = contextualExecutor;
+        }
+
+        @Override
+        public void close() {
+            requestReference.run();
+            callPermit.close();
+        }
     }
 }

@@ -8,6 +8,7 @@ import static org.a2aproject.sdk.server.AgentCardOperation.STREAMING;
 import static org.a2aproject.sdk.server.ServerCallContext.TRANSPORT_KEY;
 
 import java.util.HashMap;
+import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +36,8 @@ import io.grpc.stub.StreamObserver;
 import org.a2aproject.sdk.common.A2AErrorMessages;
 import org.a2aproject.sdk.grpc.A2AServiceGrpc;
 import org.a2aproject.sdk.grpc.StreamResponse;
+import org.a2aproject.sdk.grpc.mapper.StreamErrorMapper;
+import org.a2aproject.sdk.grpc.mapper.StreamRequestMapper;
 import org.a2aproject.sdk.jsonrpc.common.json.JsonUtil;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
 import org.a2aproject.sdk.server.AgentCardOperation;
@@ -52,7 +55,11 @@ import org.a2aproject.sdk.server.extensions.A2AExtensions;
 import org.a2aproject.sdk.server.multitenancy.AgentCardRouter;
 import org.a2aproject.sdk.server.multitenancy.TenantNotFoundException;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
+import org.a2aproject.sdk.server.requesthandlers.LiveOpenParams;
+import org.a2aproject.sdk.server.requesthandlers.LiveRequestExchange;
+import org.a2aproject.sdk.server.requesthandlers.LiveOpenResult;
 import org.a2aproject.sdk.server.version.InterfaceRegistration;
+import org.a2aproject.sdk.server.version.InterfaceExposurePolicy;
 import org.a2aproject.sdk.server.version.ServerVersionPolicy;
 import org.a2aproject.sdk.server.version.VersionedOutputProjector;
 import org.a2aproject.sdk.spec.A2AError;
@@ -78,6 +85,7 @@ import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.MethodNotFoundError;
 import org.a2aproject.sdk.spec.StreamingEventKind;
+import org.a2aproject.sdk.spec.StreamError;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskIdParams;
 import org.a2aproject.sdk.spec.TaskNotCancelableError;
@@ -291,8 +299,7 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
                     getLongPollExecutor().execute(pollTask);
                 } catch (RejectedExecutionException e) {
                     disarmDisconnectWatch.run();
-                    handleError(responseObserver, new InternalError(
-                            "Too many concurrent long-poll requests; retry later or call GetTask without currentGeneration"));
+                    handleError(responseObserver, new InternalError("Internal error"));
                 } catch (RuntimeException | Error e) {
                     disarmDisconnectWatch.run();
                     throw e;
@@ -588,6 +595,119 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
         } catch (Throwable t) {
             handleInternalError(responseObserver, t);
         }
+    }
+
+    @Override
+    public StreamObserver<org.a2aproject.sdk.grpc.StreamRequest> sendLiveMessage(
+            StreamObserver<org.a2aproject.sdk.grpc.StreamResponse> responseObserver) {
+        if (!isLiveFixtureEnabled()) {
+            responseObserver.onError(Status.UNIMPLEMENTED
+                    .withDescription("The live gRPC fixture is not enabled")
+                    .asRuntimeException());
+            return new StreamObserver<>() {
+                @Override
+                public void onNext(org.a2aproject.sdk.grpc.StreamRequest value) {
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                }
+
+                @Override
+                public void onCompleted() {
+                }
+            };
+        }
+        if (!(responseObserver instanceof ServerCallStreamObserver<?>)) {
+            responseObserver.onError(Status.FAILED_PRECONDITION
+                    .withDescription("Live gRPC requires a server call observer")
+                    .asRuntimeException());
+            return new StreamObserver<>() {
+                @Override
+                public void onNext(org.a2aproject.sdk.grpc.StreamRequest value) {
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                }
+
+                @Override
+                public void onCompleted() {
+                }
+            };
+        }
+        @SuppressWarnings("unchecked")
+        ServerCallStreamObserver<StreamResponse> callObserver =
+                (ServerCallStreamObserver<StreamResponse>) responseObserver;
+        String ingressVersion = getVersionFromContext();
+        if (ingressVersion == null || !"1.1".equals(ingressVersion.trim())) {
+            responseObserver.onError(Status.UNIMPLEMENTED
+                    .withDescription("The live gRPC fixture requires explicit A2A-Version 1.1 metadata")
+                    .asRuntimeException());
+            return new StreamObserver<>() {
+                @Override
+                public void onNext(org.a2aproject.sdk.grpc.StreamRequest value) {
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                }
+
+                @Override
+                public void onCompleted() {
+                }
+            };
+        }
+
+        LiveGrpcCall liveCall = new LiveGrpcCall(callObserver);
+        callObserver.setOnCancelHandler(liveCall::cancel);
+        callObserver.setOnReadyHandler(liveCall::ready);
+        callObserver.disableAutoInboundFlowControl();
+        AutoCloseable admission;
+        try {
+            admission = admitLiveFixtureCall();
+            if (admission == null) {
+                throw new RejectedExecutionException("Live gRPC call capacity is unavailable");
+            }
+        } catch (RejectedExecutionException e) {
+            responseObserver.onError(Status.RESOURCE_EXHAUSTED
+                    .withDescription("Live gRPC call capacity is full")
+                    .asRuntimeException());
+            return new StreamObserver<>() {
+                @Override
+                public void onNext(org.a2aproject.sdk.grpc.StreamRequest value) {
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                }
+
+                @Override
+                public void onCompleted() {
+                }
+            };
+        } catch (RuntimeException e) {
+            if (!callObserver.isCancelled()) {
+                responseObserver.onError(Status.INTERNAL
+                        .withDescription("Could not retain live gRPC request context")
+                        .asRuntimeException());
+            }
+            return new StreamObserver<>() {
+                @Override
+                public void onNext(org.a2aproject.sdk.grpc.StreamRequest value) {
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                }
+
+                @Override
+                public void onCompleted() {
+                }
+            };
+        }
+        liveCall.admitted(admission);
+        return liveCall;
     }
 
     @Override
@@ -999,6 +1119,75 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
         return null;
     }
 
+    /** The generated live RPC is disabled unless a reference fixture explicitly opts in. */
+    protected boolean isLiveFixtureEnabled() {
+        return false;
+    }
+
+    /** Configured address of the opted-in live listener. */
+    protected String getLiveFixtureEndpoint() {
+        return "";
+    }
+
+    /** Fixture-scoped registration lookup. */
+    protected @Nullable InterfaceRegistration getLiveFixtureRegistration(@Nullable String tenant) {
+        return null;
+    }
+
+    /** Effective card used only by the private duplex fixture route. */
+    protected @Nullable AgentCard getLiveFixtureAgentCard(@Nullable String tenant,
+            InterfaceRegistration registration) {
+        return null;
+    }
+
+    /** Acquires the active-call slot before any live callback is handed to a worker. */
+    protected @Nullable AutoCloseable admitLiveFixtureCall() {
+        return null;
+    }
+
+    /** Runs one serialized live callback with the request's propagated contexts. */
+    protected void executeLiveFixtureControl(AutoCloseable admission, Runnable callback, Runnable skipped) {
+        throw new UnsupportedOperationException("Live fixture control lane is not installed");
+    }
+
+    protected void releaseLiveFixtureCall(AutoCloseable admission) {
+        try {
+            admission.close();
+        } catch (Exception e) {
+            LOGGER.log(Level.WARNING, "Could not release live fixture admission", e);
+        }
+    }
+
+    private <V> ServerCallContext createLiveFixtureCallContext(StreamObserver<V> responseObserver,
+            @Nullable String tenant, InterfaceRegistration registration) {
+        String ingressVersion = getVersionFromContext();
+        if (ingressVersion == null || !"1.1".equals(ingressVersion.trim())) {
+            throw new VersionNotSupportedError(null,
+                    "The live gRPC fixture requires explicit A2A-Version 1.1 metadata", null);
+        }
+        String normalizedTenant = AgentCardResolver.normalizeTenantForResolution(tenant);
+        String endpoint = getLiveFixtureEndpoint();
+        if (!InterfaceExposurePolicy.matches(registration,
+                new org.a2aproject.sdk.spec.AgentInterface(registration.binding().asString(), endpoint,
+                        normalizedTenant, "1.1"), endpoint, normalizedTenant, "1.1")
+                || registration.binding() != TransportProtocol.GRPC
+                || !registration.versions().contains("1.1")) {
+            throw new VersionNotSupportedError(null,
+                    "No exact live gRPC fixture registration for (GRPC, " + endpoint + ", "
+                            + normalizedTenant + ", 1.1)", null);
+        }
+        ServerCallContext context = createRegisteredCallContext(responseObserver, normalizedTenant, registration);
+        AgentCard card = getLiveFixtureAgentCard(normalizedTenant, registration);
+        if (card == null) {
+            throw new VersionNotSupportedError(null, "No private live gRPC fixture card is configured", null);
+        }
+        getRequestPolicy().validateContextAndAttach(card, normalizedTenant, context);
+        if (!STREAMING.capability().test(card)) {
+            throw STREAMING.capabilityFailure().get();
+        }
+        return context;
+    }
+
     private <V> ServerCallContext createRegisteredCallContext(StreamObserver<V> responseObserver,
             @Nullable String tenant) {
         return createRegisteredCallContext(responseObserver, tenant, getInterfaceRegistration(tenant));
@@ -1356,5 +1545,600 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
      */
     protected static @Nullable String getCurrentPeerInfo() {
         return getFromContext(GrpcContextKeys.PEER_INFO_KEY);
+    }
+
+    private final class LiveGrpcCall implements StreamObserver<org.a2aproject.sdk.grpc.StreamRequest> {
+        private static final int MAX_QUEUED_CALLBACKS = 8;
+        private static final int MAX_PENDING_OUTPUTS = 8;
+        private static final int MAX_PENDING_OUTPUT_BYTES = 4 * 1024 * 1024;
+        private static final int RESERVED_OUTPUT_BYTES = 1024 * 1024;
+        private static final int MAX_REFERENCES = 256;
+
+        private final Object lock = new Object();
+        private final ServerCallStreamObserver<StreamResponse> response;
+        private final ArrayDeque<Runnable> callbacks = new ArrayDeque<>();
+        private final ArrayDeque<StreamResponse> output = new ArrayDeque<>();
+        private final HashSet<String> usedReferences = new HashSet<>();
+
+        private @Nullable AutoCloseable admission;
+        private @Nullable InterfaceRegistration registration;
+        private @Nullable ServerCallContext callContext;
+        private @Nullable LiveRequestExchange exchange;
+        private Flow.@Nullable Subscription observation;
+        private @Nullable String effectiveTenant;
+        private @Nullable String boundTaskId;
+        private @Nullable String boundContextId;
+        private int outputBytes;
+        private int reservedOutputCount;
+        private int reservedOutputBytes;
+        private boolean drainScheduled;
+        private boolean inputCreditOutstanding;
+        private boolean observationDemandOutstanding;
+        private boolean halfClosed;
+        private boolean observationCompleted;
+        private boolean terminalOutputQueued;
+        private boolean cancelled;
+        private boolean closed;
+
+        private LiveGrpcCall(ServerCallStreamObserver<StreamResponse> response) {
+            this.response = response;
+        }
+
+        private void admitted(AutoCloseable permit) {
+            synchronized (lock) {
+                if (closed || cancelled) {
+                    releaseLiveFixtureCall(permit);
+                    return;
+                }
+                admission = permit;
+            }
+            signal(this::startInput);
+        }
+
+        @Override
+        public void onNext(org.a2aproject.sdk.grpc.StreamRequest frame) {
+            signal(() -> processFrame(frame));
+        }
+
+        @Override
+        public void onError(Throwable failure) {
+            cancel();
+        }
+
+        @Override
+        public void onCompleted() {
+            signal(() -> {
+                halfClosed = true;
+                inputCreditOutstanding = false;
+            });
+        }
+
+        private void ready() {
+            signal(() -> { });
+        }
+
+        private void cancel() {
+            synchronized (lock) {
+                cancelled = true;
+                if (closed) {
+                    return;
+                }
+            }
+            signal(this::cleanup);
+        }
+
+        private void signal(Runnable callback) {
+            boolean schedule = false;
+            boolean full;
+            synchronized (lock) {
+                if (closed) {
+                    return;
+                }
+                full = callbacks.size() >= MAX_QUEUED_CALLBACKS;
+                if (!full) {
+                    callbacks.addLast(callback);
+                    if (admission != null && !drainScheduled) {
+                        drainScheduled = true;
+                        schedule = true;
+                    }
+                }
+            }
+            if (full) {
+                failTransport(Status.RESOURCE_EXHAUSTED.withDescription("Live gRPC control queue is full"));
+            } else if (schedule) {
+                scheduleDrain();
+            }
+        }
+
+        private void scheduleDrain() {
+            AutoCloseable permit;
+            synchronized (lock) {
+                permit = admission;
+            }
+            if (permit == null) {
+                return;
+            }
+            try {
+                executeLiveFixtureControl(permit, this::drain, this::cleanup);
+            } catch (RejectedExecutionException e) {
+                failTransport(Status.RESOURCE_EXHAUSTED.withDescription("Live gRPC control capacity is full"));
+            } catch (RuntimeException | Error failure) {
+                LOGGER.log(Level.SEVERE, "Could not hand off live gRPC control work", failure);
+                failTransport(Status.INTERNAL.withDescription("Could not hand off live gRPC control work"));
+            }
+        }
+
+        private void drain() {
+            try {
+                while (true) {
+                    Runnable callback;
+                    synchronized (lock) {
+                        if (closed || cancelled) {
+                            callback = this::cleanup;
+                        } else {
+                            callback = callbacks.pollFirst();
+                        }
+                    }
+                    if (callback != null) {
+                        callback.run();
+                        if (closed) {
+                            return;
+                        }
+                        continue;
+                    }
+
+                    flushOutput();
+                    if (closed) {
+                        return;
+                    }
+                    requestObservationItem();
+                    grantInputCredit();
+                    if (finishIfReady()) {
+                        return;
+                    }
+
+                    synchronized (lock) {
+                        if (closed) {
+                            return;
+                        }
+                        if (callbacks.isEmpty()) {
+                            drainScheduled = false;
+                            return;
+                        }
+                    }
+                }
+            } catch (RuntimeException | Error failure) {
+                LOGGER.log(Level.SEVERE, "Unchecked callback failed in live gRPC drain", failure);
+                failTransport(Status.INTERNAL.withDescription("Live gRPC callback failed"));
+            } finally {
+                synchronized (lock) {
+                    if (closed) {
+                        drainScheduled = false;
+                    }
+                }
+            }
+        }
+
+        private void startInput() {
+            if (!cancelled && admission != null) {
+                grantInputCredit();
+            }
+        }
+
+        private void processFrame(org.a2aproject.sdk.grpc.StreamRequest frame) {
+            if (!inputCreditOutstanding || halfClosed) {
+                failTransport(Status.INVALID_ARGUMENT.withDescription("Unexpected live gRPC input frame"));
+                return;
+            }
+            inputCreditOutstanding = false;
+            reservedOutputCount = Math.max(0, reservedOutputCount - 1);
+            reservedOutputBytes = Math.max(0, reservedOutputBytes - RESERVED_OUTPUT_BYTES);
+            String reference = unambiguousReference(frame);
+            try {
+                org.a2aproject.sdk.spec.StreamRequest request = StreamRequestMapper.INSTANCE.fromProto(frame);
+                String frameTenant = AgentCardResolver.normalizeTenantForResolution(request.tenant());
+                if (request.payload() instanceof org.a2aproject.sdk.spec.StreamRequest.Subscribe subscribe) {
+                    processSubscribe(frameTenant, subscribe.subscribe());
+                } else if (request.payload() instanceof org.a2aproject.sdk.spec.StreamRequest.Send send) {
+                    processSend(frameTenant, send.sendMessage());
+                } else {
+                    reject(new InvalidParamsError("Unknown live stream request payload"), reference, null);
+                }
+            } catch (A2AError error) {
+                reject(error, reference, null);
+            } catch (IllegalArgumentException error) {
+                reject(new InvalidParamsError("Malformed live stream request: " + error.getMessage()), reference, null);
+            } catch (RuntimeException | Error failure) {
+                failTransport(Status.INTERNAL.withDescription("Live gRPC request processing failed"));
+            }
+        }
+
+        private void processSubscribe(@Nullable String frameTenant, ObserveTaskParams params) {
+            if (exchange != null && exchange.isBound()) {
+                reject(new InvalidParamsError("Subscribe is only valid as the first live stream request"), null, null);
+                return;
+            }
+            requireTenant(frameTenant, params.tenant());
+            InterfaceRegistration selected = requireFixtureRegistration(frameTenant);
+            ServerCallContext context = createLiveFixtureCallContext(response, frameTenant, selected);
+            getRequestHandler().authorizeTaskAccess(params.id(), context, TaskOperation.SUBSCRIBE_TO_TASK);
+            openAttempt(context, selected, frameTenant, LiveOpenParams.subscribe(params));
+        }
+
+        private void processSend(@Nullable String frameTenant, SendInputParams input) {
+            requireTenant(frameTenant, input.tenant());
+            if (!input.artifactUpdates().isEmpty()) {
+                throw new InvalidParamsError("Live gRPC fixture accepts message-only input");
+            }
+            Message message = input.message();
+            if (message == null) {
+                throw new InvalidParamsError("A message is required by the live gRPC fixture");
+            }
+            if (exchange != null && exchange.isBound()) {
+                validateBoundInput(frameTenant, input, message);
+                InputModeValidator.validate(message,
+                        Objects.requireNonNull(Objects.requireNonNull(callContext).getEffectiveAgentCard()).card());
+                getRequestHandler().authorizeTaskAccess(boundTaskId, Objects.requireNonNull(callContext),
+                        TaskOperation.MESSAGE_SEND_STREAM);
+                reserveReference(message.messageId());
+                exchange.submitInput(input);
+                return;
+            }
+
+            InterfaceRegistration selected = requireFixtureRegistration(frameTenant);
+            ServerCallContext context = createLiveFixtureCallContext(response, frameTenant, selected);
+            InputModeValidator.validate(message, Objects.requireNonNull(context.getEffectiveAgentCard()).card());
+            getRequestHandler().authorizeTaskAccess(message.taskId(), context, TaskOperation.MESSAGE_SEND_STREAM);
+            String reference = reserveReference(message.messageId());
+            try {
+                openAttempt(context, selected, frameTenant, LiveOpenParams.input(input));
+            } catch (RuntimeException | Error failure) {
+                releaseReference(reference);
+                throw failure;
+            }
+        }
+
+        private void openAttempt(ServerCallContext context, InterfaceRegistration selected,
+                @Nullable String frameTenant, LiveOpenParams opener) {
+            LiveRequestExchange attempted = getRequestHandler().onOpenLiveExchange(context);
+            LiveOpenResult result;
+            try {
+                result = attempted.open(opener);
+                if (!attempted.isBound()) {
+                    throw new IllegalStateException("Live exchange returned an opening result without binding");
+                }
+            } catch (RuntimeException | Error failure) {
+                closeAttempt(attempted);
+                throw failure;
+            }
+            bind(result, attempted, selected, context, frameTenant);
+        }
+
+        private void closeAttempt(LiveRequestExchange attempted) {
+            try {
+                attempted.close();
+            } catch (RuntimeException | Error failure) {
+                LOGGER.log(Level.WARNING, "Could not release rejected live gRPC opener", failure);
+            }
+        }
+
+        private void validateBoundInput(@Nullable String frameTenant, SendInputParams input, Message message) {
+            InterfaceRegistration selected = requireFixtureRegistration(frameTenant);
+            if (!selected.equals(registration)
+                    || !Objects.equals(effectiveTenant, AgentCardResolver.normalizeTenantForResolution(frameTenant))) {
+                throw new VersionNotSupportedError(null, "Live frame tenant no longer matches its fixture registration", null);
+            }
+            if (message.taskId() != null && !message.taskId().isBlank()
+                    && !message.taskId().equals(boundTaskId)) {
+                throw new InvalidParamsError("Live message task ID does not match the bound task");
+            }
+            if (message.contextId() != null && !message.contextId().isBlank()
+                    && boundContextId != null && !message.contextId().equals(boundContextId)) {
+                throw new InvalidParamsError("Live message context ID does not match the bound task");
+            }
+        }
+
+        private void bind(LiveOpenResult result, LiveRequestExchange openedExchange,
+                InterfaceRegistration selected, ServerCallContext context, @Nullable String frameTenant) {
+            if (cancelled) {
+                closeAttempt(openedExchange);
+                cleanup();
+                return;
+            }
+            registration = selected;
+            callContext = context;
+            effectiveTenant = AgentCardResolver.normalizeTenantForResolution(frameTenant);
+            exchange = openedExchange;
+            boundTaskId = result.taskId();
+            if (result.baseline() != null) {
+                boundContextId = result.baseline().contextId();
+            }
+            subscribeToObservation(openedExchange);
+        }
+
+        private void subscribeToObservation(LiveRequestExchange openedExchange) {
+            openedExchange.observation().subscribe(new Flow.Subscriber<>() {
+                @Override
+                public void onSubscribe(Flow.Subscription subscription) {
+                    signal(() -> {
+                        if (closed || cancelled) {
+                            subscription.cancel();
+                            return;
+                        }
+                        if (observation != null) {
+                            subscription.cancel();
+                            failTransport(Status.INTERNAL.withDescription("Live observation subscribed more than once"));
+                            return;
+                        }
+                    observation = subscription;
+                        requestObservationItem();
+                    });
+                }
+
+                @Override
+                public void onNext(StreamingEventKind item) {
+                    signal(() -> observationItem(item));
+                }
+
+                @Override
+                public void onError(Throwable failure) {
+                    signal(() -> failTransport(Status.INTERNAL.withDescription("Live task observation failed")));
+                }
+
+                @Override
+                public void onComplete() {
+                    signal(() -> {
+                        observationCompleted = true;
+                        observationDemandOutstanding = false;
+                    });
+                }
+            });
+        }
+
+        private void observationItem(StreamingEventKind item) {
+            observationDemandOutstanding = false;
+            StreamResponse responseFrame = ToProto.streamResponse(item);
+            if (!queueOutput(responseFrame, true)) {
+                failTransport(Status.RESOURCE_EXHAUSTED.withDescription("Live gRPC output capacity is full"));
+                return;
+            }
+            if (isTerminal(responseFrame)) {
+                terminalOutputQueued = true;
+                if (observation != null) {
+                    observation.cancel();
+                }
+            }
+        }
+
+        private void requestObservationItem() {
+            if (observation == null || observationDemandOutstanding || observationCompleted
+                    || terminalOutputQueued || closed || cancelled) {
+                return;
+            }
+            if (!hasOutputCapacity(1, RESERVED_OUTPUT_BYTES)) {
+                return;
+            }
+            observationDemandOutstanding = true;
+            reservedOutputCount++;
+            reservedOutputBytes += RESERVED_OUTPUT_BYTES;
+            observation.request(1);
+        }
+
+        private void grantInputCredit() {
+            if (inputCreditOutstanding || halfClosed || closed || cancelled || !hasOutputCapacity(1, RESERVED_OUTPUT_BYTES)) {
+                return;
+            }
+            inputCreditOutstanding = true;
+            reservedOutputCount++;
+            reservedOutputBytes += RESERVED_OUTPUT_BYTES;
+            response.request(1);
+        }
+
+        private boolean queueOutput(StreamResponse frame, boolean consumesReservation) {
+            int bytes = frame.getSerializedSize();
+            if (consumesReservation) {
+                reservedOutputCount = Math.max(0, reservedOutputCount - 1);
+                reservedOutputBytes = Math.max(0, reservedOutputBytes - RESERVED_OUTPUT_BYTES);
+            }
+            if (bytes > RESERVED_OUTPUT_BYTES || !hasOutputCapacity(1, bytes)) {
+                return false;
+            }
+            output.addLast(frame);
+            outputBytes += bytes;
+            return true;
+        }
+
+        private boolean hasOutputCapacity(int frames, int bytes) {
+            return output.size() + reservedOutputCount + frames <= MAX_PENDING_OUTPUTS
+                    && outputBytes + reservedOutputBytes + bytes <= MAX_PENDING_OUTPUT_BYTES;
+        }
+
+        private void flushOutput() {
+            while (!closed && response.isReady() && !output.isEmpty()) {
+                StreamResponse frame = output.removeFirst();
+                outputBytes -= frame.getSerializedSize();
+                response.onNext(frame);
+                if (terminalOutputQueued && output.isEmpty()) {
+                    completeNormally();
+                    return;
+                }
+            }
+        }
+
+        private boolean finishIfReady() {
+            if (closed || !output.isEmpty()) {
+                return closed;
+            }
+            if (terminalOutputQueued || observationCompleted
+                    || (halfClosed && (exchange == null || !exchange.isBound()))) {
+                completeNormally();
+                return true;
+            }
+            return false;
+        }
+
+        private void reject(A2AError error, @Nullable String reference, @Nullable String taskId) {
+            A2AErrorCodes errorCode = A2AErrorCodes.fromCode(error.getCode());
+            String code = errorCode == null ? "UNKNOWN" : errorCode.grpcStatus();
+            StreamError streamError = new StreamError(taskId, code, error.getMessage(), reference, error.getDetails());
+            StreamResponse frame = StreamResponse.newBuilder()
+                    .setError(StreamErrorMapper.INSTANCE.toProto(streamError))
+                    .build();
+            if (!queueOutput(frame, false)) {
+                failTransport(Status.RESOURCE_EXHAUSTED.withDescription("Live gRPC rejection output capacity is full"));
+            }
+        }
+
+        private @Nullable String reserveReference(@Nullable String reference) {
+            if (reference == null || reference.isBlank()) {
+                return null;
+            }
+            if (usedReferences.contains(reference)) {
+                throw new InvalidParamsError("Live message ID was already used on this exchange");
+            }
+            if (usedReferences.size() >= MAX_REFERENCES) {
+                throw new InvalidParamsError("Live exchange message ID budget is exhausted");
+            }
+            usedReferences.add(reference);
+            return reference;
+        }
+
+        private void releaseReference(@Nullable String reference) {
+            if (reference != null) {
+                usedReferences.remove(reference);
+            }
+        }
+
+        private InterfaceRegistration requireFixtureRegistration(@Nullable String tenant) {
+            InterfaceRegistration selected = getLiveFixtureRegistration(tenant);
+            if (selected == null || !selected.versions().contains("1.1")
+                    || !selected.binding().equals(TransportProtocol.GRPC)
+                    || !selected.endpoint().equals(getLiveFixtureEndpoint())
+                    || !Objects.equals(selected.tenant(), AgentCardResolver.normalizeTenantForResolution(tenant))) {
+                throw new VersionNotSupportedError(null,
+                        "No exact live gRPC fixture registration for (GRPC, " + getLiveFixtureEndpoint() + ", "
+                                + AgentCardResolver.normalizeTenantForResolution(tenant) + ", 1.1)", null);
+            }
+            return selected;
+        }
+
+        private void requireTenant(@Nullable String frameTenant, @Nullable String nestedTenant) {
+            String normalizedFrame = AgentCardResolver.normalizeTenantForResolution(frameTenant);
+            String normalizedNested = AgentCardResolver.normalizeTenantForResolution(nestedTenant);
+            if (nestedTenant != null && !Objects.equals(normalizedFrame, normalizedNested)) {
+                throw new InvalidParamsError("Live request tenant fields do not match");
+            }
+            if (registration != null && !Objects.equals(registration.tenant(), normalizedFrame)) {
+                throw new VersionNotSupportedError(null, "Live frame tenant does not match its fixture registration", null);
+            }
+        }
+
+        private @Nullable String unambiguousReference(org.a2aproject.sdk.grpc.StreamRequest frame) {
+            if (!frame.hasSendMessage()) {
+                return null;
+            }
+            org.a2aproject.sdk.grpc.SendMessageRequest send = frame.getSendMessage();
+            if (send.hasMessage() && send.getArtifactUpdatesCount() == 0) {
+                String id = send.getMessage().getMessageId();
+                return id.isBlank() ? null : id;
+            }
+            if (!send.hasMessage() && send.getArtifactUpdatesCount() == 1) {
+                String id = send.getArtifactUpdates(0).getArtifact().getArtifactId();
+                return id.isBlank() ? null : id;
+            }
+            return null;
+        }
+
+        private static boolean isTerminal(StreamResponse frame) {
+            if (frame.hasStatusUpdate()) {
+                return isFinal(frame.getStatusUpdate().getStatus().getState());
+            }
+            return frame.hasTask() && frame.getTask().hasStatus()
+                    && isFinal(frame.getTask().getStatus().getState());
+        }
+
+        private static boolean isFinal(org.a2aproject.sdk.grpc.TaskState state) {
+            return state == org.a2aproject.sdk.grpc.TaskState.TASK_STATE_CANCELED
+                    || state == org.a2aproject.sdk.grpc.TaskState.TASK_STATE_COMPLETED
+                    || state == org.a2aproject.sdk.grpc.TaskState.TASK_STATE_FAILED
+                    || state == org.a2aproject.sdk.grpc.TaskState.TASK_STATE_REJECTED;
+        }
+
+        private void completeNormally() {
+            if (!beginCleanup()) {
+                return;
+            }
+            try {
+                if (!cancelled) {
+                    response.onCompleted();
+                }
+            } catch (RuntimeException | Error failure) {
+                LOGGER.log(Level.WARNING, "Live gRPC completion callback failed", failure);
+            } finally {
+                releaseResources();
+            }
+        }
+
+        private void failTransport(Status status) {
+            if (!beginCleanup()) {
+                return;
+            }
+            try {
+                if (!cancelled) {
+                    response.onError(status.asRuntimeException());
+                }
+            } catch (RuntimeException | Error failure) {
+                LOGGER.log(Level.WARNING, "Live gRPC error callback failed", failure);
+            } finally {
+                releaseResources();
+            }
+        }
+
+        private void cleanup() {
+            if (beginCleanup()) {
+                releaseResources();
+            }
+        }
+
+        private boolean beginCleanup() {
+            synchronized (lock) {
+                if (closed) {
+                    return false;
+                }
+                closed = true;
+                callbacks.clear();
+                output.clear();
+                outputBytes = 0;
+                reservedOutputCount = 0;
+                reservedOutputBytes = 0;
+                return true;
+            }
+        }
+
+        private void releaseResources() {
+            Flow.Subscription selectedObservation = observation;
+            observation = null;
+            if (selectedObservation != null) {
+                try {
+                    selectedObservation.cancel();
+                } catch (RuntimeException | Error failure) {
+                    LOGGER.log(Level.WARNING, "Could not cancel live gRPC observation", failure);
+                }
+            }
+            LiveRequestExchange selectedExchange = exchange;
+            exchange = null;
+            if (selectedExchange != null) {
+                try {
+                    selectedExchange.close();
+                } catch (RuntimeException | Error failure) {
+                    LOGGER.log(Level.WARNING, "Could not close live gRPC exchange", failure);
+                }
+            }
+            AutoCloseable callAdmission = admission;
+            admission = null;
+            if (callAdmission != null) {
+                releaseLiveFixtureCall(callAdmission);
+            }
+        }
     }
 }

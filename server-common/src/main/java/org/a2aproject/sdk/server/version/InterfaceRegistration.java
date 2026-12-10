@@ -16,7 +16,12 @@ import org.jspecify.annotations.Nullable;
  * to construct card descriptors and dispatch. Incomplete 1.1 is available only with experimental=true.
  */
 public record InterfaceRegistration(TransportProtocol binding, String endpoint, @Nullable String tenant,
-        Set<String> versions, boolean experimental) {
+        Set<String> versions, boolean experimental, boolean privateFixture) {
+    public InterfaceRegistration(TransportProtocol binding, String endpoint, @Nullable String tenant,
+            Set<String> versions, boolean experimental) {
+        this(binding, endpoint, tenant, versions, experimental, false);
+    }
+
     public InterfaceRegistration {
         Assert.checkNotNullParam("binding", binding);
         Assert.checkNotNullParam("endpoint", endpoint);
@@ -30,6 +35,9 @@ public record InterfaceRegistration(TransportProtocol binding, String endpoint, 
         }
         if (versions.contains("1.1") && !experimental) {
             throw new IllegalArgumentException("Incomplete A2A 1.1 requires an explicit experimental registration");
+        }
+        if (privateFixture && (!experimental || !versions.equals(Set.of("1.1")))) {
+            throw new IllegalArgumentException("A private fixture registration must expose only experimental 1.1");
         }
         tenant = AgentCardResolver.normalizeTenantForResolution(tenant);
         if (tenant != null && versions.contains("0.3")) {
@@ -61,5 +69,15 @@ public record InterfaceRegistration(TransportProtocol binding, String endpoint, 
     public boolean matches(AgentInterface descriptor) {
         return binding.asString().equals(descriptor.protocolBinding()) && endpoint.equals(descriptor.url())
                 && Objects.equals(tenant, AgentCardResolver.normalizeTenantForResolution(descriptor.tenant()));
+    }
+
+    /** Matches the complete registered tuple, including the exact protocol version. */
+    public boolean matches(AgentInterface descriptor, String configuredEndpoint, @Nullable String requestedTenant,
+            String requestedVersion) {
+        return endpoint.equals(configuredEndpoint)
+                && Objects.equals(tenant, AgentCardResolver.normalizeTenantForResolution(requestedTenant))
+                && versions.contains(requestedVersion)
+                && requestedVersion.equals(descriptor.protocolVersion())
+                && matches(descriptor);
     }
 }

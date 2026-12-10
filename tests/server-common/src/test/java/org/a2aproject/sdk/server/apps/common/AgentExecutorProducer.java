@@ -22,6 +22,8 @@ import org.a2aproject.sdk.client.TaskUpdateEvent;
 import org.a2aproject.sdk.server.PublicAgentCard;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.agentexecution.AgentExecutor;
+import org.a2aproject.sdk.server.agentexecution.LiveAgentExecutor;
+import org.a2aproject.sdk.server.agentexecution.LiveInputSession;
 import org.a2aproject.sdk.server.agentexecution.RequestContext;
 import org.a2aproject.sdk.server.tasks.AgentEmitter;
 import org.a2aproject.sdk.server.tasks.ProposalResult;
@@ -62,6 +64,11 @@ public class AgentExecutorProducer {
     /** Id of the agent message carried by the status that {@code phase3:metadata-proposal} leaves on its task. */
     public static final String PHASE3_STATUS_MESSAGE_ID = "p3-status-message";
 
+    /** Request-scoped value observed by the Phase 5 live-executor fixture. */
+    public static final AtomicReference<String> PHASE5_LIVE_CONTEXT_VALUE = new AtomicReference<>();
+    public static final java.util.concurrent.atomic.AtomicBoolean PHASE5_LIVE_READY =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
     /**
      * Installed by a test that drives {@code phase3:metadata-proposal}. The agent first emits a WORKING status that
      * carries the agent message {@link #PHASE3_STATUS_MESSAGE_ID} and waits until that status is committed. It then
@@ -95,8 +102,8 @@ public class AgentExecutorProducer {
     RequestScopedBean requestScopedBean;
 
     @Produces
-    public AgentExecutor agentExecutor() {
-        return new AgentExecutor() {
+    public LiveAgentExecutor agentExecutor() {
+        return new LiveAgentExecutor() {
             @Override
             public void execute(RequestContext context, AgentEmitter agentEmitter) throws A2AError {
                 String taskId = context.getTaskId();
@@ -207,6 +214,22 @@ public class AgentExecutorProducer {
                     agentEmitter.sendMessage(context.getMessage());
                 } else {
                     agentEmitter.addTask(context.getTask());
+                }
+            }
+
+            @Override
+            public void executeLive(RequestContext context, AgentEmitter agentEmitter, LiveInputSession session)
+                    throws A2AError {
+                PHASE5_LIVE_CONTEXT_VALUE.set(requestScopedBean.getValue());
+                session.markReady();
+                PHASE5_LIVE_READY.set(true);
+                var next = session.read().toCompletableFuture().join();
+                while (next.isPresent()) {
+                    var message = next.orElseThrow().input().message();
+                    if (message != null) {
+                        agentEmitter.sendMessage("live-input-accepted:" + message.messageId());
+                    }
+                    next = session.read().toCompletableFuture().join();
                 }
             }
 

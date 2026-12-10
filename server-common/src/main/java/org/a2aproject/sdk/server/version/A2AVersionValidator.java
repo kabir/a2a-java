@@ -42,9 +42,17 @@ public class A2AVersionValidator {
         InterfaceRegistration registration = context.getInterfaceRegistration();
         if (registration != null) {
             ServerVersionPolicy selected = registration.select(requestedVersion);
+            if ("1.1".equals(selected.protocolVersion())) {
+                try {
+                    InterfaceExposurePolicy.validateStreamingTuple(agentCard, registration,
+                            registration.endpoint(), registration.tenant());
+                } catch (IllegalStateException incompleteExposure) {
+                    throw new VersionNotSupportedError(null, incompleteExposure.getMessage(), null);
+                }
+            }
             boolean reachable = agentCard.supportedInterfaces().stream()
-                    .anyMatch(descriptor -> registration.matches(descriptor)
-                            && selected.protocolVersion().equals(descriptor.protocolVersion()));
+                    .anyMatch(descriptor -> InterfaceExposurePolicy.matches(registration, descriptor,
+                            registration.endpoint(), registration.tenant(), selected.protocolVersion()));
             if (!reachable) {
                 throw new VersionNotSupportedError(null,
                         "No matching provisioned interface for binding, endpoint, tenant and version '"

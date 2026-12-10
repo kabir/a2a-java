@@ -57,6 +57,8 @@ import org.a2aproject.sdk.server.events.EventConsumer;
 import org.a2aproject.sdk.server.multitenancy.AgentCardRouter;
 import org.a2aproject.sdk.server.requesthandlers.AbstractA2ARequestHandlerTest;
 import org.a2aproject.sdk.server.requesthandlers.DefaultRequestHandler;
+import org.a2aproject.sdk.server.version.InterfaceRegistration;
+import org.a2aproject.sdk.spec.InvalidParamsError;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
 import org.a2aproject.sdk.spec.AgentCapabilities;
 import org.a2aproject.sdk.spec.AgentCard;
@@ -70,12 +72,14 @@ import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
+import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.TimelineEntry;
 import org.a2aproject.sdk.spec.TextPart;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.mockito.ArgumentMatchers;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
@@ -99,6 +103,66 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
             assertGrpcReason(stream, Status.Code.INVALID_ARGUMENT, "INVALID_PARAMS");
         }
         Assertions.assertFalse(executed.get());
+    }
+
+    @Test
+    void liveDuplexRouteIsDisabledByDefaultAndFixtureGatesRunBeforeExchangeOpen() {
+        RequestHandler disabledHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+        GrpcHandler disabled = new TestGrpcHandler(selected11Card(), disabledHandler, internalExecutor);
+        StreamRecorder<StreamResponse> disabledResponse = StreamRecorder.create();
+        disabled.sendLiveMessage(disabledResponse);
+        assertEquals(Status.Code.UNIMPLEMENTED,
+                ((io.grpc.StatusRuntimeException) disabledResponse.getError()).getStatus().getCode());
+        Mockito.verify(disabledHandler, Mockito.never()).onOpenLiveExchange(ArgumentMatchers.any());
+
+        InterfaceRegistration registration = new InterfaceRegistration(TransportProtocol.GRPC,
+                "grpc://fixture", null, Set.of("1.1"), true);
+        for (FixtureCase fixtureCase : List.of(
+                new FixtureCase("grpc://wrong", null, "1.1", "1.1", false),
+                new FixtureCase("grpc://fixture", "tenant", "1.1", "1.1", false),
+                new FixtureCase("grpc://fixture", null, null, "1.1", false),
+                new FixtureCase("grpc://fixture", null, "1.0", "1.1", false),
+                new FixtureCase("grpc://fixture", null, "1.1", "1.0", false),
+                new FixtureCase("grpc://fixture", null, "1.1", "1.1", true))) {
+            RequestHandler requestHandler = Mockito.mock(RequestHandler.class, Mockito.CALLS_REAL_METHODS);
+            if (fixtureCase.denyAuthorization()) {
+                Mockito.doThrow(new org.a2aproject.sdk.spec.TaskNotFoundError())
+                        .when(requestHandler).authorizeTaskAccess(ArgumentMatchers.nullable(String.class),
+                                ArgumentMatchers.any(), ArgumentMatchers.any());
+            }
+            AgentCard card = AgentCard.builder(selected11Card())
+                    .supportedInterfaces(List.of(new AgentInterface("GRPC", "grpc://fixture", null, "1.1")))
+                    .capabilities(AgentCapabilities.builder().streaming(true).build()).build();
+            GrpcHandler handler = new FixtureGrpcHandler(card, requestHandler, registration,
+                    fixtureCase.configuredEndpoint(), fixtureCase.contextFactoryVersion());
+            ServerCallStreamObserver<StreamResponse> response = Mockito.mock(ServerCallStreamObserver.class);
+            io.grpc.Context grpcContext = io.grpc.Context.current()
+                    .withValue(org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys.VERSION_HEADER_KEY,
+                            fixtureCase.ingressVersion());
+            io.grpc.Context previous = grpcContext.attach();
+            try {
+                StreamObserver<org.a2aproject.sdk.grpc.StreamRequest> input = handler.sendLiveMessage(response);
+                if ("1.1".equals(fixtureCase.ingressVersion())) {
+                    org.a2aproject.sdk.grpc.Message message = org.a2aproject.sdk.grpc.Message.newBuilder()
+                            .setMessageId("live-message")
+                            .setRole(Role.ROLE_USER)
+                            .addParts(Part.newBuilder().setText("input"))
+                            .build();
+                    org.a2aproject.sdk.grpc.StreamRequest frame = org.a2aproject.sdk.grpc.StreamRequest.newBuilder()
+                            .setSendMessage(SendMessageRequest.newBuilder().setMessage(message))
+                            .setTenant(fixtureCase.tenant() == null ? "" : fixtureCase.tenant())
+                            .build();
+                    input.onNext(frame);
+                }
+            } finally {
+                grpcContext.detach(previous);
+            }
+            Mockito.verify(requestHandler, Mockito.never()).onOpenLiveExchange(ArgumentMatchers.any());
+        }
+    }
+
+    private record FixtureCase(String configuredEndpoint, String tenant, String ingressVersion,
+            String contextFactoryVersion, boolean denyAuthorization) {
     }
 
     private static final Message GRPC_MESSAGE = Message.newBuilder()
@@ -2736,6 +2800,56 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
         @Override
         protected java.util.concurrent.Executor getExecutor() {
             return executor;
+        }
+    }
+
+    private static final class FixtureGrpcHandler extends TestGrpcHandler {
+        private final InterfaceRegistration registration;
+        private final String endpoint;
+        private final String contextFactoryVersion;
+
+        FixtureGrpcHandler(AgentCard card, RequestHandler handler, InterfaceRegistration registration,
+                String endpoint, String contextFactoryVersion) {
+            super(card, handler, Runnable::run);
+            this.registration = registration;
+            this.endpoint = endpoint;
+            this.contextFactoryVersion = contextFactoryVersion;
+        }
+
+        @Override
+        protected boolean isLiveFixtureEnabled() {
+            return true;
+        }
+
+        @Override
+        protected String getLiveFixtureEndpoint() {
+            return endpoint;
+        }
+
+        @Override
+        protected InterfaceRegistration getLiveFixtureRegistration(@org.jspecify.annotations.Nullable String tenant) {
+            return registration;
+        }
+
+        @Override
+        protected AutoCloseable admitLiveFixtureCall() {
+            return () -> { };
+        }
+
+        @Override
+        protected void executeLiveFixtureControl(AutoCloseable admission, Runnable callback, Runnable skipped) {
+            callback.run();
+        }
+
+        @Override
+        protected CallContextFactory getCallContextFactory() {
+            return new CallContextFactory() {
+                @Override
+                public <V> ServerCallContext create(StreamObserver<V> observer) {
+                    return new ServerCallContext(UnauthenticatedUser.INSTANCE,
+                            Map.of("grpc_response_observer", observer), Set.of(), contextFactoryVersion);
+                }
+            };
         }
     }
 }

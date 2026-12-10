@@ -3,9 +3,11 @@ package org.a2aproject.sdk.grpc.mapper;
 import org.a2aproject.sdk.spec.StreamError;
 import org.mapstruct.Mapper;
 import org.mapstruct.Mapping;
+import org.mapstruct.NullValueCheckStrategy;
 
 /** Maps a local uplink rejection separately from task events. */
-@Mapper(config = A2AProtoMapperConfig.class, uses = A2ACommonFieldMapper.class)
+@Mapper(config = A2AProtoMapperConfig.class, uses = A2ACommonFieldMapper.class,
+        nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
 public interface StreamErrorMapper {
 
     StreamErrorMapper INSTANCE = A2AMappers.getMapper(StreamErrorMapper.class);

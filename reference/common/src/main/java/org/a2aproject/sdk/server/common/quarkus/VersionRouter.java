@@ -13,9 +13,11 @@ import org.a2aproject.sdk.server.AgentCardResolver;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.tasks.TaskAuthorityConfiguration;
 import org.a2aproject.sdk.server.version.InterfaceRegistration;
+import org.a2aproject.sdk.server.version.InterfaceExposurePolicy;
 import org.a2aproject.sdk.server.version.InterfaceRegistrationResolver;
 import org.a2aproject.sdk.server.version.ServerVersionPolicy;
 import org.a2aproject.sdk.spec.InvalidParamsError;
+import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
 import org.jspecify.annotations.Nullable;
@@ -206,6 +208,18 @@ public final class VersionRouter {
                 && Objects.equals(registration.tenant(), AgentCardResolver.normalizeTenantForResolution(tenant))) {
             requireTaskAuthority(registration, authority);
         }
+    }
+
+    /** Applies the shared registration tuple policy to a card before it is returned or validated. */
+    public static AgentCard filterRegisteredCard(AgentCard card, TransportProtocol binding,
+            @Nullable InterfaceRegistration registration, String configuredEndpoint, @Nullable String tenant) {
+        return InterfaceExposurePolicy.filterCard(card, binding, registration, configuredEndpoint, tenant);
+    }
+
+    /** Validates the complete streaming 1.1 card tuple for fixed or dynamically routed registrations. */
+    public static void validateStreamingCard(AgentCard card, InterfaceRegistration registration,
+            String configuredEndpoint, @Nullable String tenant) {
+        InterfaceExposurePolicy.validateStreamingTuple(card, registration, configuredEndpoint, tenant);
     }
 
     private static void requireTaskAuthority(@Nullable Instance<TaskAuthorityConfiguration> authority) {

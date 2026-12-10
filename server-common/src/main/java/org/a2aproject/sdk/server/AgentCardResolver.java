@@ -1,6 +1,7 @@
 package org.a2aproject.sdk.server;
 
 import java.util.function.Supplier;
+import java.util.Objects;
 
 import org.a2aproject.sdk.server.multitenancy.AgentCardRouter;
 import org.a2aproject.sdk.server.multitenancy.TenantNotFoundException;
@@ -14,17 +15,26 @@ public final class AgentCardResolver {
     private final Supplier<@Nullable AgentCard> publicCard;
     private final Supplier<@Nullable AgentCard> extendedCard;
     private final @Nullable AgentCardRouter router;
+    private final CardExposurePolicy exposurePolicy;
 
     private AgentCardResolver(Supplier<@Nullable AgentCard> publicCard,
-            Supplier<@Nullable AgentCard> extendedCard, @Nullable AgentCardRouter router) {
+            Supplier<@Nullable AgentCard> extendedCard, @Nullable AgentCardRouter router,
+            CardExposurePolicy exposurePolicy) {
         this.publicCard = Assert.checkNotNullParam("publicCard", publicCard);
         this.extendedCard = Assert.checkNotNullParam("extendedCard", extendedCard);
         this.router = router;
+        this.exposurePolicy = exposurePolicy;
     }
 
     public static AgentCardResolver of(Supplier<@Nullable AgentCard> publicCard,
             Supplier<@Nullable AgentCard> extendedCard, @Nullable AgentCardRouter router) {
-        return new AgentCardResolver(publicCard, extendedCard, router);
+        return new AgentCardResolver(publicCard, extendedCard, router, (card, tenant) -> card);
+    }
+
+    /** Adds the configured registration view used by effective-card validation and both discovery views. */
+    public AgentCardResolver withExposurePolicy(CardExposurePolicy policy) {
+        return new AgentCardResolver(publicCard, extendedCard, router,
+                Assert.checkNotNullParam("policy", policy));
     }
 
     /** Selects public then extended cards, never using defaults for a routed nonblank tenant. */
@@ -43,7 +53,7 @@ public final class AgentCardResolver {
             if (card == null) {
                 throw new TenantNotFoundException(normalizedTenant);
             }
-            return card;
+            return exposeRequired(card, normalizedTenant);
         }
         AgentCard card = publicCard.get();
         if (card == null && router != null) {
@@ -58,7 +68,7 @@ public final class AgentCardResolver {
         if (card == null) {
             throw new IllegalStateException(AgentCardValidator.NO_AGENT_CARD_MESSAGE);
         }
-        return card;
+        return exposeRequired(card, normalizedTenant);
     }
 
     /** Selects public cards only; extended cards are never exposed through public discovery. */
@@ -69,22 +79,35 @@ public final class AgentCardResolver {
             if (card == null) {
                 throw new TenantNotFoundException(normalizedTenant);
             }
-            return card;
+            return expose(card, normalizedTenant);
         }
         AgentCard card = publicCard.get();
         if (card == null && router != null) {
             card = router.resolvePublicCard(null);
         }
-        return card;
+        return expose(card, normalizedTenant);
     }
 
     /** Selects a routed extended card for nonblank tenants and the default extended card otherwise. */
     public @Nullable AgentCard resolveExtendedDiscoveryCard(@Nullable String tenant) {
         String normalizedTenant = normalizeTenantForResolution(tenant);
         if (router != null && normalizedTenant != null) {
-            return router.resolveExtendedCard(normalizedTenant);
+            return expose(router.resolveExtendedCard(normalizedTenant), normalizedTenant);
         }
-        return extendedCard.get();
+        return expose(extendedCard.get(), normalizedTenant);
+    }
+
+    private @Nullable AgentCard expose(@Nullable AgentCard card, @Nullable String tenant) {
+        return card == null ? null : exposurePolicy.apply(card, tenant);
+    }
+
+    private AgentCard exposeRequired(AgentCard card, @Nullable String tenant) {
+        return Objects.requireNonNull(exposurePolicy.apply(card, tenant));
+    }
+
+    @FunctionalInterface
+    public interface CardExposurePolicy {
+        AgentCard apply(AgentCard card, @Nullable String tenant);
     }
 
     /** Validates a tenant and removes its optional boundary slashes; blank denotes the default tenant. */

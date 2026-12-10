@@ -5,24 +5,33 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import org.a2aproject.sdk.server.auth.UnauthenticatedUser;
 import org.a2aproject.sdk.server.multitenancy.AgentCardRouter;
 import org.a2aproject.sdk.server.multitenancy.TenantNotFoundException;
+import org.a2aproject.sdk.server.version.A2AVersionValidator;
+import org.a2aproject.sdk.server.version.InterfaceExposurePolicy;
+import org.a2aproject.sdk.server.version.InterfaceRegistration;
+import org.a2aproject.sdk.server.version.InterfaceRegistrationResolver;
 import org.a2aproject.sdk.spec.A2AError;
 import org.a2aproject.sdk.spec.AgentCapabilities;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentExtension;
+import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.ExtensionSupportRequiredError;
 import org.a2aproject.sdk.spec.InvalidParamsError;
 import org.a2aproject.sdk.spec.PushNotificationNotSupportedError;
+import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 class AgentCardRequestPolicyTest {
@@ -31,6 +40,93 @@ class AgentCardRequestPolicyTest {
     void operationRequiresFailureForAnUnsatisfiedCapability() {
         assertThrows(IllegalArgumentException.class,
                 () -> new AgentCardOperation(card -> false, null));
+    }
+
+    @Test
+    void effectiveAndBothDiscoveryViewsUseTheSameRegisteredTupleFilter() {
+        AgentCard publicCard = exposureCard("public");
+        AgentCard extendedCard = exposureCard("extended");
+        InterfaceRegistration registration = new InterfaceRegistration(TransportProtocol.GRPC,
+                "grpc://public", "acme", Set.of("1.0"), false);
+        InterfaceRegistrationResolver registrations = (binding, tenant) -> binding == TransportProtocol.GRPC
+                && "acme".equals(AgentCardResolver.normalizeTenantForResolution(tenant)) ? registration : null;
+        AgentCardRouter router = new AgentCardRouter() {
+            @Override
+            public AgentCard resolvePublicCard(@Nullable String tenant) {
+                return publicCard;
+            }
+
+            @Override
+            public AgentCard resolveExtendedCard(@Nullable String tenant) {
+                return extendedCard;
+            }
+        };
+        AgentCardResolver resolver = AgentCardResolver.of(() -> null, () -> null, router)
+                .withExposurePolicy((card, tenant) -> {
+                    InterfaceRegistration selected = registrations.resolve(TransportProtocol.GRPC, tenant);
+                    return InterfaceExposurePolicy.filterCard(card, TransportProtocol.GRPC, selected,
+                            selected == null ? "" : selected.endpoint(), tenant);
+                });
+
+        List<AgentInterface> expected = List.of(
+                new AgentInterface("GRPC", "grpc://public", "acme", "1.0"),
+                new AgentInterface("JSONRPC", "https://legacy", "acme", "1.0"));
+        assertEquals(expected, resolver.resolveEffectiveCard("/acme/").supportedInterfaces());
+        assertEquals(expected, Objects.requireNonNull(resolver.resolvePublicDiscoveryCard("/acme/")).supportedInterfaces());
+        assertEquals(expected, Objects.requireNonNull(resolver.resolveExtendedDiscoveryCard("/acme/")).supportedInterfaces());
+    }
+
+    @Test
+    void privateFixtureTupleIsHiddenFromEffectiveAndBothDiscoveryViews() {
+        AgentCard publicCard = exposureCard("public-private-fixture");
+        AgentCard extendedCard = exposureCard("extended-private-fixture");
+        InterfaceRegistration fixture = new InterfaceRegistration(TransportProtocol.GRPC,
+                "grpc://fixture", "acme", Set.of("1.1"), true, true);
+        AgentCardResolver resolver = AgentCardResolver.of(() -> null, () -> null, new AgentCardRouter() {
+            @Override
+            public AgentCard resolvePublicCard(@Nullable String tenant) {
+                return publicCard;
+            }
+
+            @Override
+            public AgentCard resolveExtendedCard(@Nullable String tenant) {
+                return extendedCard;
+            }
+        }).withExposurePolicy((card, tenant) -> InterfaceExposurePolicy.filterCard(card,
+                TransportProtocol.GRPC, fixture, fixture.endpoint(), tenant));
+
+        AgentInterface privateTuple = new AgentInterface("GRPC", "grpc://fixture", "acme", "1.1");
+        assertTrue(publicCard.supportedInterfaces().contains(privateTuple));
+        List<AgentInterface> expected = List.of(new AgentInterface("JSONRPC", "https://legacy", "acme", "1.0"));
+        assertEquals(expected, resolver.resolveEffectiveCard("acme").supportedInterfaces());
+        assertEquals(expected, Objects.requireNonNull(resolver.resolvePublicDiscoveryCard("acme")).supportedInterfaces());
+        assertEquals(expected, Objects.requireNonNull(resolver.resolveExtendedDiscoveryCard("acme")).supportedInterfaces());
+    }
+
+    @Test
+    void nonStreaming11RemainsDiscoverableWhileStreaming11IsRejected() {
+        InterfaceRegistration registration = new InterfaceRegistration(TransportProtocol.GRPC,
+                "grpc://public", null, Set.of("1.1"), true);
+        AgentCard nonStreaming = AgentCard.builder(exposureCard("non-streaming"))
+                .capabilities(AgentCapabilities.builder().streaming(false).build())
+                .supportedInterfaces(List.of(new AgentInterface("GRPC", "grpc://public", null, "1.1")))
+                .build();
+        assertEquals(List.of(new AgentInterface("GRPC", "grpc://public", null, "1.1")),
+                InterfaceExposurePolicy.filterCard(nonStreaming, TransportProtocol.GRPC, registration,
+                        "grpc://public", null).supportedInterfaces());
+
+        AgentCard streaming = AgentCard.builder(nonStreaming)
+                .capabilities(AgentCapabilities.builder().streaming(true).build()).build();
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> InterfaceExposurePolicy.filterCard(streaming, TransportProtocol.GRPC, registration,
+                        "grpc://public", null));
+        assertEquals(true, failure.getMessage().contains("Streaming 1.1 is not enabled for discoverable tuple"));
+
+        ServerCallContext directCall = context("1.1", Set.of());
+        directCall.attachInterfaceRegistration(registration);
+        VersionNotSupportedError bypassFailure = assertThrows(VersionNotSupportedError.class,
+                () -> A2AVersionValidator.validateProtocolVersion(streaming, directCall));
+        assertEquals(true, bypassFailure.getMessage().contains("Streaming 1.1 is not enabled"));
     }
 
     @Test
@@ -189,6 +285,15 @@ class AgentCardRequestPolicyTest {
     private static AgentCard cardWithRequiredExtension() {
         return AgentCardResolverTest.card("required-extension", AgentCapabilities.builder().extensions(List.of(
                 new AgentExtension(null, null, true, "urn:test:required"))).build());
+    }
+
+    private static AgentCard exposureCard(String name) {
+        return AgentCard.builder(AgentCardResolverTest.card(name, AgentCapabilities.builder().streaming(true).build()))
+                .supportedInterfaces(List.of(
+                        new AgentInterface("GRPC", "grpc://public", "acme", "1.0"),
+                        new AgentInterface("GRPC", "grpc://fixture", "acme", "1.1"),
+                        new AgentInterface("JSONRPC", "https://legacy", "acme", "1.0")))
+                .build();
     }
 
     private static ServerCallContext context(String version, Set<String> extensions) {
