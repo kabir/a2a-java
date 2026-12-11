@@ -16,6 +16,7 @@
         <class>org.a2aproject.sdk.extras.taskstore.database.jpa.JpaWriterEpoch</class>
         <class>org.a2aproject.sdk.extras.taskstore.database.jpa.JpaWebhookDispatchLane</class>
         <class>org.a2aproject.sdk.extras.taskstore.database.jpa.JpaWebhookDispatchLoss</class>
+        <class>org.a2aproject.sdk.extras.taskstore.database.jpa.JpaTaskExecutionOwner</class>
         <class>org.a2aproject.sdk.extras.pushnotificationconfigstore.database.jpa.JpaPushNotificationConfig</class>
         
         <!-- Exclude unlisted classes to avoid scanning issues in tests -->
@@ -47,5 +48,5 @@
             <property name="hibernate.cache.use_query_cache" value="false"/>
         </properties>
     </persistence-unit>
-    
+
 </persistence>

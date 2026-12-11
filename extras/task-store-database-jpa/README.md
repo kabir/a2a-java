@@ -68,6 +68,7 @@ Create or update your `persistence.xml`:
         <class>org.a2aproject.sdk.extras.taskstore.database.jpa.JpaWriterEpoch</class>
         <class>org.a2aproject.sdk.extras.taskstore.database.jpa.JpaWebhookDispatchLane</class>
         <class>org.a2aproject.sdk.extras.taskstore.database.jpa.JpaWebhookDispatchLoss</class>
+        <class>org.a2aproject.sdk.extras.taskstore.database.jpa.JpaTaskExecutionOwner</class>
         <exclude-unlisted-classes>true</exclude-unlisted-classes>
         
         <properties>
@@ -81,7 +82,7 @@ Create or update your `persistence.xml`:
 
 ### 3. Schema and production migrations
 
-The application controls schema creation. Register `JpaTask`, `JpaTaskOwner`, `JpaTaskRevisionCounter`, `JpaWriterEpoch`, `JpaWebhookDispatchLane` and `JpaWebhookDispatchLoss` in the same `a2a-java` JTA persistence unit, including when unlisted classes are excluded. The Quarkus package setting above discovers them. Development schema generation creates the ownership entity even without selecting an authorization provider. Production upgrades require an application-managed migration before using the updated store, whose deletion path also cleans up ownership.
+The application controls schema creation. Register `JpaTask`, `JpaTaskOwner`, `JpaTaskRevisionCounter`, `JpaWriterEpoch`, `JpaWebhookDispatchLane`, `JpaWebhookDispatchLoss` and `JpaTaskExecutionOwner` in the same `a2a-java` JTA persistence unit, including when unlisted classes are excluded. The Quarkus package setting above discovers them. Development schema generation creates the authorization and execution-owner entities independently. Production upgrades require application-managed additive migrations before enabling their respective features. Execution-owner rows are durable exclusion anchors and must not be deleted when a Task is deleted.
 
 The task schema includes all of these columns. Use the database dialect's timestamp representation for Java `Instant`:
 
@@ -133,6 +134,15 @@ The same DDL is available in `META-INF/a2a-webhook-dispatch-schema.sql` for an a
 The lane table stores only an ordered cursor, epoch and active claim; the loss table stores retired generation ranges,
 not notification payloads. Create the lane row in the task creation transaction and initialize migrated rows through
 `JpaTaskMigration.migrateAll()` before serving traffic.
+
+The PostgreSQL execution-owner migration is additive and is available in
+`META-INF/a2a-task-execution-owner-schema.sql`. Apply it before enabling the live execution-owner cohort. Its idle rows
+are per-task anchors, including for IDs with no Task row; keep them across Task deletion and recreation so the owner
+epoch cannot be reused. The table has no Task foreign key. A released claim clears its owner fields and retains its
+epoch. The persisted `started` flag defaults to false. The indexed expiration scan is candidate discovery only; a
+caller must recheck and fence the exact candidate under its anchor lock. Never clear or truncate these rows while any
+execution worker can still hold a claim. This first persistence slice provides claim transactions but leaves JPA live
+admission disabled until guarded Task writes and managed lifecycle integration are installed.
 
 `store_revision` is the storage revision of the row and is independent of the protocol generation inside `task_data`.
 Each task takes a never-used revision block from `a2a_task_revision_counter` when it is created, so deleting and recreating a
