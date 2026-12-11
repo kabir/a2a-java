@@ -28,6 +28,7 @@ public class EventStreamObserver implements ClientResponseObserver<Object, Strea
     private final AtomicReference<ClientCallStreamObserver<Object>> responseStream = new AtomicReference<>();
     private final AtomicBoolean cancellationRequested;
     private final AtomicBoolean terminal = new AtomicBoolean();
+    private final @Nullable Consumer<TransportFrame> beforePublish;
 
     /** Retains the historic 1.0 observer contract. */
     public EventStreamObserver(Consumer<StreamingEventKind> eventHandler,
@@ -37,6 +38,7 @@ public class EventStreamObserver implements ClientResponseObserver<Object, Strea
         this.protocolVersion = "1.0";
         this.observation = null;
         this.cancellationRequested = new AtomicBoolean();
+        this.beforePublish = null;
     }
 
     /** Creates a version-aware observer that publishes bounded raw frames. */
@@ -47,11 +49,17 @@ public class EventStreamObserver implements ClientResponseObserver<Object, Strea
     /** Shares cancellation intent with the transport while the observer is being installed. */
     EventStreamObserver(String protocolVersion, TransportObservation observation,
             AtomicBoolean cancellationRequested) {
+        this(protocolVersion, observation, cancellationRequested, null);
+    }
+
+    EventStreamObserver(String protocolVersion, TransportObservation observation,
+            AtomicBoolean cancellationRequested, @Nullable Consumer<TransportFrame> beforePublish) {
         this.eventHandler = null;
         this.errorHandler = null;
         this.protocolVersion = protocolVersion;
         this.observation = observation;
         this.cancellationRequested = cancellationRequested;
+        this.beforePublish = beforePublish;
     }
 
     @Override
@@ -89,15 +97,21 @@ public class EventStreamObserver implements ClientResponseObserver<Object, Strea
         boolean accepted;
         if (decoded instanceof StreamDecodeResult.Known known) {
             DecodeNotes notes = known.notes();
-            accepted = observation.publish(new TransportFrame(known.event(), notes.unknownSkipped(),
-                    notes.skippedTimelineGenerations(), null, response.getSerializedSize()));
+            TransportFrame frame = new TransportFrame(known.event(), notes.unknownSkipped(),
+                    notes.skippedTimelineGenerations(), null, response.getSerializedSize());
+            beforePublish(frame);
+            accepted = observation.publish(frame);
         } else if (decoded instanceof StreamDecodeResult.Ignored ignored) {
             DecodeNotes notes = ignored.notes();
-            accepted = observation.publish(new TransportFrame(null, true, notes.skippedTimelineGenerations(),
-                    null, response.getSerializedSize()));
+            TransportFrame frame = new TransportFrame(null, true, notes.skippedTimelineGenerations(),
+                    null, response.getSerializedSize());
+            beforePublish(frame);
+            accepted = observation.publish(frame);
         } else if (decoded instanceof StreamDecodeResult.LocalRejection rejection) {
-            accepted = observation.publish(new TransportFrame(null, false, java.util.List.of(), rejection.error(),
-                    response.getSerializedSize()));
+            TransportFrame frame = new TransportFrame(null, false, java.util.List.of(), rejection.error(),
+                    response.getSerializedSize());
+            beforePublish(frame);
+            accepted = observation.publish(frame);
         } else {
             Throwable cause = ((StreamDecodeResult.Malformed) decoded).cause();
             if (terminal.compareAndSet(false, true)) {
@@ -111,6 +125,12 @@ public class EventStreamObserver implements ClientResponseObserver<Object, Strea
             if (current != null) {
                 current.request(1);
             }
+        }
+    }
+
+    private void beforePublish(TransportFrame frame) {
+        if (beforePublish != null) {
+            beforePublish.accept(frame);
         }
     }
 

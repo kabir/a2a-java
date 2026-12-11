@@ -158,6 +158,10 @@ final class OwnedGrpcChannel extends Channel implements AutoCloseable {
         return owned;
     }
 
+    Map<String, String> authenticationHeaders() {
+        return options.authenticationHeaders();
+    }
+
     private static String authorityFor(String endpoint) {
         try {
             URI uri = URI.create(endpoint.contains("://") ? endpoint : "https://" + endpoint);

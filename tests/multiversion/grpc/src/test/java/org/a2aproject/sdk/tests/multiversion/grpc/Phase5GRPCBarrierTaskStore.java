@@ -10,6 +10,7 @@ import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.context.RequestScoped;
 import jakarta.enterprise.inject.Alternative;
+import jakarta.enterprise.inject.Any;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
@@ -17,6 +18,9 @@ import io.quarkus.arc.Arc;
 import io.quarkus.arc.InjectableContext;
 import io.quarkus.arc.InjectableContext.ContextState;
 import io.quarkus.security.identity.SecurityIdentity;
+import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
+import org.a2aproject.sdk.server.config.A2AConfigProvider;
+import org.a2aproject.sdk.server.tasks.InMemoryWebhookDispatchGate;
 import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
 import org.a2aproject.sdk.server.tasks.TaskSnapshot;
 import org.jspecify.annotations.Nullable;
@@ -26,6 +30,12 @@ import org.jspecify.annotations.Nullable;
 @Priority(1)
 @ApplicationScoped
 public class Phase5GRPCBarrierTaskStore extends InMemoryTaskStore {
+
+    @Inject
+    public Phase5GRPCBarrierTaskStore(@Any Instance<TaskAuthorizationProvider> authorizationProviderInstance,
+            InMemoryWebhookDispatchGate webhookDispatchGate, A2AConfigProvider configProvider) {
+        super(authorizationProviderInstance, webhookDispatchGate, configProvider);
+    }
 
     @Inject
     Instance<Phase5GRPCPollRequestContext> requestContext;

@@ -19,6 +19,13 @@ public class GrpcTransportConfigBuilder extends ClientTransportConfigBuilder<Grp
 
     private @Nullable Function<String, Channel> channelFactory;
     private @Nullable GrpcManagedChannelOptions managedOptions;
+    private boolean liveFixtureEnabled;
+
+    /** Opts this transport into the private process-local gRPC 1.1 live fixture. */
+    public GrpcTransportConfigBuilder enableLiveFixture() {
+        liveFixtureEnabled = true;
+        return this;
+    }
 
     /** Selects SDK-owned channels with immutable settings and bounded transport-owned shutdown. */
     public GrpcTransportConfigBuilder managedChannel(GrpcManagedChannelOptions options) {
@@ -62,6 +69,7 @@ public class GrpcTransportConfigBuilder extends ClientTransportConfigBuilder<Grp
             }
             GrpcTransportConfig config = new GrpcTransportConfig(OwnedGrpcChannel.factory(managedOptions));
             config.setInterceptors(interceptors);
+            config.setLiveFixtureEnabled(liveFixtureEnabled);
             return config;
         }
         if (channelFactory == null) {
@@ -69,6 +77,7 @@ public class GrpcTransportConfigBuilder extends ClientTransportConfigBuilder<Grp
         }
         GrpcTransportConfig config = new GrpcTransportConfig(channelFactory);
         config.setInterceptors(interceptors);
+        config.setLiveFixtureEnabled(liveFixtureEnabled);
         return config;
     }
 }

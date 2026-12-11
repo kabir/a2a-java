@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -37,12 +38,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.a2aproject.sdk.client.transport.spi.ClientFeature;
 import org.a2aproject.sdk.client.transport.spi.ClientProtocolVersion;
+import org.a2aproject.sdk.client.transport.spi.LiveOpenParams;
 import org.a2aproject.sdk.client.transport.spi.SpiCallOptions;
 import org.a2aproject.sdk.client.transport.spi.TaskDecodeEvidence;
 import org.a2aproject.sdk.client.transport.spi.TransportCall;
 import org.a2aproject.sdk.client.transport.spi.TransportEnd;
 import org.a2aproject.sdk.client.transport.spi.TransportFrame;
 import org.a2aproject.sdk.client.transport.spi.TransportObservation;
+import org.a2aproject.sdk.client.transport.spi.TransportLiveSession;
 import org.a2aproject.sdk.client.transport.spi.TransportResult;
 import org.a2aproject.sdk.client.transport.spi.VersionedClientTransport;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
@@ -74,6 +77,7 @@ import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.MessageSendParams;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
+import org.a2aproject.sdk.spec.StreamRequest;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskIdParams;
@@ -93,6 +97,8 @@ public class GrpcTransport implements VersionedClientTransport {
     private final AgentCard agentCard;
     private final String agentTenant;
     private final Set<TransportObservation> activeObservations = ConcurrentHashMap.newKeySet();
+    private final Set<GrpcLiveSession> activeLiveSessions = ConcurrentHashMap.newKeySet();
+    private final boolean liveFixtureEnabled;
 
     /** Creates a transport using protocol 1.1. Use the version overload to select 1.0. */
     public GrpcTransport(Channel channel, AgentCard agentCard) {
@@ -115,7 +121,12 @@ public class GrpcTransport implements VersionedClientTransport {
     /** Creates a transport using the supplied descriptor without selecting another card interface. */
     public static GrpcTransport forInterface(Channel channel, AgentCard agentCard, AgentInterface agentInterface,
             @Nullable List<ClientCallInterceptor> interceptors) {
-        return new GrpcTransport(channel, agentInterface, agentCard, interceptors);
+        return forInterface(channel, agentCard, agentInterface, interceptors, false);
+    }
+
+    static GrpcTransport forInterface(Channel channel, AgentCard agentCard, AgentInterface agentInterface,
+            @Nullable List<ClientCallInterceptor> interceptors, boolean liveFixtureEnabled) {
+        return new GrpcTransport(channel, agentInterface, agentCard, interceptors, liveFixtureEnabled);
     }
 
     /** Creates a dedicated SDK-owned channel using protocol 1.1. */
@@ -134,6 +145,11 @@ public class GrpcTransport implements VersionedClientTransport {
 
     private GrpcTransport(Channel channel, AgentInterface agentInterface, AgentCard agentCard,
             @Nullable List<ClientCallInterceptor> interceptors) {
+        this(channel, agentInterface, agentCard, interceptors, false);
+    }
+
+    private GrpcTransport(Channel channel, AgentInterface agentInterface, AgentCard agentCard,
+            @Nullable List<ClientCallInterceptor> interceptors, boolean liveFixtureEnabled) {
         this.protocolVersion = ClientProtocolVersion.validate(agentInterface.protocolVersion());
         checkNotNullParam("channel", channel);
         checkNotNullParam("agentCard", agentCard);
@@ -143,6 +159,7 @@ public class GrpcTransport implements VersionedClientTransport {
         this.blockingStub = A2AServiceGrpc.newBlockingV2Stub(ownedChannel).withOption(OwnedGrpcChannel.VERSION_OPTION, protocolVersion);
         this.agentCard = agentCard;
         this.interceptors = interceptors;
+        this.liveFixtureEnabled = liveFixtureEnabled && "1.1".equals(protocolVersion);
         Utils.validateTenant(agentInterface.tenant());
         this.agentTenant = normalizeTenant(agentInterface.tenant());
     }
@@ -170,8 +187,11 @@ public class GrpcTransport implements VersionedClientTransport {
     @Override
     public Set<ClientFeature> capabilities() {
         if ("1.1".equals(protocolVersion)) {
-            return Set.of(ClientFeature.ORDINARY, ClientFeature.GUARDED_INPUT, ClientFeature.ARTIFACT_INPUT,
-                    ClientFeature.UNKNOWN_VARIANT_SKIP);
+            return liveFixtureEnabled
+                    ? Set.of(ClientFeature.ORDINARY, ClientFeature.GUARDED_INPUT, ClientFeature.ARTIFACT_INPUT,
+                            ClientFeature.UNKNOWN_VARIANT_SKIP, ClientFeature.LIVE)
+                    : Set.of(ClientFeature.ORDINARY, ClientFeature.GUARDED_INPUT, ClientFeature.ARTIFACT_INPUT,
+                            ClientFeature.UNKNOWN_VARIANT_SKIP);
         }
         return Set.of(ClientFeature.ORDINARY);
     }
@@ -184,6 +204,79 @@ public class GrpcTransport implements VersionedClientTransport {
      */
     private String resolveTenant(@Nullable String requestTenant) {
         return (requestTenant == null || requestTenant.isBlank()) ? agentTenant : requestTenant;
+    }
+
+    @Override
+    public TransportLiveSession openLive(LiveOpenParams params, SpiCallOptions options,
+            @Nullable ClientCallContext context) {
+        checkNotNullParam("params", params);
+        checkNotNullParam("options", options);
+        if (!liveFixtureEnabled || !"1.1".equals(protocolVersion)) {
+            throw new UnsupportedOperationException("gRPC live sessions require the opt-in 1.1 fixture mode");
+        }
+        if (params.input() != null && (params.input().message() == null
+                || !params.input().artifactUpdates().isEmpty())) {
+            throw new A2AClientException("The gRPC live fixture supports message-only openers");
+        }
+        String tenant = params.input() != null ? resolveTenant(params.input().tenant())
+                : resolveTenant(Objects.requireNonNull(params.subscription()).tenant());
+        StreamRequest request = params.input() != null
+                ? new StreamRequest(tenant, new StreamRequest.Send(withTenant(params.input(), tenant)))
+                : new StreamRequest(tenant, new StreamRequest.Subscribe(
+                        new ObserveTaskParams(Objects.requireNonNull(params.subscription()).id(),
+                                params.subscription().lastSeenGeneration(), tenant)));
+        org.a2aproject.sdk.grpc.StreamRequest encoded = ToProto.streamRequest(request);
+        PayloadAndHeaders payloadAndHeaders = applyInterceptors("SendLiveMessage", encoded, agentCard, context);
+        org.a2aproject.sdk.grpc.StreamRequest effective = interceptedPayload(payloadAndHeaders, encoded);
+        // Decode the interceptor result before opening the call so malformed known payloads fail locally.
+        StreamRequest decoded = FromProto.streamRequest(effective);
+        if (!effective.getTenant().equals(tenant)
+                || (params.input() != null && (!effective.hasSendMessage() || effective.hasSubscribe()))
+                || (params.subscription() != null && (!effective.hasSubscribe() || effective.hasSendMessage()))
+                || !tenant.equals(normalizeTenant(decoded.tenant()))
+                || (decoded.payload() instanceof StreamRequest.Send send
+                        && (!tenant.equals(normalizeTenant(send.sendMessage().tenant()))
+                                || send.sendMessage().message() == null
+                                || !send.sendMessage().artifactUpdates().isEmpty()))
+                || (decoded.payload() instanceof StreamRequest.Subscribe subscribe
+                        && !tenant.equals(normalizeTenant(subscribe.subscribe().tenant())))
+                || (params.input() != null && !sameLiveMessageIdentity(encoded, effective))
+                || (params.subscription() != null && !sameSubscriptionIdentity(encoded, effective))) {
+            throw new A2AClientException("gRPC live opener interceptor produced an incompatible payload");
+        }
+        Map<String, String> headers = ClientProtocolVersion.normalizeHeaders(payloadAndHeaders.getHeaders(),
+                protocolVersion);
+        GrpcLiveSession session = new GrpcLiveSession(asyncStub, effective, options, tenant, headers,
+                ownedChannel.authenticationHeaders(), activeObservations, activeLiveSessions);
+        activeLiveSessions.add(session);
+        session.start();
+        return session;
+    }
+
+    private static SendInputParams withTenant(SendInputParams params, String tenant) {
+        return new SendInputParams(params.message(), params.artifactUpdates(), params.configuration(), params.metadata(),
+                tenant);
+    }
+
+    private static boolean sameLiveMessageIdentity(org.a2aproject.sdk.grpc.StreamRequest expected,
+            org.a2aproject.sdk.grpc.StreamRequest actual) {
+        if (!expected.hasSendMessage() || !actual.hasSendMessage()
+                || !expected.getSendMessage().hasMessage() || !actual.getSendMessage().hasMessage()) {
+            return false;
+        }
+        org.a2aproject.sdk.grpc.Message expectedMessage = expected.getSendMessage().getMessage();
+        org.a2aproject.sdk.grpc.Message actualMessage = actual.getSendMessage().getMessage();
+        return expectedMessage.getMessageId().equals(actualMessage.getMessageId())
+                && expectedMessage.getTaskId().equals(actualMessage.getTaskId())
+                && expectedMessage.getContextId().equals(actualMessage.getContextId());
+    }
+
+    private static boolean sameSubscriptionIdentity(org.a2aproject.sdk.grpc.StreamRequest expected,
+            org.a2aproject.sdk.grpc.StreamRequest actual) {
+        return expected.hasSubscribe() && actual.hasSubscribe()
+                && expected.getSubscribe().getId().equals(actual.getSubscribe().getId())
+                && expected.getSubscribe().hasLastSeenGeneration() == actual.getSubscribe().hasLastSeenGeneration()
+                && expected.getSubscribe().getLastSeenGeneration() == actual.getSubscribe().getLastSeenGeneration();
     }
 
     @Override
@@ -809,10 +902,41 @@ public class GrpcTransport implements VersionedClientTransport {
 
     @Override
     public void close() {
-        for (TransportObservation observation : activeObservations) {
-            observation.cancel();
+        @Nullable RuntimeException closeFailure = null;
+        for (GrpcLiveSession session : activeLiveSessions) {
+            try {
+                session.close();
+            } catch (RuntimeException failure) {
+                if (closeFailure == null) {
+                    closeFailure = failure;
+                } else if (closeFailure != failure) {
+                    closeFailure.addSuppressed(failure);
+                }
+            }
         }
-        ownedChannel.close();
+        for (TransportObservation observation : activeObservations) {
+            try {
+                observation.cancel();
+            } catch (RuntimeException failure) {
+                if (closeFailure == null) {
+                    closeFailure = failure;
+                } else if (closeFailure != failure) {
+                    closeFailure.addSuppressed(failure);
+                }
+            }
+        }
+        try {
+            ownedChannel.close();
+        } catch (RuntimeException failure) {
+            if (closeFailure == null) {
+                closeFailure = failure;
+            } else if (closeFailure != failure) {
+                closeFailure.addSuppressed(failure);
+            }
+        }
+        if (closeFailure != null) {
+            throw closeFailure;
+        }
     }
 
     private org.a2aproject.sdk.grpc.SendMessageRequest createGrpcSendMessageRequest(MessageSendParams messageSendParams, @Nullable ClientCallContext context) {

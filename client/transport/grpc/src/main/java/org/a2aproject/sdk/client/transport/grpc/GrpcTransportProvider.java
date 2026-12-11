@@ -23,7 +23,8 @@ public class GrpcTransportProvider implements ClientTransportProvider<GrpcTransp
     @Override
     public Map<String, Set<ClientFeature>> capabilities() {
         return Map.of("1.0", Set.of(ClientFeature.ORDINARY), "1.1", Set.of(ClientFeature.ORDINARY,
-                ClientFeature.GUARDED_INPUT, ClientFeature.ARTIFACT_INPUT, ClientFeature.UNKNOWN_VARIANT_SKIP));
+                ClientFeature.GUARDED_INPUT, ClientFeature.ARTIFACT_INPUT, ClientFeature.UNKNOWN_VARIANT_SKIP,
+                ClientFeature.LIVE));
     }
 
     @Override
@@ -41,7 +42,8 @@ public class GrpcTransportProvider implements ClientTransportProvider<GrpcTransp
             throw new A2AClientException("Missing required GrpcTransportConfig");
         }
         try {
-            return GrpcTransport.forInterface(channel, agentCard, agentInterface, grpcTransportConfig.getInterceptors());
+            return GrpcTransport.forInterface(channel, agentCard, agentInterface, grpcTransportConfig.getInterceptors(),
+                    grpcTransportConfig.isLiveFixtureEnabled());
         } catch (RuntimeException | Error failure) {
             // The captured SDK factory always returns a fresh handle, never another transport's owner.
             try {

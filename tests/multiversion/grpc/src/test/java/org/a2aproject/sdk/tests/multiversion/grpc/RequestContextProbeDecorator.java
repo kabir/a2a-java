@@ -14,6 +14,10 @@ import jakarta.inject.Inject;
 import io.quarkus.arc.Arc;
 import io.quarkus.security.identity.SecurityIdentity;
 import org.a2aproject.sdk.server.ServerCallContext;
+import org.a2aproject.sdk.server.requesthandlers.LiveAcceptanceResult;
+import org.a2aproject.sdk.server.requesthandlers.LiveOpenParams;
+import org.a2aproject.sdk.server.requesthandlers.LiveOpenResult;
+import org.a2aproject.sdk.server.requesthandlers.LiveRequestExchange;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
 import org.a2aproject.sdk.spec.A2AError;
 import org.a2aproject.sdk.spec.EventKind;
@@ -22,6 +26,7 @@ import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskQueryParams;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Test probe: records whether the CDI request context is active when {@code onGetTask} runs, and again, with the
@@ -43,6 +48,51 @@ public abstract class RequestContextProbeDecorator implements RequestHandler {
     @Delegate
     @Any
     RequestHandler delegate;
+
+    @Override
+    public LiveRequestExchange onOpenLiveExchange(ServerCallContext context) throws A2AError {
+        LiveRequestExchange exchange = delegate.onOpenLiveExchange(context);
+        return new LiveRequestExchange() {
+            private volatile @Nullable LiveOpenParams lastOpener;
+
+            @Override
+            public LiveOpenResult open(LiveOpenParams opener) throws A2AError {
+                lastOpener = opener;
+                LiveOpenResult result = exchange.open(opener);
+                if (exchange.isBound()) {
+                    Phase5GrpcLiveWireProbe.attached(opener, result.taskId());
+                }
+                return result;
+            }
+
+            @Override
+            public LiveAcceptanceResult submitInput(SendInputParams input) throws A2AError {
+                return exchange.submitInput(input);
+            }
+
+            @Override
+            public Flow.Publisher<StreamingEventKind> observation() {
+                return exchange.observation();
+            }
+
+            @Override
+            public boolean isBound() {
+                return exchange.isBound();
+            }
+
+            @Override
+            public void close() {
+                try {
+                    exchange.close();
+                } finally {
+                    LiveOpenParams opener = lastOpener;
+                    if (opener != null) {
+                        Phase5GrpcLiveWireProbe.exchangeReleased(opener);
+                    }
+                }
+            }
+        };
+    }
 
     @Override
     public Task onGetTask(TaskQueryParams params, ServerCallContext context) throws A2AError {

@@ -68,6 +68,8 @@ public class AgentExecutorProducer {
     public static final AtomicReference<String> PHASE5_LIVE_CONTEXT_VALUE = new AtomicReference<>();
     public static final java.util.concurrent.atomic.AtomicBoolean PHASE5_LIVE_READY =
             new java.util.concurrent.atomic.AtomicBoolean();
+    /** Message references actually consumed by the held-open live executor, in delivery order. */
+    public static final CopyOnWriteArrayList<String> PHASE5_LIVE_INPUT_IDS = new CopyOnWriteArrayList<>();
 
     /**
      * Installed by a test that drives {@code phase3:metadata-proposal}. The agent first emits a WORKING status that
@@ -227,7 +229,10 @@ public class AgentExecutorProducer {
                 while (next.isPresent()) {
                     var message = next.orElseThrow().input().message();
                     if (message != null) {
-                        agentEmitter.sendMessage("live-input-accepted:" + message.messageId());
+                        PHASE5_LIVE_INPUT_IDS.add(message.messageId());
+                        if (!Phase5LiveScenarios.quietReplies) {
+                            agentEmitter.sendMessage("live-input-accepted:" + message.messageId());
+                        }
                     }
                     next = session.read().toCompletableFuture().join();
                 }

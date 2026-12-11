@@ -2534,3 +2534,108 @@ scope check are recorded in `/tmp/p5-t09-acceptance-artifacts.txt`. This
 documentation-only follow-up used the standing Luna medium/normal setting;
 runtime model telemetry is unavailable. Astra was prohibited. No tests were
 rerun for these documentation changes, and no commit was made.
+
+### P5-T07 gRPC public live client implementation — diagnosis checkpoint
+
+P5-T07 is implemented on `support/a2a-1.1.0` at
+`0017279b1957f5b88a1e87b0c45971707666b19d`, but it is not accepted. The exact
+client selector passed 54/54. The required multiversion gRPC `verify` selector
+ran with failure-ignore disabled and failed: the existing Phase 3 Quarkus
+profile rejects discoverable streaming 1.1 at `localhost:8081`, while the new
+P5 integration observes an in-memory task store with live-cohort claims
+disabled even though the profile config provider reads the setting as enabled.
+The focused T06 reference gRPC fixture integration passed 1/1.
+
+After repeated integration diagnosis attempts, stop for fresh Sol
+medium/normal diagnosis and independent review. Do not start T07a, T07b or T09.
+The design handoff was preserved; implementation evidence, failed approaches,
+exact selectors and report paths are in the [P5-T07 implementation checkpoint](phase-5/handoffs/P5-T07-implementation.md).
+
+### P5-T07 gRPC integration diagnosis — correction handoff
+
+The complete patch and live candidate matched tree
+`aea3d6d42f447d7aaa2a6a997ea837f52dd97cc7` before these diagnosis records.
+The multiversion priority alternative `Phase5GRPCBarrierTaskStore` takes the
+base no-arg constructor, so the handler selects a registry with task claim
+reservation disabled. The isolated T07 test reproduced the false authority
+flag and the T06 reference socket fixture passed. The pinned base reproduced
+the Phase 3 exposure rejection and aborted all 10 Phase 4 cursor cases.
+
+The [diagnosis and correction handoff](phase-5/handoffs/P5-T07-diagnosis.md)
+records the bounded commands, model role, report paths and Luna's correction
+and wire evidence requirements. The candidate is uncommitted. Genuine duplex
+evidence and independent acceptance remain pending.
+
+### P5-T07 gRPC integration correction — implementation evidence
+
+The correction assignment used the requested Luna medium/normal implementation
+role; runtime model metadata was unavailable. Astra was prohibited and no
+workers were used. The selected `Phase5GRPCBarrierTaskStore` now has the
+explicit three-dependency `@Inject` constructor, forwarding to the configured
+`InMemoryTaskStore` constructor. The live-cohort opt-in remains confined to
+`Phase5GrpcLiveTestProfile`; a separate non-live profile verifies the selected
+barrier store is default-off. The request-context decorator still forwards
+`onOpenLiveExchange` and wraps the exchange for attach/release observation.
+
+The genuine duplex test now uses server-side attach, frame, half-close and
+release barriers. It observes retained-cursor readiness with `NO_BASELINE`,
+lets queued input expire as `NOT_SENT`, and proves zero post-opener frames and
+executor deliveries through server-observed half-close. A cursorless reattach
+gets the Task baseline; its distinct message ID yields one wire frame, one
+executor delivery, one authoritative message update and `COMMITTED` with
+`EXACT_MESSAGE_UPDATE`. A second probe case sends early headers, rejects the
+Subscribe opener and verifies the pending input is `NOT_SENT` with an
+opener-only trace and failed observation. The scripted transport now fails
+observation for a definitive unbound Subscribe rejection after publishing the
+decoded error. A narrow `@PermitAll` on the internal deferred fixture-control
+hook permits the already authenticated stream callback to resume without a
+request context; the public RPC handlers remain authenticated.
+
+The isolated live test passed 2/2 with `verify`; the default-off profile check
+passed 1/1; the exact client selector passed 55/55; and the focused T06 socket
+fixture passed 1/1. The required combined multiversion selector exited 1 with
+the confirmed Phase 3 startup error (`Streaming 1.1 is not enabled for
+discoverable tuple (GRPC, localhost:8081, null, 1.1)`) and 10 Phase 4 skips;
+both P5 live integration cases passed. Phase 3/4 profile migration remains a
+separate task. No shared SPI or exchange contract changed, and T06's private
+registration and discovery behavior were left intact. See the separate
+[correction evidence and patch hashes](phase-5/handoffs/P5-T07-correction.md).
+The candidate remains uncommitted and awaits independent Sol review. T07a,
+T07b and the wire gates remain open.
+
+### P5-T07 fixture duplex independent review
+
+**CHANGES REQUIRED** on candidate `d5976e609a32fb8d759b77635aa18ac4ab7aa642`.
+Sol medium/normal was the requested review role. Runtime model metadata was
+unavailable. Independent replay and all five exact test invocations are
+recorded in the [review handoff](phase-5/handoffs/P5-T07-review.md). The
+combined selector executed both T07 cases. The cursorless case returned
+INDETERMINATE after a terminal executor reply raced the input update. This
+adds one T07 failure to the established Phase 3 startup error and 32 skips.
+The isolated T07, client, default-off and T06 selectors passed. Focused
+probes also reproduced the RPC-wide opening deadline, retained cancelled
+write and interceptor-added artifact defect. No runtime correction or
+commit was made. T07a, T07b and the wire gates remain open.
+
+### P5-T07 public socket evidence continuation
+
+The remaining public T05 taint, replay, reuse, truncated opening history,
+opening timeout and real input timer tests are implemented. Six public socket
+cases passed; the exact client selector passed 56/56, isolated T07 verify
+passed 2/2, and the combined selector passed both T07 cases while retaining the
+confirmed Phase 3 startup error and 32 Phase 3/4 skips. Default-off and T06
+cross-checks each passed. The [public evidence handoff](phase-5/handoffs/P5-T07-public-evidence.md)
+records commands, model role, reports and patch provenance. Candidate remains
+uncommitted pending independent Sol re-review. T07a, T07b and wire gates remain open.
+
+### P5-T07 independent gRPC live client acceptance
+
+Sol review `01a265bc-fcc6-7511-8898-f5af0fcfb944` accepted the private
+subscribe and message-only scope at tree
+`93718a5a69f1a2b40e458c1d59feddef35a808ef`. All five findings were closed.
+Independent reruns passed 56 client tests, six public socket tests, two
+transport probes, both isolated duplex tests, the default-off check, and the
+T06 cross-check. Both T07 cases passed in the combined run, which exited 1
+with the established Phase 3 startup error and 32 Phase 3/4 skips.
+The sandbox review record is `/tmp/p5-t07-sol.Q5NK95/review-record.md`.
+T07a, T07b, and the wire gates remain open.

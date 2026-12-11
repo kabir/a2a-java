@@ -24,6 +24,7 @@ import io.grpc.Channel;
 public class GrpcTransportConfig extends ClientTransportConfig<GrpcTransport> {
 
     private final Function<String, Channel> channelFactory;
+    private boolean liveFixtureEnabled;
 
     /**
      * Retains the legacy factory descriptor. Arbitrary factories are rejected by the provider.
@@ -45,5 +46,14 @@ public class GrpcTransportConfig extends ClientTransportConfig<GrpcTransport> {
      */
     public Function<String, Channel> getChannelFactory() {
         return this.channelFactory;
+    }
+
+    /** Returns whether the process-local A2A 1.1 gRPC live fixture is enabled for this transport. */
+    public boolean isLiveFixtureEnabled() {
+        return liveFixtureEnabled;
+    }
+
+    void setLiveFixtureEnabled(boolean enabled) {
+        liveFixtureEnabled = enabled;
     }
 }

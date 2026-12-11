@@ -264,7 +264,13 @@ public class QuarkusGrpcHandler extends GrpcHandler {
         }
     }
 
+    /**
+     * Runs callbacks for a call already admitted through an authenticated gRPC entry point. The worker uses the
+     * request's leased context; re-running the service-level authorization interceptor on this internal callback can
+     * consult a request-scoped identity after the callback has left the original gRPC dispatch thread.
+     */
     @Override
+    @PermitAll
     protected void executeLiveFixtureControl(AutoCloseable admission, Runnable callback, Runnable skipped) {
         LiveControlPermit permit = (LiveControlPermit) admission;
         permit.callPermit.execute(() -> {
