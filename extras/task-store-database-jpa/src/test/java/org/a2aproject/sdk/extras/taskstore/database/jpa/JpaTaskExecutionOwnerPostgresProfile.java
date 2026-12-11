@@ -6,6 +6,8 @@ import java.util.Map;
 
 import io.quarkus.test.junit.QuarkusTestProfile;
 
+import org.a2aproject.sdk.extras.pushnotificationconfigstore.database.jpa.JpaPushNotificationConfig;
+
 /** PostgreSQL profile for durable execution-owner claim tests. */
 public final class JpaTaskExecutionOwnerPostgresProfile implements QuarkusTestProfile {
 
@@ -17,11 +19,15 @@ public final class JpaTaskExecutionOwnerPostgresProfile implements QuarkusTestPr
         properties.put("quarkus.datasource.\"a2a-java\".devservices.enabled", "false");
         properties.put("quarkus.datasource.\"a2a-java\".jdbc.max-size", "12");
         properties.put("quarkus.hibernate-orm.\"a2a-java\".datasource", "a2a-java");
-        properties.put("quarkus.hibernate-orm.\"a2a-java\".packages", JpaTask.class.getPackageName());
+        // The test suite's finalization observer reads push configuration after terminal commits.
+        properties.put("quarkus.hibernate-orm.\"a2a-java\".packages",
+                JpaTask.class.getPackageName() + "," + JpaPushNotificationConfig.class.getPackageName());
         properties.put("quarkus.hibernate-orm.\"a2a-java\".database.generation", "drop-and-create");
         properties.put("quarkus.hibernate-orm.log.sql", "false");
         properties.put("quarkus.hibernate-orm.\"a2a-java\".log.sql", "false");
         properties.put("a2a.authorization.required", "false");
+        properties.put(JpaTaskMigration.NODE_EPOCH_PROPERTY, "2");
+        properties.put("a2a.execution.live-cohort.enabled", "true");
         return properties;
     }
 

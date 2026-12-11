@@ -10,10 +10,13 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import jakarta.persistence.PersistenceContext;
+import jakarta.persistence.PersistenceException;
 import jakarta.persistence.TypedQuery;
 import jakarta.transaction.Transactional;
 
 import org.a2aproject.sdk.server.tasks.ExecutionClaim;
+import org.a2aproject.sdk.server.tasks.ExecutionClaimConflictException;
+import org.a2aproject.sdk.server.tasks.TaskMutationNotCommittedException;
 
 /**
  * PostgreSQL claim transactions. Every operation serializes on a durable per-task anchor and uses database time
@@ -29,6 +32,18 @@ public class JpaTaskExecutionOwnerTransactions {
 
     @PersistenceContext(unitName = "a2a-java")
     EntityManager em;
+
+    /** Returns true only when the PostgreSQL execution-owner schema is installed and queryable. */
+    @Transactional(Transactional.TxType.REQUIRES_NEW)
+    public boolean postgresSchemaInstalled() {
+        try {
+            Object table = em.createNativeQuery("SELECT to_regclass('a2a_task_execution_owners')")
+                    .getSingleResult();
+            return table != null;
+        } catch (PersistenceException unsupportedDatabaseOrMissingSchema) {
+            return false;
+        }
+    }
 
     @Transactional(Transactional.TxType.REQUIRES_NEW)
     public Optional<ExecutionClaim> acquire(String taskId, String owner, ExecutionClaim.Mode mode,
@@ -167,12 +182,48 @@ public class JpaTaskExecutionOwnerTransactions {
 
     @Transactional(Transactional.TxType.REQUIRES_NEW)
     public boolean validate(ExecutionClaim claim) {
+        return lockAndValidateInCurrentTransaction(claim);
+    }
+
+    /**
+     * Locks the durable anchor and validates the exact, unexpired token in the caller's transaction.
+     * Callers must do this before loading or locking the Task (or any related configuration row).
+     */
+    @Transactional(Transactional.TxType.MANDATORY)
+    public boolean lockAndValidateInCurrentTransaction(ExecutionClaim claim) {
         setWaitBounds();
         JpaTaskExecutionOwner anchor = lockAnchor(claim.taskId());
         Instant dbNow = databaseNow();
         requireWellFormed(anchor);
         Instant expiresAt = anchor.getExpiresAt();
         return matches(anchor, claim) && expiresAt != null && expiresAt.isAfter(dbNow);
+    }
+
+    /** Locks (and creates if needed) the anchor before an unclaimed Task write. */
+    @Transactional(Transactional.TxType.MANDATORY)
+    public void lockAndRequireUnclaimedInCurrentTransaction(String taskId) {
+        if (isOccupied(lockForUnclaimedWrite(taskId))) {
+            throw new ExecutionClaimConflictException(taskId);
+        }
+    }
+
+    /** Artifact-only input can share an ORDINARY anchor. Expired LIVE owners still exclude this write. */
+    @Transactional(Transactional.TxType.MANDATORY)
+    public void lockAndExcludeLiveInCurrentTransaction(String taskId) {
+        if (ExecutionClaim.Mode.LIVE.name().equals(lockForUnclaimedWrite(taskId).getMode())) {
+            throw new ExecutionClaimConflictException(taskId);
+        }
+    }
+
+    private JpaTaskExecutionOwner lockForUnclaimedWrite(String taskId) {
+        setWaitBounds();
+        JpaTaskExecutionOwner anchor = lockAnchor(taskId);
+        try {
+            requireWellFormed(anchor);
+        } catch (MalformedExecutionOwnerException failure) {
+            throw new TaskMutationNotCommittedException(taskId, "Stored execution owner could not be read", failure);
+        }
+        return anchor;
     }
 
     @Transactional(Transactional.TxType.REQUIRES_NEW)
@@ -249,15 +300,25 @@ public class JpaTaskExecutionOwnerTransactions {
         boolean claimed = anchor.getOwnerId() != null && !anchor.getOwnerId().isBlank()
                 && anchor.getMode() != null && anchor.getExpiresAt() != null && anchor.getOwnerEpoch() > 0;
         if (!idle && !claimed) {
-            throw new IllegalStateException("malformed execution owner row for task " + anchor.getTaskId());
+            throw new MalformedExecutionOwnerException("malformed execution owner row for task " + anchor.getTaskId());
         }
         if (claimed) {
             try {
                 ExecutionClaim.Mode.valueOf(anchor.getMode());
             } catch (IllegalArgumentException invalidMode) {
-                throw new IllegalStateException("invalid execution owner mode for task " + anchor.getTaskId(),
+                throw new MalformedExecutionOwnerException("invalid execution owner mode for task " + anchor.getTaskId(),
                         invalidMode);
             }
+        }
+    }
+
+    static final class MalformedExecutionOwnerException extends IllegalStateException {
+        MalformedExecutionOwnerException(String message) {
+            super(message);
+        }
+
+        MalformedExecutionOwnerException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 

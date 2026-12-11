@@ -15,6 +15,14 @@ public interface ExecutionClaimAuthority {
         return false;
     }
 
+    /**
+     * Whether ordinary artifact-only input uses {@link #mutateWithoutExecutionClaim} to exclude LIVE owners.
+     * Stores can enable this write guard independently of live admission.
+     */
+    default boolean artifactOnlyClaimArbitrationEnabled() {
+        return liveCohortEnabled();
+    }
+
     Optional<ExecutionClaim> acquireExecutionClaim(String taskId, String owner, ExecutionClaim.Mode mode,
             Duration leaseDuration);
 

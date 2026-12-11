@@ -31,6 +31,8 @@ import org.a2aproject.sdk.server.auth.TaskOperation;
 import org.a2aproject.sdk.server.config.A2AConfigProvider;
 import org.a2aproject.sdk.server.tasks.AtomicTaskStore;
 import org.a2aproject.sdk.server.tasks.CommittedMutation;
+import org.a2aproject.sdk.server.tasks.ExecutionClaim;
+import org.a2aproject.sdk.server.tasks.ExecutionClaimAuthority;
 import org.a2aproject.sdk.server.tasks.TaskAuthorityCapabilities;
 import org.a2aproject.sdk.server.tasks.TaskCommitSlot;
 import org.a2aproject.sdk.server.tasks.TaskCommitSlotCallback;
@@ -53,8 +55,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Task persistence in the {@code a2a-java} JTA persistence unit. Register both
- * {@link JpaTask} and {@link JpaTaskOwner} and apply the application-managed schema
+ * Task persistence in the {@code a2a-java} JTA persistence unit. Register
+ * {@link JpaTask}, {@link JpaTaskOwner} and {@link JpaTaskExecutionOwner} and apply the application-managed schema
  * migration described in this module's README, including the exact binary ownership index.
  *
  * <p>Authorized listings request {@link JpaTaskAuthorizationCapability} from the configured
@@ -66,12 +68,13 @@ import org.slf4j.LoggerFactory;
 @ApplicationScoped
 @Alternative
 @Priority(50)
-public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider {
+public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider, ExecutionClaimAuthority {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(JpaDatabaseTaskStore.class);
     private static final String A2A_REPLICATION_GRACE_PERIOD_SECONDS = "a2a.replication.grace-period-seconds";
     private static final String A2A_REPLICATION_MAX_SCANNED_TASKS = "a2a.max-scanned-tasks";
     private static final String A2A_AUTHORIZATION_SCAN_BATCH_SIZE = "a2a.authorization-scan-batch-size";
+    private static final String LIVE_COHORT_ENABLED = "a2a.execution.live-cohort.enabled";
     private static final int DEFAULT_AUTHORIZATION_SCAN_BATCH_SIZE = 100;
 
     @PersistenceContext(unitName = "a2a-java")
@@ -88,6 +91,9 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider 
 
     @Inject
     JpaTaskRevisionAllocator revisions;
+
+    @Inject
+    JpaTaskExecutionOwnerTransactions executionOwners;
 
     @Inject
     JpaTaskMigration migration;
@@ -125,6 +131,8 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider 
      */
     private int authorizationScanBatchSize = DEFAULT_AUTHORIZATION_SCAN_BATCH_SIZE;
 
+    private boolean executionOwnerGuardsEnabled;
+
     @PostConstruct
     void initConfig() {
         gracePeriodSeconds = Long.parseLong(configProvider.getValue(A2A_REPLICATION_GRACE_PERIOD_SECONDS));
@@ -136,6 +144,30 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider 
         if (authorizationScanBatchSize <= 0) {
             throw new TaskStoreException("a2a.authorization-scan-batch-size must be greater than zero");
         }
+        executionOwnerGuardsEnabled = configProvider.getOptionalValue(LIVE_COHORT_ENABLED)
+                .map(JpaDatabaseTaskStore::parseBooleanProperty).orElse(false);
+        if (executionOwnerGuardsEnabled) {
+            if (!executionOwners.postgresSchemaInstalled()) {
+                throw new IllegalStateException("The JPA execution-owner cohort requires the PostgreSQL owner schema");
+            }
+            var capabilities = migration.authorityCapabilities();
+            if (capabilities.storageEpoch() == null || capabilities.nodeEpoch() == null
+                    || !capabilities.storageEpoch().equals(capabilities.nodeEpoch())
+                    || !capabilities.migrationComplete()) {
+                throw new IllegalStateException("The JPA execution-owner cohort requires a matching, fully migrated "
+                        + "writer epoch");
+            }
+        }
+    }
+
+    private static boolean parseBooleanProperty(String value) {
+        if ("true".equalsIgnoreCase(value)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(value)) {
+            return false;
+        }
+        throw new IllegalArgumentException(LIVE_COHORT_ENABLED + " must be true or false");
     }
 
 
@@ -146,9 +178,12 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider 
         try {
             // Update the managed row in place (never merge a detached copy): that would null the revision,
             // writer epoch and migration marker. The revision still advances so snapshot guards see the write.
-            // Same lock order as mutate(): never lock an absent row first (InnoDB gap locks deadlock racing
-            // creators); a creator takes the revision counter row first, then re-reads the row under lock.
             Long epoch = migration.checkWritable();
+            if (executionOwnerGuardsEnabled) {
+                // Replicated and raw full-Task saves have no execution token. Serialize them on the same anchor
+                // and refuse an occupied claim before touching the Task or authorization-owner rows.
+                executionOwners.lockAndRequireUnclaimedInCurrentTransaction(task.id());
+            }
             JpaTask existing = em.find(JpaTask.class, task.id());
             long createRevision = 0;
             if (existing != null) {
@@ -207,6 +242,17 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider 
     }
 
     @Override
+    public boolean liveCohortEnabled() {
+        // Durable admission requires the managed execution lifecycle. The property enables write guards only.
+        return false;
+    }
+
+    @Override
+    public boolean artifactOnlyClaimArbitrationEnabled() {
+        return executionOwnerGuardsEnabled;
+    }
+
+    @Override
     public @Nullable TaskSnapshot readSnapshot(String taskId) {
         try {
             return mutationTransactions.read(taskId);
@@ -227,12 +273,46 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider 
      */
     @Override
     public CommittedMutation mutate(String taskId, TaskMutation mutation, TaskCommitSlotCallback slotCallback) {
+        return commitMutation(taskId, null, mutation, slotCallback,
+                executionOwnerGuardsEnabled ? MutationPath.UNCLAIMED_GUARDED : MutationPath.LEGACY);
+    }
+
+    @Override
+    public CommittedMutation mutateWithExecutionClaim(String taskId, ExecutionClaim claim, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback) {
+        return commitMutation(taskId, claim, mutation, slotCallback, MutationPath.CLAIMED);
+    }
+
+    @Override
+    public CommittedMutation mutateWithoutExecutionClaim(String taskId, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback) {
+        return commitMutation(taskId, null, mutation, slotCallback,
+                executionOwnerGuardsEnabled ? MutationPath.EXCLUDE_LIVE : MutationPath.LEGACY);
+    }
+
+    private enum MutationPath {
+        LEGACY,
+        CLAIMED,
+        UNCLAIMED_GUARDED,
+        EXCLUDE_LIVE
+    }
+
+    private CommittedMutation commitMutation(String taskId, @Nullable ExecutionClaim claim, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback, MutationPath path) {
         Assert.checkNotNullParam("taskId", taskId);
         Assert.checkNotNullParam("mutation", mutation);
         Assert.checkNotNullParam("slotCallback", slotCallback);
         AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation = new AtomicReference<>();
         try {
-            CommittedMutation committed = mutationTransactions.commit(taskId, mutation, slotCallback, reservation);
+            CommittedMutation committed = switch (path) {
+                case LEGACY -> mutationTransactions.commit(taskId, mutation, slotCallback, reservation);
+                case CLAIMED -> mutationTransactions.commitOwned(taskId,
+                        Assert.checkNotNullParam("claim", claim), mutation, slotCallback, reservation);
+                case EXCLUDE_LIVE -> mutationTransactions.commitExcludingLive(taskId, mutation, slotCallback,
+                        reservation);
+                case UNCLAIMED_GUARDED -> mutationTransactions.commitUnclaimed(taskId, mutation, slotCallback,
+                        reservation);
+            };
             TaskCommitSlot.Reservation reserved = reservation.get();
             if (reserved != null) {
                 reserved.markCommitted();
@@ -264,8 +344,80 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider 
      */
     @Transactional(Transactional.TxType.MANDATORY)
     public CommittedMutation mutateInTransaction(String taskId, TaskMutation mutation) {
-        return mutationTransactions.joined(Assert.checkNotNullParam("taskId", taskId),
-                Assert.checkNotNullParam("mutation", mutation));
+        String checkedTaskId = Assert.checkNotNullParam("taskId", taskId);
+        TaskMutation checkedMutation = Assert.checkNotNullParam("mutation", mutation);
+        return executionOwnerGuardsEnabled ? mutationTransactions.joinedUnclaimed(checkedTaskId, checkedMutation)
+                : mutationTransactions.joined(checkedTaskId, checkedMutation);
+    }
+
+    /**
+     * Locks and validates a token in the caller's transaction. Same-unit coordinators call this before taking
+     * Task or configuration locks, then use the owner-aware {@link #mutateInTransaction(String, ExecutionClaim,
+     * TaskMutation)} entry point.
+     */
+    @Transactional(Transactional.TxType.MANDATORY)
+    public void lockExecutionClaimInTransaction(ExecutionClaim claim) {
+        mutationTransactions.lockExecutionClaim(Assert.checkNotNullParam("claim", claim).taskId(), claim);
+    }
+
+    /** Returns proposed state inside the caller's transaction; the outer transaction owns commit/publication. */
+    @Transactional(Transactional.TxType.MANDATORY)
+    public CommittedMutation mutateInTransaction(String taskId, ExecutionClaim claim, TaskMutation mutation) {
+        return mutationTransactions.joinedOwned(Assert.checkNotNullParam("taskId", taskId),
+                Assert.checkNotNullParam("claim", claim), Assert.checkNotNullParam("mutation", mutation));
+    }
+
+    @Override
+    public Optional<ExecutionClaim> acquireExecutionClaim(String taskId, String owner, ExecutionClaim.Mode mode,
+            Duration leaseDuration) {
+        if (!liveCohortEnabled()) {
+            return Optional.empty();
+        }
+        return executionOwners.acquire(taskId, owner, mode, leaseDuration);
+    }
+
+    @Override
+    public Optional<ExecutionClaim> renewExecutionClaim(ExecutionClaim claim, Duration leaseDuration) {
+        return executionOwners.renew(claim, leaseDuration);
+    }
+
+    @Override
+    public boolean compareAndReleaseExecutionClaim(ExecutionClaim claim) {
+        return executionOwners.release(claim);
+    }
+
+    @Override
+    public Optional<ExecutionClaim> fenceExecutionClaim(ExecutionClaim claim, String recoveryOwner,
+            Duration recoveryDuration) {
+        if (!liveCohortEnabled()) {
+            return Optional.empty();
+        }
+        return executionOwners.fenceExpired(claim, recoveryOwner, recoveryDuration);
+    }
+
+    @Override
+    public boolean validateExecutionClaim(ExecutionClaim claim) {
+        return executionOwners.validate(claim);
+    }
+
+    @Override
+    public boolean hasActiveExecutionClaim(String taskId) {
+        return executionOwners.hasActiveClaim(taskId);
+    }
+
+    @Override
+    public List<ExecutionClaim> expiredExecutionClaims(int limit) {
+        return liveCohortEnabled() ? executionOwners.expiredCandidates(limit) : List.of();
+    }
+
+    @Override
+    public @Nullable ExecutionClaim currentExecutionClaim(String taskId) {
+        return executionOwners.current(taskId).orElse(null);
+    }
+
+    @Override
+    public @Nullable TaskSnapshot readWithExecutionClaim(String taskId, ExecutionClaim claim) {
+        return mutationTransactions.readWithExecutionClaim(taskId, claim);
     }
 
     private static void cancel(AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
@@ -309,6 +461,9 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider 
         LOGGER.debug("Deleting task with ID: {}", taskId);
         try {
             migration.checkWritable();
+            if (executionOwnerGuardsEnabled) {
+                executionOwners.lockAndRequireUnclaimedInCurrentTransaction(taskId);
+            }
             em.createQuery("DELETE FROM JpaTaskOwner o WHERE o.taskId = :taskId")
                     .setParameter("taskId", taskId).executeUpdate();
             JpaTask jpaTask = em.find(JpaTask.class, taskId);

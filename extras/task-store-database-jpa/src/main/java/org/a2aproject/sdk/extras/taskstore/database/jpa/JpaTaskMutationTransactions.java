@@ -16,6 +16,7 @@ import org.a2aproject.sdk.extras.common.events.TaskFinalizedEvent;
 import org.a2aproject.sdk.jsonrpc.common.json.JsonProcessingException;
 import org.a2aproject.sdk.server.events.CommittedTaskBatch;
 import org.a2aproject.sdk.server.tasks.CommittedMutation;
+import org.a2aproject.sdk.server.tasks.ExecutionClaim;
 import org.a2aproject.sdk.server.tasks.MutationPlan;
 import org.a2aproject.sdk.server.tasks.TaskCommitSlot;
 import org.a2aproject.sdk.server.tasks.TaskCommitSlotCallback;
@@ -56,6 +57,9 @@ public class JpaTaskMutationTransactions {
     JpaTaskMigration migration;
 
     @Inject
+    JpaTaskExecutionOwnerTransactions executionOwners;
+
+    @Inject
     JpaWebhookDispatchGateTransactions webhookDispatchLanes;
 
     @Transactional(Transactional.TxType.REQUIRES_NEW)
@@ -87,20 +91,112 @@ public class JpaTaskMutationTransactions {
     }
 
     @Transactional(Transactional.TxType.REQUIRES_NEW)
+    public @Nullable TaskSnapshot readWithExecutionClaim(String taskId, ExecutionClaim claim) {
+        Long epoch = migration.checkWritable();
+        if (!taskId.equals(claim.taskId()) || !executionOwners.lockAndValidateInCurrentTransaction(claim)) {
+            return null;
+        }
+        JpaTask row = em.find(JpaTask.class, taskId);
+        if (row == null) {
+            return null;
+        }
+        JpaWebhookDispatchLane lane = em.find(JpaWebhookDispatchLane.class, taskId);
+        boolean laneNeedsEpoch = epoch != null && (lane == null
+                || (lane.getHolderToken() == null && lane.getWriterEpoch() != epoch));
+        if (epoch != null && (row.getMigrationMarker() == null || laneNeedsEpoch)) {
+            em.refresh(row, LockModeType.PESSIMISTIC_WRITE);
+            migration.baseline(row, epoch, revisions);
+            em.flush();
+        } else if (row.getRevision() == null) {
+            em.refresh(row, LockModeType.PESSIMISTIC_WRITE);
+            if (row.getRevision() == null) {
+                row.setRevision(revisions.newRevision());
+                em.flush();
+            }
+        }
+        return snapshot(row);
+    }
+
+    private enum UnclaimedWriteGuard {
+        NONE,
+        ANY_OWNER,
+        LIVE_OWNER
+    }
+
+    @Transactional(Transactional.TxType.REQUIRES_NEW)
     public CommittedMutation commit(String taskId, TaskMutation mutation, TaskCommitSlotCallback slotCallback,
             AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
-        return apply(taskId, mutation, slotCallback, reservation);
+        return apply(taskId, mutation, slotCallback, reservation, null, UnclaimedWriteGuard.NONE);
+    }
+
+    @Transactional(Transactional.TxType.REQUIRES_NEW)
+    public CommittedMutation commitOwned(String taskId, ExecutionClaim claim, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback,
+            AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
+        return apply(taskId, mutation, slotCallback, reservation, claim, UnclaimedWriteGuard.NONE);
+    }
+
+    @Transactional(Transactional.TxType.REQUIRES_NEW)
+    public CommittedMutation commitUnclaimed(String taskId, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback,
+            AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
+        return apply(taskId, mutation, slotCallback, reservation, null, UnclaimedWriteGuard.ANY_OWNER);
+    }
+
+    @Transactional(Transactional.TxType.REQUIRES_NEW)
+    public CommittedMutation commitExcludingLive(String taskId, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback,
+            AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
+        return apply(taskId, mutation, slotCallback, reservation, null, UnclaimedWriteGuard.LIVE_OWNER);
     }
 
     @Transactional(Transactional.TxType.MANDATORY)
     public CommittedMutation joined(String taskId, TaskMutation mutation) {
-        return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null);
+        return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null, null, UnclaimedWriteGuard.NONE);
+    }
+
+    @Transactional(Transactional.TxType.MANDATORY)
+    public CommittedMutation joinedOwned(String taskId, ExecutionClaim claim, TaskMutation mutation) {
+        return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null, claim, UnclaimedWriteGuard.NONE);
+    }
+
+    @Transactional(Transactional.TxType.MANDATORY)
+    public CommittedMutation joinedUnclaimed(String taskId, TaskMutation mutation) {
+        return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null, null, UnclaimedWriteGuard.ANY_OWNER);
+    }
+
+    /** Locks and checks execution authority before a same-unit caller takes a Task/configuration lock. */
+    @Transactional(Transactional.TxType.MANDATORY)
+    public void lockExecutionClaim(String taskId, ExecutionClaim claim) {
+        try {
+            migration.checkWritable();
+            validateClaimForMutation(taskId, claim);
+            if (!executionOwners.lockAndValidateInCurrentTransaction(claim)) {
+                throw new TaskMutationNotCommittedException(taskId, "execution claim is stale or expired");
+            }
+        } catch (JpaTaskExecutionOwnerTransactions.MalformedExecutionOwnerException failure) {
+            throw new TaskMutationNotCommittedException(taskId, "Stored execution owner could not be read", failure);
+        } catch (JpaTaskMigration.StaleWriterEpochException failure) {
+            throw new TaskMutationNotCommittedException(taskId,
+                    "Writer epoch is not the active storage epoch", failure);
+        }
     }
 
     private CommittedMutation apply(String taskId, TaskMutation mutation, TaskCommitSlotCallback slotCallback,
-            @Nullable AtomicReference<TaskCommitSlot.@Nullable Reservation> reservationHolder) {
+            @Nullable AtomicReference<TaskCommitSlot.@Nullable Reservation> reservationHolder,
+            @Nullable ExecutionClaim claim, UnclaimedWriteGuard guard) {
         try {
             Long epoch = migration.checkWritable();
+            if (claim != null) {
+                validateClaimForMutation(taskId, claim);
+                if (!executionOwners.lockAndValidateInCurrentTransaction(claim)) {
+                    throw new TaskMutationNotCommittedException(taskId, "execution claim is stale or expired");
+                }
+            } else if (guard == UnclaimedWriteGuard.ANY_OWNER) {
+                executionOwners.lockAndRequireUnclaimedInCurrentTransaction(taskId);
+            } else if (guard == UnclaimedWriteGuard.LIVE_OWNER) {
+                executionOwners.lockAndExcludeLiveInCurrentTransaction(taskId);
+            }
             JpaTask row = em.find(JpaTask.class, taskId);
             long createRevision = 0;
             if (row != null) {
@@ -168,6 +264,8 @@ public class JpaTaskMutationTransactions {
             return committed;
         } catch (TaskMutationNotCommittedException failure) {
             throw failure;
+        } catch (JpaTaskExecutionOwnerTransactions.MalformedExecutionOwnerException failure) {
+            throw new TaskMutationNotCommittedException(taskId, "Stored execution owner could not be read", failure);
         } catch (JpaTaskMigration.StaleWriterEpochException failure) {
             throw new TaskMutationNotCommittedException(taskId, "Writer epoch is not the active storage epoch", failure);
         } catch (TaskSerializationException failure) {
@@ -177,6 +275,17 @@ public class JpaTaskMutationTransactions {
             // Constraint violations (lost creation race) and lock failures surface here, inside the
             // transaction, so the whole mutation is rolled back.
             throw new TaskMutationNotCommittedException(taskId, "Task mutation was rejected by storage", failure);
+        }
+    }
+
+    private static void validateClaimForMutation(String taskId, ExecutionClaim claim) {
+        if (!taskId.equals(claim.taskId())) {
+            throw new TaskMutationNotCommittedException(taskId,
+                    "execution claim task ID does not match the requested task ID");
+        }
+        if (claim.mode() != ExecutionClaim.Mode.ORDINARY && claim.mode() != ExecutionClaim.Mode.LIVE) {
+            throw new TaskMutationNotCommittedException(taskId,
+                    "execution claim mode is not allowed for Task mutation");
         }
     }
 

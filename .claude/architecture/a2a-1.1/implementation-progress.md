@@ -2639,3 +2639,34 @@ T06 cross-check. Both T07 cases passed in the combined run, which exited 1
 with the established Phase 3 startup error and 32 Phase 3/4 skips.
 The sandbox review record is `/tmp/p5-t07-sol.Q5NK95/review-record.md`.
 T07a, T07b, and the wire gates remain open.
+
+### P5-T03 guarded JPA Task-write slice
+
+Implemented owner-aware JPA mutation and joined paths, anchor-first fencing,
+conditional raw save/delete/replication guards, and deterministic PostgreSQL
+tests. The bounded JPA selector passed 46/46 with Docker enabled and
+failure-ignore disabled; the owning PostgreSQL report confirms 14/14 Phase5
+cases ran against PostgreSQL 16. JPA live admission remains disabled. The
+complete commands and report paths are in the [T03 guarded-write handoff](phase-5/handoffs/P5-T03-guarded-jpa-writes.md).
+Requested model/role was Luna medium/normal (`gpt-6-luna`); runtime telemetry
+was not independently available. Stop for independent Sol review; no commit
+was made.
+
+Sol verdict `01a26625-ec7e-76b3-bd99-99910bdf5e8b` required corrections before
+acceptance. The candidate now keeps JPA admission disabled even when the property
+enables the write guards. Ordinary artifact-only input retains LIVE exclusion
+under the anchor, and malformed owner rows are definite refusals. PostgreSQL
+reported anchor contention behind flushed updates and creation and through outer
+rollback. The exact selector passed 53/53, including 21/21 owner cases. The
+[correction handoff](phase-5/handoffs/P5-T03-guarded-jpa-writes.md#correction-for-sol-verdict-01a26625-ec7e-76b3-bd99-99910bdf5e8b)
+records the requested Luna medium/normal correction role, unavailable runtime
+telemetry, and replay artifacts. Independent Sol re-review remains pending.
+
+The next Sol re-review found a default-off custom authority regression in
+ordinary artifact-only input. The handler now selects claim arbitration using
+an additive capability that defaults to the store's cohort setting. JPA
+derives the capability from its write guards independently of live admission.
+The isolated regression passed, then the exact T02 and JPA selectors passed
+34/34 and 53/53. The [artifact routing correction](phase-5/handoffs/P5-T03-guarded-jpa-writes.md#default-off-artifact-routing-correction)
+records the requested Luna medium/normal role, unavailable runtime telemetry,
+and verified patch replays. The candidate awaits independent Sol re-review.

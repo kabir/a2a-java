@@ -136,13 +136,19 @@ not notification payloads. Create the lane row in the task creation transaction 
 `JpaTaskMigration.migrateAll()` before serving traffic.
 
 The PostgreSQL execution-owner migration is additive and is available in
-`META-INF/a2a-task-execution-owner-schema.sql`. Apply it before enabling the live execution-owner cohort. Its idle rows
+`META-INF/a2a-task-execution-owner-schema.sql`. Apply it before enabling the execution-owner write guards. Its idle rows
 are per-task anchors, including for IDs with no Task row; keep them across Task deletion and recreation so the owner
 epoch cannot be reused. The table has no Task foreign key. A released claim clears its owner fields and retains its
 epoch. The persisted `started` flag defaults to false. The indexed expiration scan is candidate discovery only; a
 caller must recheck and fence the exact candidate under its anchor lock. Never clear or truncate these rows while any
-execution worker can still hold a claim. This first persistence slice provides claim transactions but leaves JPA live
-admission disabled until guarded Task writes and managed lifecycle integration are installed.
+execution worker can still hold a claim. Guarded JPA Task writes now lock the anchor and validate the exact owner token
+and PostgreSQL lease time before loading the Task or planning a mutation. With
+`a2a.execution.live-cohort.enabled=true`, raw writes (including replicated saves, deletes and raw mutations) take the
+anchor and refuse any occupied claim. Ordinary artifact-only input takes the same anchor and can commit with an
+ORDINARY owner. A LIVE owner still excludes artifact-only input after its lease expires and until fencing resolves
+that claim. A same-unit caller can lock and check its token before taking configuration locks, then use the owner-aware
+`mutateInTransaction` overload. Its outer transaction owns commit and publication. The setting defaults to false
+and enables write guards only. JPA live admission stays disabled pending managed lifecycle integration.
 
 `store_revision` is the storage revision of the row and is independent of the protocol generation inside `task_data`.
 Each task takes a never-used revision block from `a2a_task_revision_counter` when it is created, so deleting and recreating a

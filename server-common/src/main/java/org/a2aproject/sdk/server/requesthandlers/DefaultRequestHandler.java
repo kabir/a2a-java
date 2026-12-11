@@ -3495,7 +3495,6 @@ public class DefaultRequestHandler implements RequestHandler {
         String requestedTaskId = first.taskId();
         validateRequiredId(context, "taskId", requestedTaskId);
         enforceWrite(context, requestedTaskId, TaskOperation.MESSAGE_SEND);
-        ExecutionClaimAuthority claimAuthority = enabledExecutionClaimAuthority();
         if (!(taskStore instanceof AtomicTaskStore atomicStore)) {
             throw new UnsupportedOperationError();
         }
@@ -3507,10 +3506,12 @@ public class DefaultRequestHandler implements RequestHandler {
         PendingTaskInput pending = new PendingTaskInput(null, params.artifactUpdates(), params.configuration(),
                 params.metadata(), new PendingTaskInput.Admission(task.id(), task.contextId(), params.tenant(), true,
                         userArtifactsEnabled(context)));
+        ExecutionClaimAuthority authority = executionClaimAuthority;
+        boolean excludeLiveClaim = authority != null && authority.artifactOnlyClaimArbitrationEnabled();
         try {
             Task committed = mainEventBusProcessor.commitAndPublish(task.id(),
                     current -> TaskMutationPlanner.planInput(current, pending, MutationOrigin.USER), null,
-                    claimAuthority != null)
+                    excludeLiveClaim)
                     .snapshot().task();
             recordOwnershipIfNeeded(context, task.id(), TaskOperation.MESSAGE_SEND);
             MessageSendConfiguration config = params.configuration();
