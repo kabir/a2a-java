@@ -35,6 +35,7 @@ import org.a2aproject.sdk.client.transport.spi.TransportLiveSession;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallInterceptor;
 import org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders;
+import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallInterceptor;
 import org.a2aproject.sdk.grpc.A2AServiceGrpc;
 import org.a2aproject.sdk.grpc.StreamRequest;
 import org.a2aproject.sdk.grpc.StreamResponse;
@@ -43,10 +44,13 @@ import org.a2aproject.sdk.grpc.utils.ProtoUtils.ToProto;
 import org.a2aproject.sdk.spec.AgentCapabilities;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
+import org.a2aproject.sdk.spec.A2AClientException;
+import org.a2aproject.sdk.spec.Artifact;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.MessageSendParams;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
+import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskMessageUpdateEvent;
 import org.a2aproject.sdk.spec.TextPart;
@@ -373,6 +377,133 @@ class Phase5GrpcLiveTransportTest {
     }
 
     @Test
+    void artifactBearingWritesDoNotUseMessageOrArtifactReferencesForOutcomeCorrelation() throws Exception {
+        try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
+            peer.withholdMessageId.set("shared-id");
+            GrpcTransport transport = peer.transport(List.of());
+            TransportLiveSession session = transport.openLive(
+                    LiveOpenParams.subscribe(new ObserveTaskParams(TASK_ID, null, null)),
+                    SpiCallOptions.defaults(), null);
+            CountDownLatch baseline = new CountDownLatch(1);
+            CountDownLatch errorSeen = new CountDownLatch(1);
+            CountDownLatch updateSeen = new CountDownLatch(1);
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            AtomicReference<TransportFrame> errorFrame = new AtomicReference<>();
+            session.observation().subscribe(new java.util.concurrent.Flow.Subscriber<>() {
+                @Override public void onSubscribe(java.util.concurrent.Flow.Subscription subscription) {
+                    subscription.request(Long.MAX_VALUE);
+                }
+                @Override public void onNext(TransportFrame frame) {
+                    if (frame.event() instanceof Task) baseline.countDown();
+                    if (frame.streamError() != null) {
+                        errorFrame.set(frame);
+                        errorSeen.countDown();
+                    }
+                    if (frame.event() instanceof TaskMessageUpdateEvent event
+                            && "shared-id".equals(event.message().messageId())) updateSeen.countDown();
+                }
+                @Override public void onError(Throwable throwable) { failure.set(throwable); }
+                @Override public void onComplete() { }
+            });
+            try {
+                session.observation().ready().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertTrue(baseline.await(5, TimeUnit.SECONDS));
+                TransportInput mixed = prepared("mixed-with-artifact");
+                session.submitPreparedInput(inputWithArtifacts("mixed-with-artifact", true,
+                        List.of(artifact("shared-id", "mixed-part", false, true, 700))),
+                        SpiCallOptions.defaults(), null, Duration.ofSeconds(2), mixed);
+                assertTrue(peer.awaitMessageFrames(1, Duration.ofSeconds(5)));
+                assertEquals(1, peer.artifactFrames.get());
+                assertFalse(mixed.result().toCompletableFuture().isDone(),
+                        "the matching message event cannot settle the whole input batch");
+
+                TransportInput artifactOnly = prepared("artifact-only");
+                session.submitPreparedInput(inputWithArtifacts("unused", false, List.of(
+                        artifact("shared-id", "chunk-one", true, false, 701),
+                        artifact("shared-id", "chunk-two", true, true, 702))),
+                        SpiCallOptions.defaults(), null, Duration.ofSeconds(2), artifactOnly);
+                assertTrue(peer.awaitMessageFrames(2, Duration.ofSeconds(5)));
+                assertEquals(3, peer.artifactFrames.get());
+                assertFalse(artifactOnly.result().toCompletableFuture().isDone(),
+                        "artifact IDs and matching chunks provide no request receipt");
+                assertTrue(artifactOnly.complete(TransportInputResult.indeterminate(TASK_ID, "shared-id",
+                        new java.util.concurrent.TimeoutException("artifact handle expired"))));
+
+                TransportInput fresh = prepared("shared-id");
+                session.submitPreparedInput(input("shared-id", TASK_ID), SpiCallOptions.defaults(),
+                        null, Duration.ofSeconds(2), fresh);
+                assertTrue(peer.withheldMessage.await(5, TimeUnit.SECONDS));
+                peer.sendError("shared-id");
+                assertTrue(errorSeen.await(5, TimeUnit.SECONDS));
+                assertNotNull(errorFrame.get());
+                assertEquals("shared-id", errorFrame.get().streamError().referenceId());
+                assertTrue(errorFrame.get().streamErrorReferenceAmbiguous());
+                assertFalse(fresh.result().toCompletableFuture().isDone(),
+                        "the delayed artifact error cannot reject the colliding message");
+                peer.sendWithheldMessageUpdate();
+                assertTrue(updateSeen.await(5, TimeUnit.SECONDS));
+                TransportInputResult exact = fresh.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertEquals(TransportInputResult.Kind.COMMITTED, exact.kind());
+                assertEquals(TransportInputResult.Evidence.EXACT_MESSAGE_UPDATE, exact.evidence());
+                assertEquals(1, peer.liveCalls.get());
+                assertEquals(4, peer.requestFrames.get(), "the Subscribe opener and three inputs each cross once");
+                session.close();
+                assertEquals(TransportInputResult.Kind.INDETERMINATE,
+                        mixed.result().toCompletableFuture().get(5, TimeUnit.SECONDS).kind());
+                assertEquals(TransportInputResult.Kind.INDETERMINATE,
+                        artifactOnly.result().toCompletableFuture().get(5, TimeUnit.SECONDS).kind());
+            } finally {
+                session.close();
+                transport.close();
+            }
+        }
+    }
+
+    @Test
+    void artifactBearingOpenersAreRejectedBeforeRpcAndAfterInterceptorRewrite() throws Exception {
+        try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
+            GrpcTransport transport = peer.transport(List.of());
+            SendInputParams mixed = inputWithArtifacts("artifact-opener", true,
+                    List.of(artifact("opener-artifact", "payload", false, true, 70)));
+            SendInputParams artifactOnly = inputWithArtifacts("unused", false,
+                    List.of(artifact("artifact-only-opener", "payload", false, true, 71)));
+            try {
+                assertThrows(A2AClientException.class, () ->
+                        transport.openLive(LiveOpenParams.sendInput(mixed), SpiCallOptions.defaults(), null));
+                assertThrows(A2AClientException.class, () ->
+                        transport.openLive(LiveOpenParams.sendInput(artifactOnly), SpiCallOptions.defaults(), null));
+                assertEquals(0, peer.liveCalls.get());
+            } finally {
+                transport.close();
+            }
+        }
+        try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
+            ClientCallInterceptor rewriteToMixed = new ClientCallInterceptor() {
+                @Override
+                public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
+                        AgentCard card, org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
+                    var stream = (StreamRequest) payload;
+                    var artifactProto = org.a2aproject.sdk.grpc.utils.ProtoUtils.ToProto
+                            .taskArtifactUpdateEvent(artifact("rewritten-opener-artifact", "payload", false, true, 72));
+                    return new PayloadAndHeaders(stream.toBuilder().setSendMessage(
+                            stream.getSendMessage().toBuilder().addArtifactUpdates(artifactProto).build()).build(),
+                            headers);
+                }
+            };
+            GrpcTransport transport = peer.transport(List.of(rewriteToMixed));
+            try {
+                assertThrows(A2AClientException.class, () ->
+                        transport.openLive(LiveOpenParams.sendInput(input("rewritten-opener", null)),
+                                SpiCallOptions.defaults(), null));
+                assertEquals(0, peer.liveCalls.get(),
+                        "the post-interceptor opener gate rejects a rewritten mixed batch before call start");
+            } finally {
+                transport.close();
+            }
+        }
+    }
+
+    @Test
     void disabledFixtureCapabilityRejectsBeforeRpcCreation() throws Exception {
         try (ScriptedPeer peer = new ScriptedPeer(true, true)) {
             GrpcTransportConfig config = new GrpcTransportConfigBuilder()
@@ -399,6 +530,20 @@ class Phase5GrpcLiveTransportTest {
         Message message = Message.builder().messageId(reference).taskId(taskId).contextId(CONTEXT_ID)
                 .role(Message.Role.ROLE_USER).parts(new TextPart(reference)).build();
         return SendInputParams.from(new MessageSendParams(message, null, null));
+    }
+
+    private static SendInputParams inputWithArtifacts(String id, boolean includeMessage,
+            List<TaskArtifactUpdateEvent> updates) {
+        return SendInputParams.builder().message(includeMessage ? input(id, TASK_ID).message() : null)
+                .artifactUpdates(updates).build();
+    }
+
+    private static TaskArtifactUpdateEvent artifact(String id, String text, boolean append,
+            boolean lastChunk, long generation) {
+        return TaskArtifactUpdateEvent.builder().taskId(TASK_ID).contextId(CONTEXT_ID)
+                .artifact(Artifact.builder().artifactId(id).parts(List.of(new TextPart(text)))
+                        .role(Message.Role.ROLE_USER).build())
+                .append(append).lastChunk(lastChunk).generation(generation).build();
     }
 
     private static final class FrameSubscriber implements java.util.concurrent.Flow.Subscriber<TransportFrame> {
@@ -447,7 +592,13 @@ class Phase5GrpcLiveTransportTest {
         private final AtomicInteger requestFrames = new AtomicInteger();
         private final AtomicInteger messageFrames = new AtomicInteger();
         private final AtomicInteger responseFrames = new AtomicInteger();
+        private final java.util.concurrent.atomic.AtomicLong generation = new java.util.concurrent.atomic.AtomicLong(1);
+        private final AtomicInteger artifactFrames = new AtomicInteger();
         private final AtomicReference<String> delayedReference = new AtomicReference<>();
+        private final AtomicReference<String> withholdMessageId = new AtomicReference<>();
+        private final AtomicReference<StreamRequest> withheldRequest = new AtomicReference<>();
+        private final AtomicReference<StreamObserver<StreamResponse>> responseStream = new AtomicReference<>();
+        private final CountDownLatch withheldMessage = new CountDownLatch(1);
         private final CountDownLatch subscribeFrame = new CountDownLatch(1);
         private final CountDownLatch halfClosed = new CountDownLatch(1);
         private final List<String> versions = java.util.Collections.synchronizedList(new ArrayList<>());
@@ -480,6 +631,7 @@ class Phase5GrpcLiveTransportTest {
                         @Override
                         public StreamObserver<StreamRequest> sendLiveMessage(StreamObserver<StreamResponse> response) {
                             liveCalls.incrementAndGet();
+                            responseStream.set(response);
                             return new StreamObserver<>() {
                                 @Override
                                 public void onNext(StreamRequest request) {
@@ -498,23 +650,36 @@ class Phase5GrpcLiveTransportTest {
                                         subscribeFrame.countDown();
                                     } else if (request.hasSendMessage()) {
                                         messageFrames.incrementAndGet();
-                                        String id = request.getSendMessage().getMessage().getMessageId();
+                                        var send = request.getSendMessage();
+                                        String id = send.hasMessage() ? send.getMessage().getMessageId()
+                                                : send.getArtifactUpdatesCount() == 0 ? "empty-send"
+                                                        : send.getArtifactUpdates(0).getArtifact().getArtifactId();
                                         wireOrder.add("frame:" + id);
-                                        if (sendOpeningTask && request.getSendMessage().getMessage().getTaskId().isEmpty()) {
-                                            sendResponse(response, taskFrame(request.getSendMessage().getMessage()));
-                                        } else if (id.equals("reject-me")) {
+                                        if (sendOpeningTask && send.hasMessage() && send.getMessage().getTaskId().isEmpty()) {
+                                            sendResponse(response, taskFrame(send.getMessage()));
+                                        } else if (send.hasMessage() && id.equals(withholdMessageId.get())) {
+                                            withheldRequest.set(request);
+                                            withheldMessage.countDown();
+                                        } else if (send.hasMessage() && id.equals("reject-me")) {
                                             sendResponse(response, error(id));
-                                        } else if (delayedErrors && id.equals("missing-reference")) {
+                                        } else if (send.hasMessage() && delayedErrors && id.equals("missing-reference")) {
                                             sendResponse(response, error(null));
-                                        } else if (delayedErrors && id.equals("delayed-old")) {
+                                        } else if (send.hasMessage() && delayedErrors && id.equals("delayed-old")) {
                                             delayedReference.set(id);
-                                        } else if (delayedErrors && id.equals("new-exact")) {
+                                        } else if (send.hasMessage() && delayedErrors && id.equals("new-exact")) {
                                             sendResponse(response, error(delayedReference.get()));
-                                            sendResponse(response, update(request));
+                                            sendResponse(response, update(request, generation.incrementAndGet()));
                                         } else if (dropReplies) {
                                             // The peer accepted the frame; reply loss leaves its outcome unknown.
                                         } else {
-                                            sendResponse(response, update(request));
+                                            if (send.hasMessage()) {
+                                                sendResponse(response, update(request, generation.incrementAndGet()));
+                                            }
+                                            for (var artifact : send.getArtifactUpdatesList()) {
+                                                artifactFrames.incrementAndGet();
+                                                sendResponse(response, artifactUpdate(artifact,
+                                                        generation.incrementAndGet()));
+                                            }
                                         }
                                     }
                                 }
@@ -599,9 +764,23 @@ class Phase5GrpcLiveTransportTest {
             return messageFrames.get() >= expected;
         }
 
-        private static StreamResponse update(StreamRequest request) {
+        private void sendError(String reference) {
+            sendResponse(responseStream.get(), error(reference));
+        }
+
+        private void sendWithheldMessageUpdate() {
+            sendResponse(responseStream.get(), update(withheldRequest.get(), generation.incrementAndGet()));
+        }
+
+        private static StreamResponse update(StreamRequest request, long generation) {
             Message input = FromProto.message(request.getSendMessage().getMessage());
-            return ToProto.streamResponse(new TaskMessageUpdateEvent(TASK_ID, CONTEXT_ID, input, null, 2));
+            return ToProto.streamResponse(new TaskMessageUpdateEvent(TASK_ID, CONTEXT_ID, input, null, generation));
+        }
+
+        private static StreamResponse artifactUpdate(
+                org.a2aproject.sdk.grpc.TaskArtifactUpdateEvent supplied, long generation) {
+            var artifact = FromProto.taskArtifactUpdateEvent(supplied);
+            return ToProto.streamResponse(TaskArtifactUpdateEvent.builder(artifact).generation(generation).build());
         }
 
         private static StreamResponse error(@org.jspecify.annotations.Nullable String reference) {

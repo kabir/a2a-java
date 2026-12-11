@@ -222,14 +222,21 @@ public class AgentExecutorProducer {
             @Override
             public void executeLive(RequestContext context, AgentEmitter agentEmitter, LiveInputSession session)
                     throws A2AError {
+                Phase5LiveScenarios.EXECUTIONS.incrementAndGet();
                 PHASE5_LIVE_CONTEXT_VALUE.set(requestScopedBean.getValue());
                 session.markReady();
                 PHASE5_LIVE_READY.set(true);
                 var next = session.read().toCompletableFuture().join();
                 while (next.isPresent()) {
-                    var message = next.orElseThrow().input().message();
+                    var delivered = next.orElseThrow();
+                    Phase5LiveScenarios.recordDeliveredInput(delivered);
+                    var message = delivered.input().message();
                     if (message != null) {
                         PHASE5_LIVE_INPUT_IDS.add(message.messageId());
+                        if ("phase5:seed-agent-artifact".equals(extractTextFromMessage(message))) {
+                            agentEmitter.addArtifact(List.of(new TextPart("agent-owned seed")),
+                                    "t07a-agent-owned", "P5 live origin seed", null);
+                        }
                         if (!Phase5LiveScenarios.quietReplies) {
                             agentEmitter.sendMessage("live-input-accepted:" + message.messageId());
                         }

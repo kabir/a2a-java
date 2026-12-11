@@ -1767,24 +1767,25 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
 
         private void processSend(@Nullable String frameTenant, SendInputParams input) {
             requireTenant(frameTenant, input.tenant());
-            if (!input.artifactUpdates().isEmpty()) {
-                throw new InvalidParamsError("Live gRPC fixture accepts message-only input");
-            }
             Message message = input.message();
-            if (message == null) {
-                throw new InvalidParamsError("A message is required by the live gRPC fixture");
-            }
             if (exchange != null && exchange.isBound()) {
                 validateBoundInput(frameTenant, input, message);
-                InputModeValidator.validate(message,
-                        Objects.requireNonNull(Objects.requireNonNull(callContext).getEffectiveAgentCard()).card());
+                if (message != null) {
+                    InputModeValidator.validate(message,
+                            Objects.requireNonNull(Objects.requireNonNull(callContext).getEffectiveAgentCard()).card());
+                }
                 getRequestHandler().authorizeTaskAccess(boundTaskId, Objects.requireNonNull(callContext),
                         TaskOperation.MESSAGE_SEND_STREAM);
-                reserveReference(message.messageId());
+                if (message != null) {
+                    reserveReference(message.messageId());
+                }
                 exchange.submitInput(input);
                 return;
             }
 
+            if (message == null || !input.artifactUpdates().isEmpty()) {
+                throw new InvalidParamsError("A live gRPC opener must be a message or subscribe");
+            }
             InterfaceRegistration selected = requireFixtureRegistration(frameTenant);
             ServerCallContext context = createLiveFixtureCallContext(response, frameTenant, selected);
             InputModeValidator.validate(message, Objects.requireNonNull(context.getEffectiveAgentCard()).card());
@@ -1822,19 +1823,30 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             }
         }
 
-        private void validateBoundInput(@Nullable String frameTenant, SendInputParams input, Message message) {
+        private void validateBoundInput(@Nullable String frameTenant, SendInputParams input,
+                @Nullable Message message) {
             InterfaceRegistration selected = requireFixtureRegistration(frameTenant);
             if (!selected.equals(registration)
                     || !Objects.equals(effectiveTenant, AgentCardResolver.normalizeTenantForResolution(frameTenant))) {
                 throw new VersionNotSupportedError(null, "Live frame tenant no longer matches its fixture registration", null);
             }
-            if (message.taskId() != null && !message.taskId().isBlank()
+            if (message != null && message.taskId() != null && !message.taskId().isBlank()
                     && !message.taskId().equals(boundTaskId)) {
                 throw new InvalidParamsError("Live message task ID does not match the bound task");
             }
-            if (message.contextId() != null && !message.contextId().isBlank()
+            if (message != null && message.contextId() != null && !message.contextId().isBlank()
                     && boundContextId != null && !message.contextId().equals(boundContextId)) {
                 throw new InvalidParamsError("Live message context ID does not match the bound task");
+            }
+            for (var update : input.artifactUpdates()) {
+                if (update.taskId() != null && !update.taskId().isBlank()
+                        && !update.taskId().equals(boundTaskId)) {
+                    throw new InvalidParamsError("Live artifact task ID does not match the bound task");
+                }
+                if (update.contextId() != null && !update.contextId().isBlank()
+                        && boundContextId != null && !update.contextId().equals(boundContextId)) {
+                    throw new InvalidParamsError("Live artifact context ID does not match the bound task");
+                }
             }
         }
 
@@ -2040,10 +2052,6 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             org.a2aproject.sdk.grpc.SendMessageRequest send = frame.getSendMessage();
             if (send.hasMessage() && send.getArtifactUpdatesCount() == 0) {
                 String id = send.getMessage().getMessageId();
-                return id.isBlank() ? null : id;
-            }
-            if (!send.hasMessage() && send.getArtifactUpdatesCount() == 1) {
-                String id = send.getArtifactUpdates(0).getArtifact().getArtifactId();
                 return id.isBlank() ? null : id;
             }
             return null;

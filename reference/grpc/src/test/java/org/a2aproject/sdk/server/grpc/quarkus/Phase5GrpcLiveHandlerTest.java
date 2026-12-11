@@ -56,11 +56,13 @@ import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import org.a2aproject.sdk.common.A2AHeaders;
 import org.a2aproject.sdk.grpc.A2AServiceGrpc;
+import org.a2aproject.sdk.grpc.Artifact;
 import org.a2aproject.sdk.grpc.Part;
 import org.a2aproject.sdk.grpc.Role;
 import org.a2aproject.sdk.grpc.SendMessageRequest;
 import org.a2aproject.sdk.grpc.StreamRequest;
 import org.a2aproject.sdk.grpc.StreamResponse;
+import org.a2aproject.sdk.grpc.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.grpc.TaskState;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.AgentCardResolver;
@@ -210,6 +212,54 @@ class Phase5GrpcLiveHandlerTest {
         assertTrue(await(() -> handler.releasedAdmissions.get() == 1));
         assertEquals(1, accepted.closeCount.get());
         verify(requestHandler, org.mockito.Mockito.times(2)).onOpenLiveExchange(any());
+    }
+
+    @Test
+    void boundBatchAndArtifactOnlyInputsReachTheExchangeAndArtifactErrorsHaveNoReference() throws Exception {
+        TestLiveExchange exchange = new TestLiveExchange(new ManualPublisher());
+        RequestHandler requestHandler = requestHandler(exchange);
+        FixtureHandler handler = startFixture(requestHandler);
+        ClientObserver response = new ClientObserver();
+        StreamObserver<StreamRequest> input = openClient(response, true);
+        assertTrue(response.headers.await(5, TimeUnit.SECONDS));
+
+        input.onNext(send("bound-opener"));
+        StreamResponse baseline = response.takeFrame();
+        assertTrue(baseline.hasTask());
+
+        input.onNext(sendWithArtifact("mixed-input", baseline.getTask().getId(),
+                baseline.getTask().getContextId(), "mixed-artifact", 812));
+        assertTrue(await(() -> exchange.inputCount.get() == 1));
+        assertEquals("mixed-input", exchange.lastInput.get().message().messageId());
+        assertEquals("mixed-artifact",
+                exchange.lastInput.get().artifactUpdates().get(0).artifact().artifactId());
+
+        input.onNext(artifactOnly(baseline.getTask().getId(),
+                baseline.getTask().getContextId(), "artifact-only-id", 913));
+        assertTrue(await(() -> exchange.inputCount.get() == 2));
+        assertNull(exchange.lastInput.get().message());
+        assertEquals("artifact-only-id",
+                exchange.lastInput.get().artifactUpdates().get(0).artifact().artifactId());
+
+        input.onNext(artifactOnly("other-task", baseline.getTask().getContextId(),
+                "single-artifact-error", 1001));
+        StreamResponse rejection = response.takeFrame();
+        assertTrue(rejection.hasError());
+        assertEquals("", rejection.getError().getReferenceId(),
+                "a single artifact ID cannot identify a request-local error");
+        assertEquals(2, exchange.inputCount.get());
+
+        input.onNext(sendWithArtifact("mixed-input", baseline.getTask().getId(),
+                baseline.getTask().getContextId(), "another-artifact", 2000));
+        StreamResponse reused = response.takeFrame();
+        assertTrue(reused.hasError());
+        assertEquals("", reused.getError().getReferenceId(),
+                "artifact-bearing request errors omit the message reference too");
+        assertEquals(2, exchange.inputCount.get(), "mixed message IDs remain reserved on the exchange");
+
+        input.onCompleted();
+        response.cancel("test complete");
+        assertTrue(await(() -> handler.releasedAdmissions.get() == 1));
     }
 
     @Test
@@ -466,6 +516,28 @@ class Phase5GrpcLiveHandlerTest {
                 .setTenant(tenant).setMessage(message)).build();
     }
 
+    private static StreamRequest sendWithArtifact(String messageId, String taskId, String contextId,
+            String artifactId, long generation) {
+        var message = org.a2aproject.sdk.grpc.Message.newBuilder().setMessageId(messageId)
+                .setTaskId(taskId).setContextId(contextId).setRole(Role.ROLE_USER)
+                .addParts(Part.newBuilder().setText(messageId));
+        return StreamRequest.newBuilder().setSendMessage(SendMessageRequest.newBuilder().setMessage(message)
+                .addArtifactUpdates(artifactUpdate(taskId, contextId, artifactId, generation))).build();
+    }
+
+    private static StreamRequest artifactOnly(String taskId, String contextId, String artifactId, long generation) {
+        return StreamRequest.newBuilder().setSendMessage(SendMessageRequest.newBuilder()
+                .addArtifactUpdates(artifactUpdate(taskId, contextId, artifactId, generation))).build();
+    }
+
+    private static TaskArtifactUpdateEvent artifactUpdate(String taskId, String contextId,
+            String artifactId, long generation) {
+        return TaskArtifactUpdateEvent.newBuilder().setTaskId(taskId).setContextId(contextId)
+                .setArtifact(Artifact.newBuilder().setArtifactId(artifactId).setRole(Role.ROLE_USER)
+                        .addParts(Part.newBuilder().setText(artifactId)))
+                .setGeneration(generation).setAppend(false).setLastChunk(true).build();
+    }
+
     private static StreamRequest subscribe(Long cursor) {
         org.a2aproject.sdk.grpc.SubscribeToTaskRequest.Builder subscribe =
                 org.a2aproject.sdk.grpc.SubscribeToTaskRequest.newBuilder().setId("task-1");
@@ -551,7 +623,7 @@ class Phase5GrpcLiveHandlerTest {
         protected AgentCard getAgentCard() {
             return AgentCard.builder().name("fixture").description("fixture").version("1")
                     .supportedInterfaces(List.of())
-                    .capabilities(AgentCapabilities.builder().streaming(true).build())
+                    .capabilities(AgentCapabilities.builder().streaming(true).userArtifacts(true).build())
                     .defaultInputModes(List.of("text")).defaultOutputModes(List.of("text"))
                     .skills(List.of()).build();
         }
@@ -636,6 +708,7 @@ class Phase5GrpcLiveHandlerTest {
         private final AtomicInteger closeCount = new AtomicInteger();
         private final AtomicInteger inputCount = new AtomicInteger();
         private final AtomicReference<String> lastInputTenant = new AtomicReference<>();
+        private final AtomicReference<org.a2aproject.sdk.spec.SendInputParams> lastInput = new AtomicReference<>();
         private final CountDownLatch closedLatch = new CountDownLatch(1);
         private final @org.jspecify.annotations.Nullable CountDownLatch openerEntered;
         private final @org.jspecify.annotations.Nullable CountDownLatch allowOpenerReturn;
@@ -678,7 +751,8 @@ class Phase5GrpcLiveHandlerTest {
                 org.a2aproject.sdk.spec.SendInputParams input) {
             inputCount.incrementAndGet();
             lastInputTenant.set(input.tenant());
-            Task snapshot = baselineTask(input.message().messageId());
+            lastInput.set(input);
+            Task snapshot = baselineTask(input.message() == null ? "accepted" : input.message().messageId());
             return new org.a2aproject.sdk.server.requesthandlers.LiveAcceptanceResult(snapshot,
                     new LiveInput.BatchRange(2, 2));
         }

@@ -637,7 +637,9 @@ final class LiveSessionImpl implements LiveSession {
         frameOpeningReferenceWasObserved.remove();
         StreamError error = frame.streamError();
         if (error != null) {
-            correlateStreamError(error, sequence, openingErrorAfterDispatch);
+            if (!frame.streamErrorReferenceAmbiguous()) {
+                correlateStreamError(error, sequence, openingErrorAfterDispatch);
+            }
             return;
         }
         String frameTaskId = taskIdOf(frame.event());

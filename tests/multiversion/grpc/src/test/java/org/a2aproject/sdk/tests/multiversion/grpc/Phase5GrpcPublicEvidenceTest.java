@@ -11,10 +11,13 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Flow;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import io.grpc.Server;
 import io.grpc.netty.NettyServerBuilder;
@@ -24,6 +27,7 @@ import org.a2aproject.sdk.client.Client;
 import org.a2aproject.sdk.client.InputOutcome;
 import org.a2aproject.sdk.client.LiveSession;
 import org.a2aproject.sdk.client.LiveSessionOptions;
+import org.a2aproject.sdk.client.ObservationUpdate;
 import org.a2aproject.sdk.client.TaskObservation;
 import org.a2aproject.sdk.client.ViewSync;
 import org.a2aproject.sdk.client.config.ClientConfig;
@@ -31,17 +35,21 @@ import org.a2aproject.sdk.client.transport.grpc.GrpcManagedChannelOptions;
 import org.a2aproject.sdk.client.transport.grpc.GrpcTransport;
 import org.a2aproject.sdk.client.transport.grpc.GrpcTransportConfigBuilder;
 import org.a2aproject.sdk.client.transport.spi.LiveOpenParams;
+import org.a2aproject.sdk.client.transport.spi.TransportFrame;
 import org.a2aproject.sdk.grpc.A2AServiceGrpc;
 import org.a2aproject.sdk.grpc.StreamRequest;
 import org.a2aproject.sdk.grpc.StreamResponse;
+import org.a2aproject.sdk.grpc.utils.ProtoUtils.FromProto;
 import org.a2aproject.sdk.grpc.utils.ProtoUtils.ToProto;
 import org.a2aproject.sdk.spec.AgentCapabilities;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
+import org.a2aproject.sdk.spec.Artifact;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.MessageSendConfiguration;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
+import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskState;
 import org.a2aproject.sdk.spec.TaskStatus;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
@@ -203,6 +211,154 @@ class Phase5GrpcPublicEvidenceTest {
     }
 
     @Test
+    void artifactBatchEvidenceRemainsIndeterminateAndDeadlineReturnsSinglePermit() throws Exception {
+        try (Peer peer = new Peer(); Client client = peer.client()) {
+            LiveSession session = client.openLive(LiveOpenParams.subscribe(new ObserveTaskParams(TASK, null, null)), null,
+                    LiveSessionOptions.builder().maxPendingInputs(1).inputTimeout(Duration.ofMillis(350)).build());
+            try {
+                session.ready().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertTrue(await(() -> session.observation().currentView().sync() == ViewSync.SYNCHRONIZED));
+
+                SendInputParams mixed = SendInputParams.builder().message(message("mixed-uncertain"))
+                        .artifactUpdates(List.of(artifact("socket-chain", "first", false, false, 700))).build();
+                InputOutcome mixedOutcome = session.sendInput(mixed, null).result().toCompletableFuture()
+                        .get(5, TimeUnit.SECONDS);
+                assertEquals(InputOutcome.Kind.INDETERMINATE, mixedOutcome.kind(),
+                        "the message event cannot establish whole-batch commitment");
+                assertEquals(1, peer.inputs.get());
+                assertEquals(List.of("mixed-uncertain"), peer.messageIds);
+
+                SendInputParams chunks = SendInputParams.builder().artifactUpdates(List.of(
+                        artifact("socket-chain", "chunk-one", true, false, 800),
+                        artifact("socket-chain", "chunk-two", true, true, 801))).build();
+                InputOutcome chunksOutcome = session.sendInput(chunks, null).result().toCompletableFuture()
+                        .get(5, TimeUnit.SECONDS);
+                assertEquals(InputOutcome.Kind.INDETERMINATE, chunksOutcome.kind());
+                assertEquals(2, peer.inputs.get());
+                assertEquals(List.of("mixed-uncertain"), peer.messageIds);
+
+                InputOutcome fresh = session.sendInput(input("fresh-after-artifacts", null), null)
+                        .result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertEquals(InputOutcome.Kind.COMMITTED, fresh.kind(), "cause=" + fresh.cause()
+                        + ", sync=" + session.observation().currentView().sync()
+                        + ", generation=" + session.observation().currentView().throughGeneration()
+                        + ", message IDs=" + peer.messageIds + ", response generation=" + peer.generation.get());
+                assertEquals(InputOutcome.Evidence.EXACT_MESSAGE_UPDATE, fresh.evidence());
+                assertEquals(3, peer.inputs.get());
+                assertEquals(List.of("mixed-uncertain", "fresh-after-artifacts"), peer.messageIds);
+                assertEquals(1, peer.messageIds.stream().filter("mixed-uncertain"::equals).count());
+                assertEquals(3, peer.artifactIds.size());
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    @Test
+    void delayedArtifactErrorCannotRejectCollidingMessageAfterArtifactHandleExpires() throws Exception {
+        try (Peer peer = new Peer(); Client client = peer.client()) {
+            peer.delayedArtifactCollisionId.set("shared");
+            LiveSession session = client.openLive(LiveOpenParams.subscribe(new ObserveTaskParams(TASK, null, null)), null,
+                    LiveSessionOptions.builder().maxPendingInputs(1).inputTimeout(Duration.ofSeconds(1)).build());
+            List<ObservationUpdate> updates = new CopyOnWriteArrayList<>();
+            session.observation().updates().subscribe(new Flow.Subscriber<>() {
+                @Override public void onSubscribe(Flow.Subscription subscription) { subscription.request(Long.MAX_VALUE); }
+                @Override public void onNext(ObservationUpdate update) { updates.add(update); }
+                @Override public void onError(Throwable failure) { }
+                @Override public void onComplete() { }
+            });
+            try {
+                session.ready().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertTrue(await(() -> session.observation().currentView().sync() == ViewSync.SYNCHRONIZED));
+
+                SendInputParams artifactInput = SendInputParams.builder()
+                        .artifactUpdates(List.of(artifact("shared", "late artifact", false, true, 9001))).build();
+                InputOutcome artifactOutcome = session.sendInput(artifactInput, null).result().toCompletableFuture()
+                        .get(5, TimeUnit.SECONDS);
+                assertEquals(InputOutcome.Kind.INDETERMINATE, artifactOutcome.kind());
+                assertTrue(peer.sharedArtifactReceived.await(5, TimeUnit.SECONDS));
+
+                var messageHandle = session.sendInput(input("shared", null), null);
+                assertTrue(peer.sharedMessageReceived.await(5, TimeUnit.SECONDS));
+                assertFalse(messageHandle.result().toCompletableFuture().isDone());
+
+                peer.sendDelayedArtifactError();
+                peer.sendErrorBarrier();
+                assertTrue(await(() -> updates.stream().anyMatch(update ->
+                        update.event() instanceof TaskArtifactUpdateEvent event
+                                && "error-publication-barrier".equals(event.artifact().artifactId()))),
+                        "the barrier is observed only after the preceding StreamError was processed");
+                assertFalse(messageHandle.result().toCompletableFuture().isDone(),
+                        "the delayed artifact error remains observable but cannot reject the message");
+
+                peer.sendSharedMessageUpdate();
+                InputOutcome messageOutcome = messageHandle.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertEquals(InputOutcome.Kind.COMMITTED, messageOutcome.kind());
+                assertEquals(InputOutcome.Evidence.EXACT_MESSAGE_UPDATE, messageOutcome.evidence());
+                assertEquals(2, peer.inputs.get());
+                assertEquals(List.of("shared"), peer.artifactIds);
+                assertEquals(List.of("shared"), peer.messageIds);
+            } finally { session.close(); }
+        }
+    }
+
+    @Test
+    void delayedWhitespaceArtifactErrorLeavesMessageIndeterminateAndExchangeUsable() throws Exception {
+        try (Peer peer = new Peer(); Client client = peer.client()) {
+            peer.delayedArtifactCollisionId.set(" ");
+            LiveSession session = client.openLive(LiveOpenParams.subscribe(new ObserveTaskParams(TASK, null, null)), null,
+                    LiveSessionOptions.builder().maxPendingInputs(1).inputTimeout(Duration.ofSeconds(1)).build());
+            List<ObservationUpdate> updates = new CopyOnWriteArrayList<>();
+            session.observation().updates().subscribe(new Flow.Subscriber<>() {
+                @Override public void onSubscribe(Flow.Subscription subscription) { subscription.request(Long.MAX_VALUE); }
+                @Override public void onNext(ObservationUpdate update) { updates.add(update); }
+                @Override public void onError(Throwable failure) { }
+                @Override public void onComplete() { }
+            });
+            try {
+                session.ready().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertTrue(await(() -> session.observation().currentView().sync() == ViewSync.SYNCHRONIZED));
+                List<TransportFrame> streamErrors = captureTransportErrors(session);
+
+                SendInputParams artifactInput = SendInputParams.builder()
+                        .artifactUpdates(List.of(artifact(" ", "late whitespace artifact", false, true, 9001))).build();
+                InputOutcome artifactOutcome = session.sendInput(artifactInput, null).result().toCompletableFuture()
+                        .get(5, TimeUnit.SECONDS);
+                assertEquals(InputOutcome.Kind.INDETERMINATE, artifactOutcome.kind());
+                assertTrue(peer.sharedArtifactReceived.await(5, TimeUnit.SECONDS));
+
+                var messageHandle = session.sendInput(input(" ", null), null);
+                assertTrue(peer.sharedMessageReceived.await(5, TimeUnit.SECONDS));
+                assertFalse(messageHandle.result().toCompletableFuture().isDone());
+
+                peer.sendDelayedArtifactError();
+                peer.sendErrorBarrier();
+                assertTrue(await(() -> updates.stream().anyMatch(update ->
+                        update.event() instanceof TaskArtifactUpdateEvent event
+                                && "error-publication-barrier".equals(event.artifact().artifactId()))),
+                        "the barrier is observed after the preceding StreamError was processed");
+                assertTrue(streamErrors.stream().anyMatch(frame -> frame.streamError() != null
+                        && " ".equals(frame.streamError().referenceId())
+                        && frame.streamErrorReferenceAmbiguous()),
+                        "the delayed whitespace-ID StreamError remains observable as ambiguous");
+                assertFalse(messageHandle.result().toCompletableFuture().isDone(),
+                        "the delayed whitespace-ID error remains observable without rejecting the message");
+
+                InputOutcome messageOutcome = messageHandle.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertEquals(InputOutcome.Kind.INDETERMINATE, messageOutcome.kind());
+                assertTrue(messageOutcome.cause() instanceof java.util.concurrent.TimeoutException);
+                InputOutcome fresh = session.sendInput(input("fresh-after-whitespace", null), null).result()
+                        .toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertEquals(InputOutcome.Kind.COMMITTED, fresh.kind());
+                assertEquals(InputOutcome.Evidence.EXACT_MESSAGE_UPDATE, fresh.evidence());
+                assertEquals(3, peer.inputs.get());
+                assertEquals(List.of(" "), peer.artifactIds);
+                assertEquals(List.of(" ", "fresh-after-whitespace"), peer.messageIds);
+            } finally { session.close(); }
+        }
+    }
+
+    @Test
     void unopenedPeerFailsPublicReadinessOnOpeningTimeout() throws Exception {
         try (Peer peer = new Peer(); Client client = peer.client()) {
             peer.silent.set(true);
@@ -217,11 +373,22 @@ class Phase5GrpcPublicEvidenceTest {
     }
 
     private static SendInputParams input(String id, Long generation) {
-        Message message = Message.builder().messageId(id).taskId(TASK).contextId(CONTEXT)
-                .role(Message.Role.ROLE_USER).parts(new TextPart(id)).build();
-        return SendInputParams.builder().message(message)
+        return SendInputParams.builder().message(message(id))
                 .configuration(generation == null ? null : MessageSendConfiguration.builder().ifGenerationMatch(generation).build())
                 .build();
+    }
+
+    private static Message message(String id) {
+        return Message.builder().messageId(id).taskId(TASK).contextId(CONTEXT)
+                .role(Message.Role.ROLE_USER).parts(new TextPart(id)).build();
+    }
+
+    private static TaskArtifactUpdateEvent artifact(String id, String text, boolean append,
+            boolean lastChunk, long generation) {
+        return TaskArtifactUpdateEvent.builder().taskId(TASK).contextId(CONTEXT)
+                .artifact(Artifact.builder().artifactId(id).parts(List.of(new TextPart(text)))
+                        .role(Message.Role.ROLE_USER).build())
+                .append(append).lastChunk(lastChunk).generation(generation).build();
     }
 
     private static StreamResponse status(long generation) {
@@ -231,6 +398,13 @@ class Phase5GrpcPublicEvidenceTest {
 
     private static StreamResponse update(String id, long generation) {
         return ToProto.streamResponse(new TaskMessageUpdateEvent(TASK, CONTEXT, input(id, null).message(), null, generation));
+    }
+
+        private static StreamResponse artifactUpdate(
+                org.a2aproject.sdk.grpc.TaskArtifactUpdateEvent supplied, long generation) {
+            TaskArtifactUpdateEvent event = TaskArtifactUpdateEvent.builder(
+                    FromProto.taskArtifactUpdateEvent(supplied)).generation(generation).build();
+        return ToProto.streamResponse(event);
     }
 
     private static boolean await(java.util.function.BooleanSupplier condition) throws InterruptedException {
@@ -245,6 +419,27 @@ class Phase5GrpcPublicEvidenceTest {
         Field f = object.getClass().getDeclaredField(name);
         f.setAccessible(true);
         return f.get(object);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<TransportFrame> captureTransportErrors(LiveSession session) throws Exception {
+        Object transport = field(session, "transport");
+        Object observation = field(transport, "observation");
+        Field subscriberField = observation.getClass().getDeclaredField("subscriber");
+        subscriberField.setAccessible(true);
+        Flow.Subscriber<? super TransportFrame> delegate =
+                (Flow.Subscriber<? super TransportFrame>) subscriberField.get(observation);
+        List<TransportFrame> errors = new CopyOnWriteArrayList<>();
+        subscriberField.set(observation, new Flow.Subscriber<TransportFrame>() {
+            @Override public void onSubscribe(Flow.Subscription subscription) { delegate.onSubscribe(subscription); }
+            @Override public void onNext(TransportFrame frame) {
+                if (frame.streamError() != null) { errors.add(frame); }
+                delegate.onNext(frame);
+            }
+            @Override public void onError(Throwable failure) { delegate.onError(failure); }
+            @Override public void onComplete() { delegate.onComplete(); }
+        });
+        return errors;
     }
 
     private static final class Gate {
@@ -289,9 +484,15 @@ class Phase5GrpcPublicEvidenceTest {
         private final AtomicReference<StreamObserver<StreamResponse>> live = new AtomicReference<>();
         private final AtomicReference<StreamObserver<StreamResponse>> ordinary = new AtomicReference<>();
         private final AtomicInteger inputs = new AtomicInteger();
+        private final List<String> messageIds = new CopyOnWriteArrayList<>();
+        private final List<String> artifactIds = new CopyOnWriteArrayList<>();
+        private final AtomicLong generation = new AtomicLong(1);
         private final AtomicInteger openers = new AtomicInteger();
         private final AtomicReference<StreamRequest> openingRequest = new AtomicReference<>();
         private final AtomicBoolean silent = new AtomicBoolean();
+        private final AtomicReference<String> delayedArtifactCollisionId = new AtomicReference<>();
+        private final CountDownLatch sharedArtifactReceived = new CountDownLatch(1);
+        private final CountDownLatch sharedMessageReceived = new CountDownLatch(1);
         private final CountDownLatch eof = new CountDownLatch(1);
         private final Server server;
         Peer() throws Exception {
@@ -313,8 +514,29 @@ class Phase5GrpcPublicEvidenceTest {
                                 if (!silent.get()) { response.onNext(task()); }
                             } else {
                                 inputs.incrementAndGet();
-                                response.onNext(update(request.getSendMessage().getMessage().getMessageId(),
-                                        request.getSendMessage().getMessage().getMessageId().equals("fresh") ? 3 : 2));
+                                var send = request.getSendMessage();
+                                if (send.hasMessage()) {
+                                    String id = send.getMessage().getMessageId();
+                                    messageIds.add(id);
+                                    if (id.equals(delayedArtifactCollisionId.get())) {
+                                        sharedMessageReceived.countDown();
+                                        return;
+                                    }
+                                    long nextGeneration = generation.incrementAndGet();
+                                    if (id.equals("fresh")) {
+                                        nextGeneration = generation.accumulateAndGet(3, Math::max);
+                                    }
+                                    response.onNext(update(id, nextGeneration));
+                                }
+                                for (var update : send.getArtifactUpdatesList()) {
+                                    String id = update.getArtifact().getArtifactId();
+                                    artifactIds.add(id);
+                                    if (id.equals(delayedArtifactCollisionId.get())) {
+                                        sharedArtifactReceived.countDown();
+                                        continue;
+                                    }
+                                    response.onNext(artifactUpdate(update, generation.incrementAndGet()));
+                                }
                             }
                         }
                         @Override public void onError(Throwable failure) { }
@@ -324,15 +546,32 @@ class Phase5GrpcPublicEvidenceTest {
             }).build().start();
         }
         private static StreamResponse task() {
+            return taskAtGeneration(1);
+        }
+        private static StreamResponse taskAtGeneration(long generation) {
             return StreamResponse.newBuilder().setTask(org.a2aproject.sdk.grpc.Task.newBuilder()
-                    .setId(TASK).setContextId(CONTEXT).setGeneration(1)
+                    .setId(TASK).setContextId(CONTEXT).setGeneration(generation)
                     .setStatus(org.a2aproject.sdk.grpc.TaskStatus.newBuilder()
                             .setState(org.a2aproject.sdk.grpc.TaskState.TASK_STATE_WORKING))).build();
+        }
+        void sendDelayedArtifactError() {
+            live.get().onNext(StreamResponse.newBuilder().setError(
+                    org.a2aproject.sdk.grpc.StreamError.newBuilder().setTaskId(TASK)
+                            .setCode("INVALID_ARGUMENT").setMessage("delayed artifact error")
+                            .setReferenceId(delayedArtifactCollisionId.get())).build());
+        }
+        void sendErrorBarrier() {
+            live.get().onNext(artifactUpdate(ToProto.taskArtifactUpdateEvent(artifact(
+                    "error-publication-barrier", "barrier", false, true, 0)), generation.incrementAndGet()));
+        }
+        void sendSharedMessageUpdate() {
+            live.get().onNext(update("shared", generation.incrementAndGet()));
         }
         Client client() {
             AgentInterface descriptor = new AgentInterface("GRPC", "localhost:" + server.getPort(), null, "1.1");
             AgentCard card = AgentCard.builder().name("socket").description("socket").version("test")
-                    .supportedInterfaces(List.of(descriptor)).capabilities(AgentCapabilities.builder().streaming(true).build())
+                    .supportedInterfaces(List.of(descriptor)).capabilities(
+                            AgentCapabilities.builder().streaming(true).userArtifacts(true).build())
                     .defaultInputModes(List.of("text")).defaultOutputModes(List.of("text")).skills(List.of()).build();
             return Client.builder(card).withTransport(GrpcTransport.class, new GrpcTransportConfigBuilder()
                     .managedChannel(GrpcManagedChannelOptions.builder().usePlaintext().build()).enableLiveFixture())

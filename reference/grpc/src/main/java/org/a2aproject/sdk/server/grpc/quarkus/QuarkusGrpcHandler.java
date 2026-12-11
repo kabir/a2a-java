@@ -31,7 +31,9 @@ import org.a2aproject.sdk.server.util.CdiUtils;
 import org.a2aproject.sdk.server.util.async.Internal;
 import org.a2aproject.sdk.server.version.InterfaceRegistration;
 import org.a2aproject.sdk.server.version.InterfaceRegistrationResolver;
+import org.a2aproject.sdk.spec.AgentCapabilities;
 import org.a2aproject.sdk.spec.AgentCard;
+import org.a2aproject.sdk.server.tasks.ExecutionClaimAuthority;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
 import org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys;
@@ -114,6 +116,9 @@ public class QuarkusGrpcHandler extends GrpcHandler {
 
     @Inject
     @Nullable Instance<TaskAuthorityConfiguration> taskAuthority;
+
+    @Inject
+    @Nullable Instance<ExecutionClaimAuthority> executionClaimAuthority;
 
     @Inject
     ThreadContext threadContext;
@@ -244,7 +249,19 @@ public class QuarkusGrpcHandler extends GrpcHandler {
             throw new IllegalStateException("Live gRPC fixture requires streaming capability for tuple (GRPC, "
                     + registration.endpoint() + ", " + registration.tenant() + ", 1.1)");
         }
-        return AgentCard.builder(card).supportedInterfaces(registration.supportedInterfaces()).build();
+        boolean liveCohortEnabled = executionClaimAuthority != null && executionClaimAuthority.isResolvable()
+                && executionClaimAuthority.get().liveCohortEnabled();
+        return effectiveLiveFixtureAgentCard(card, registration, liveCohortEnabled);
+    }
+
+    static AgentCard effectiveLiveFixtureAgentCard(AgentCard card, InterfaceRegistration registration,
+            boolean liveCohortEnabled) {
+        AgentCapabilities capabilities = card.capabilities();
+        AgentCapabilities fixtureCapabilities = new AgentCapabilities(capabilities.streaming(),
+                capabilities.pushNotifications(), capabilities.extendedAgentCard(), capabilities.extensions(),
+                liveCohortEnabled);
+        return AgentCard.builder(card).capabilities(fixtureCapabilities)
+                .supportedInterfaces(registration.supportedInterfaces()).build();
     }
 
     @Override

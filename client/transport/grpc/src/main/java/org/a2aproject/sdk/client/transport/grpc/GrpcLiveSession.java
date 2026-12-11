@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -57,6 +58,8 @@ import org.jspecify.annotations.Nullable;
 
 /** One generated gRPC duplex call for the opt-in process-local 1.1 live fixture. */
 final class GrpcLiveSession implements TransportLiveSession {
+    private static final int MAX_DISPATCHED_ARTIFACT_REFERENCES = 4096;
+
     private final Object lock = new Object();
     private final A2AServiceStub baseStub;
     private final StreamRequest opener;
@@ -76,10 +79,12 @@ final class GrpcLiveSession implements TransportLiveSession {
     private final Deque<PendingWrite> writes = new ArrayDeque<>();
     private final Set<PendingWrite> activeWrites = ConcurrentHashMap.newKeySet();
     private final Map<String, PendingWrite> byReference = new ConcurrentHashMap<>();
+    private final Set<String> dispatchedArtifactReferences = new HashSet<>();
     private final CompletableFuture<Void> halfCloseResult = new CompletableFuture<>();
     private boolean inputClosed;
     private boolean draining;
     private boolean halfCloseSent;
+    private boolean artifactReferenceTrackingOverflowed;
 
     GrpcLiveSession(A2AServiceStub stub, StreamRequest opener, SpiCallOptions options, String tenant,
             Map<String, String> headers, Map<String, String> authenticationHeaders,
@@ -96,14 +101,14 @@ final class GrpcLiveSession implements TransportLiveSession {
                 : null;
         if (openingInput != null) {
             PendingWrite openingWrite = new PendingWrite(openingInput, opener, inputTaskIdFromOpener(),
-                    opener.getSendMessage().getMessage().getMessageId(), true);
+                    opener.getSendMessage().getMessage().getMessageId(), true, true);
             writes.add(openingWrite);
             String openingReference = opener.getSendMessage().getMessage().getMessageId();
             if (!openingReference.isEmpty()) {
                 byReference.put(openingReference, openingWrite);
             }
         } else {
-            writes.add(new PendingWrite(null, opener, opener.getSubscribe().getId(), null, true));
+            writes.add(new PendingWrite(null, opener, opener.getSubscribe().getId(), null, true, false));
         }
         activeObservations.add(observation);
         observation.completion().whenComplete((end, failure) -> {
@@ -252,8 +257,8 @@ final class GrpcLiveSession implements TransportLiveSession {
         try {
             Objects.requireNonNull(params, "params");
             Objects.requireNonNull(callOptions, "callOptions");
-            if (params.message() == null || !params.artifactUpdates().isEmpty()) {
-                throw new A2AClientException("The gRPC live fixture supports message-only inputs");
+            if (params.message() == null && params.artifactUpdates().isEmpty()) {
+                throw new A2AClientException("A live input must contain a message or artifact update");
             }
             if (params.tenant() != null && !params.tenant().isBlank() && !tenant.equals(params.tenant())) {
                 throw new A2AClientException("Live input tenant conflicts with the frozen gRPC call tenant");
@@ -266,7 +271,9 @@ final class GrpcLiveSession implements TransportLiveSession {
             }
             StreamRequest request = ToProto.streamRequest(new org.a2aproject.sdk.spec.StreamRequest(tenant,
                     new org.a2aproject.sdk.spec.StreamRequest.Send(params)));
-            pending = new PendingWrite(input, request, inputTaskId(params), params.message().messageId(), false);
+            String reference = params.message() == null ? null : params.message().messageId();
+            boolean messageOnly = params.message() != null && params.artifactUpdates().isEmpty();
+            pending = new PendingWrite(input, request, inputTaskId(params), reference, false, messageOnly);
             holder.set(pending);
         } catch (RuntimeException | TimeoutException failure) {
             input.seal(failure instanceof TimeoutException ? TransportInput.DispatchDecision.DEADLINE_EXPIRED
@@ -283,7 +290,7 @@ final class GrpcLiveSession implements TransportLiveSession {
                 return;
             }
             activeWrites.add(pending);
-            if (pending.reference != null) {
+            if (pending.messageOnly && pending.reference != null) {
                 byReference.putIfAbsent(pending.reference, pending);
             }
             writes.add(pending);
@@ -351,10 +358,13 @@ final class GrpcLiveSession implements TransportLiveSession {
     }
 
     private static @Nullable String inputTaskId(SendInputParams params) {
-        return params.message() == null ? null : params.message().taskId();
+        if (params.message() != null) {
+            return params.message().taskId();
+        }
+        return params.artifactUpdates().isEmpty() ? null : params.artifactUpdates().get(0).taskId();
     }
 
-    private void recordEvidenceBeforePublication(TransportFrame frame) {
+    private TransportFrame recordEvidenceBeforePublication(TransportFrame frame) {
         long sequence = responseSequence.incrementAndGet();
         if (opener.hasSubscribe() && matchesSubscriptionTaskEvidence(frame.event())) {
             subscriptionBoundEvidence.set(true);
@@ -373,19 +383,54 @@ final class GrpcLiveSession implements TransportLiveSession {
         } else if (frame.streamError() != null) {
             StreamError error = frame.streamError();
             String reference = error.referenceId();
-            PendingWrite pending = reference == null ? null : byReference.get(reference);
-            if (pending != null && pending.input != null && pending.input.wasDispatched()
-                    && sequence > pending.dispatchSequence
-                    && (error.taskId() == null || pending.taskId == null || error.taskId().equals(pending.taskId))) {
-                String taskId = error.taskId() != null ? error.taskId() : pending.taskId;
-                if (taskId != null) {
-                    pending.input.complete(TransportInputResult.rejected(taskId, Objects.requireNonNull(reference),
-                            new A2AClientException("Live input rejected (" + error.code() + ")")));
+            boolean ambiguousReference = false;
+            if (reference != null) {
+                synchronized (lock) {
+                    ambiguousReference = artifactReferenceTrackingOverflowed
+                            || dispatchedArtifactReferences.contains(reference);
                 }
+                if (!ambiguousReference) {
+                    PendingWrite pending = byReference.get(reference);
+                    if (pending != null && pending.input != null && pending.input.wasDispatched()
+                            && sequence > pending.dispatchSequence
+                            && (error.taskId() == null || pending.taskId == null
+                                    || error.taskId().equals(pending.taskId))) {
+                        String taskId = error.taskId() != null ? error.taskId() : pending.taskId;
+                        if (taskId != null) {
+                            pending.input.complete(TransportInputResult.rejected(taskId,
+                                    Objects.requireNonNull(reference),
+                                    new A2AClientException("Live input rejected (" + error.code() + ")")));
+                        }
+                    }
+                }
+            }
+            if (ambiguousReference) {
+                frame = new TransportFrame(null, false, List.of(), error, frame.encodedSizeBytes(), true);
             }
         }
         if (frameGeneration > 0) {
             observedGeneration.accumulateAndGet(frameGeneration, Math::max);
+        }
+        return frame;
+    }
+
+    private void recordDispatchedArtifactReferences(StreamRequest request) {
+        if (!request.hasSendMessage()) {
+            return;
+        }
+        synchronized (lock) {
+            for (var update : request.getSendMessage().getArtifactUpdatesList()) {
+                String reference = update.getArtifact().getArtifactId();
+                if (reference.isEmpty() || dispatchedArtifactReferences.contains(reference)) {
+                    continue;
+                }
+                if (dispatchedArtifactReferences.size() == MAX_DISPATCHED_ARTIFACT_REFERENCES) {
+                    // Fail closed for every referenced error from now on: old and untracked IDs are ambiguous.
+                    artifactReferenceTrackingOverflowed = true;
+                    return;
+                }
+                dispatchedArtifactReferences.add(reference);
+            }
         }
     }
 
@@ -469,6 +514,7 @@ final class GrpcLiveSession implements TransportLiveSession {
                     continue;
                 }
                 try {
+                    recordDispatchedArtifactReferences(pending.request);
                     stream.onNext(pending.request);
                 } catch (RuntimeException | Error failure) {
                     if (pending.input != null) {
@@ -579,7 +625,7 @@ final class GrpcLiveSession implements TransportLiveSession {
         synchronized (lock) {
             removed = writes.remove(pending);
             activeWrites.remove(pending);
-            if (pending.reference != null) {
+            if (pending.messageOnly && pending.reference != null) {
                 byReference.remove(pending.reference, pending);
             }
         }
@@ -593,17 +639,19 @@ final class GrpcLiveSession implements TransportLiveSession {
         private final StreamRequest request;
         private final @Nullable String taskId;
         private final @Nullable String reference;
+        private final boolean messageOnly;
         private long dispatchSequence = -1;
         private long generationWatermark;
         private final boolean opening;
 
         private PendingWrite(@Nullable TransportInput input, StreamRequest request, @Nullable String taskId,
-                @Nullable String reference, boolean opening) {
+                @Nullable String reference, boolean opening, boolean messageOnly) {
             this.input = input;
             this.request = request;
             this.taskId = taskId;
             this.reference = reference;
             this.opening = opening;
+            this.messageOnly = messageOnly;
         }
     }
 }

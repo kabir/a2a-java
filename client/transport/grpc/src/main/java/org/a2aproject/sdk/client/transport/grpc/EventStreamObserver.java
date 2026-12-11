@@ -5,6 +5,7 @@ import static org.a2aproject.sdk.grpc.utils.ProtoUtils.FromProto;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
@@ -28,7 +29,7 @@ public class EventStreamObserver implements ClientResponseObserver<Object, Strea
     private final AtomicReference<ClientCallStreamObserver<Object>> responseStream = new AtomicReference<>();
     private final AtomicBoolean cancellationRequested;
     private final AtomicBoolean terminal = new AtomicBoolean();
-    private final @Nullable Consumer<TransportFrame> beforePublish;
+    private final @Nullable Function<TransportFrame, TransportFrame> beforePublish;
 
     /** Retains the historic 1.0 observer contract. */
     public EventStreamObserver(Consumer<StreamingEventKind> eventHandler,
@@ -53,7 +54,7 @@ public class EventStreamObserver implements ClientResponseObserver<Object, Strea
     }
 
     EventStreamObserver(String protocolVersion, TransportObservation observation,
-            AtomicBoolean cancellationRequested, @Nullable Consumer<TransportFrame> beforePublish) {
+            AtomicBoolean cancellationRequested, @Nullable Function<TransportFrame, TransportFrame> beforePublish) {
         this.eventHandler = null;
         this.errorHandler = null;
         this.protocolVersion = protocolVersion;
@@ -99,18 +100,18 @@ public class EventStreamObserver implements ClientResponseObserver<Object, Strea
             DecodeNotes notes = known.notes();
             TransportFrame frame = new TransportFrame(known.event(), notes.unknownSkipped(),
                     notes.skippedTimelineGenerations(), null, response.getSerializedSize());
-            beforePublish(frame);
+            frame = beforePublish(frame);
             accepted = observation.publish(frame);
         } else if (decoded instanceof StreamDecodeResult.Ignored ignored) {
             DecodeNotes notes = ignored.notes();
             TransportFrame frame = new TransportFrame(null, true, notes.skippedTimelineGenerations(),
                     null, response.getSerializedSize());
-            beforePublish(frame);
+            frame = beforePublish(frame);
             accepted = observation.publish(frame);
         } else if (decoded instanceof StreamDecodeResult.LocalRejection rejection) {
             TransportFrame frame = new TransportFrame(null, false, java.util.List.of(), rejection.error(),
                     response.getSerializedSize());
-            beforePublish(frame);
+            frame = beforePublish(frame);
             accepted = observation.publish(frame);
         } else {
             Throwable cause = ((StreamDecodeResult.Malformed) decoded).cause();
@@ -128,10 +129,11 @@ public class EventStreamObserver implements ClientResponseObserver<Object, Strea
         }
     }
 
-    private void beforePublish(TransportFrame frame) {
+    private TransportFrame beforePublish(TransportFrame frame) {
         if (beforePublish != null) {
-            beforePublish.accept(frame);
+            return beforePublish.apply(frame);
         }
+        return frame;
     }
 
     private void legacyOnNext(StreamResponse response) {

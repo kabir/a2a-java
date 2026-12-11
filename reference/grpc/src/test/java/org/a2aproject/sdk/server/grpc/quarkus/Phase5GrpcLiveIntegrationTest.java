@@ -1,5 +1,6 @@
 package org.a2aproject.sdk.server.grpc.quarkus;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -31,6 +32,7 @@ import org.a2aproject.sdk.grpc.StreamRequest;
 import org.a2aproject.sdk.grpc.StreamResponse;
 import org.a2aproject.sdk.server.agentexecution.AgentExecutor;
 import org.a2aproject.sdk.server.agentexecution.LiveAgentExecutor;
+import org.a2aproject.sdk.server.PublicAgentCard;
 import org.a2aproject.sdk.server.apps.common.AgentExecutorProducer;
 import org.a2aproject.sdk.server.tasks.AtomicTaskStore;
 import org.a2aproject.sdk.server.tasks.TaskStore;
@@ -53,6 +55,10 @@ class Phase5GrpcLiveIntegrationTest {
 
     @Inject
     TaskStore taskStore;
+
+    @Inject
+    @PublicAgentCard
+    org.a2aproject.sdk.spec.AgentCard publicAgentCard;
 
     @Inject
     AgentExecutor agentExecutor;
@@ -81,7 +87,14 @@ class Phase5GrpcLiveIntegrationTest {
         credentials.put(VERSION, "1.0");
         A2AServiceGrpc.A2AServiceBlockingStub authenticated = A2AServiceGrpc.newBlockingStub(channel)
                 .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(credentials));
+        assertFalse(publicAgentCard.capabilities().userArtifacts(),
+                "ordinary public discovery retains the producer's userArtifacts=false value");
+        assertFalse(publicAgentCard.supportedInterfaces().stream()
+                .anyMatch(descriptor -> PRIVATE_ENDPOINT.equals(descriptor.url())));
+
         AgentCard extended = authenticated.getExtendedAgentCard(GetExtendedAgentCardRequest.getDefaultInstance());
+        assertFalse(extended.getCapabilities().getUserArtifacts(),
+                "authenticated extended discovery retains the ordinary card capability");
         assertFalse(extended.getSupportedInterfacesList().stream()
                 .anyMatch(descriptor -> PRIVATE_ENDPOINT.equals(descriptor.getUrl())));
 
@@ -110,6 +123,32 @@ class Phase5GrpcLiveIntegrationTest {
                 .anyMatch(message -> "p5-later".equals(message.messageId()))),
                 "the later duplex frame is committed through the real T02 exchange");
 
+        long beforeArtifact = taskStore.get(taskId).generation();
+        input.onNext(sendArtifact(taskId, contextId, "p5-raw-forged-generation", "first", false,
+                7_000_001L));
+        assertTrue(await(() -> taskStore.get(taskId).artifacts().stream()
+                .anyMatch(artifact -> artifact.artifactId().equals("p5-raw-forged-generation")
+                        && artifact.parts().size() == 1)), "the raw artifact create is accepted");
+        var firstArtifactTask = taskStore.get(taskId);
+        var firstArtifact = firstArtifactTask.artifacts().stream()
+                .filter(artifact -> artifact.artifactId().equals("p5-raw-forged-generation")).findFirst().orElseThrow();
+        assertEquals(beforeArtifact + 1, firstArtifactTask.generation());
+        assertEquals(beforeArtifact + 1, firstArtifact.startGeneration());
+        assertEquals(beforeArtifact + 1, firstArtifact.endGeneration());
+
+        input.onNext(sendArtifact(taskId, contextId, "p5-raw-forged-generation", "second", true,
+                7_000_002L));
+        assertTrue(await(() -> taskStore.get(taskId).artifacts().stream()
+                .anyMatch(artifact -> artifact.artifactId().equals("p5-raw-forged-generation")
+                        && artifact.parts().size() == 2)), "the raw artifact append is accepted");
+        var afterAppend = taskStore.get(taskId);
+        var appended = afterAppend.artifacts().stream()
+                .filter(artifact -> artifact.artifactId().equals("p5-raw-forged-generation")).findFirst().orElseThrow();
+        assertEquals(beforeArtifact + 2, afterAppend.generation(),
+                "the authority advances once per artifact event, not to client supplied stamps");
+        assertEquals(beforeArtifact + 1, appended.startGeneration());
+        assertEquals(beforeArtifact + 2, appended.endGeneration());
+
         observer.cancel("integration complete");
         assertTrue(await(() -> GrpcRequestContextLeaseInterceptor.activeLeaseCount() == 0),
                 "cancellation releases the Quarkus request-context lease (active leases: "
@@ -127,6 +166,17 @@ class Phase5GrpcLiveIntegrationTest {
             message.setContextId(contextId);
         }
         return StreamRequest.newBuilder().setSendMessage(SendMessageRequest.newBuilder().setMessage(message)).build();
+    }
+
+    private static StreamRequest sendArtifact(String taskId, String contextId, String artifactId, String text,
+            boolean append, long suppliedGeneration) {
+        var artifact = org.a2aproject.sdk.grpc.Artifact.newBuilder().setArtifactId(artifactId)
+                .addParts(Part.newBuilder().setText(text)).setRole(Role.ROLE_USER).build();
+        var update = org.a2aproject.sdk.grpc.TaskArtifactUpdateEvent.newBuilder().setTaskId(taskId)
+                .setContextId(contextId).setArtifact(artifact).setAppend(append).setLastChunk(true)
+                .setGeneration(suppliedGeneration).build();
+        return StreamRequest.newBuilder().setSendMessage(SendMessageRequest.newBuilder()
+                .addArtifactUpdates(update)).build();
     }
 
     private static boolean await(java.util.function.BooleanSupplier condition) throws InterruptedException {
