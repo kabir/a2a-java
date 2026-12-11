@@ -24,6 +24,19 @@ import org.junit.jupiter.api.Test;
 class Phase2CodecTest {
 
     @Test
+    void ordinarySelected11AndLegacyRequestsKeepTheirExistingLenientDecoding() throws Exception {
+        String request =
+                "{jsonrpc:'2.0',id:'ordinary',method:'GetTask',params:{id:'task-legacy'}}";
+
+        assertInstanceOf(
+                org.a2aproject.sdk.jsonrpc.common.wrappers.GetTaskRequest.class,
+                JSONRPCUtils.parseRequestBody(request, null, "1.1"));
+        assertInstanceOf(
+                org.a2aproject.sdk.jsonrpc.common.wrappers.GetTaskRequest.class,
+                JSONRPCUtils.parseRequestBody(request, null, "1.0"));
+    }
+
+    @Test
     void preservesOptionalZeroPresenceAndInt64JsonEncoding() throws Exception {
         MessageSendConfiguration config = new MessageSendConfiguration(null, 0, null, false, 0L, 0);
         org.a2aproject.sdk.grpc.SendMessageConfiguration encoded = ProtoUtils.ToProto.messageSendConfiguration(config);

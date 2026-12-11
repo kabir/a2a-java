@@ -1,24 +1,12 @@
 package org.a2aproject.sdk.client.transport.jsonrpc;
 
-import static org.a2aproject.sdk.spec.A2AMethods.CANCEL_TASK_METHOD;
-import static org.a2aproject.sdk.spec.A2AMethods.DELETE_TASK_PUSH_NOTIFICATION_CONFIG_METHOD;
-import static org.a2aproject.sdk.spec.A2AMethods.GET_EXTENDED_AGENT_CARD_METHOD;
-import static org.a2aproject.sdk.spec.A2AMethods.GET_TASK_METHOD;
-import static org.a2aproject.sdk.spec.A2AMethods.GET_TASK_PUSH_NOTIFICATION_CONFIG_METHOD;
-import static org.a2aproject.sdk.spec.A2AMethods.LIST_TASK_METHOD;
-import static org.a2aproject.sdk.spec.A2AMethods.LIST_TASK_PUSH_NOTIFICATION_CONFIG_METHOD;
-import static org.a2aproject.sdk.spec.A2AMethods.SEND_MESSAGE_METHOD;
-import static org.a2aproject.sdk.spec.A2AMethods.SEND_STREAMING_MESSAGE_METHOD;
-import static org.a2aproject.sdk.spec.A2AMethods.SET_TASK_PUSH_NOTIFICATION_CONFIG_METHOD;
-import static org.a2aproject.sdk.spec.A2AMethods.SUBSCRIBE_TO_TASK_METHOD;
-import static org.a2aproject.sdk.util.Assert.checkNotNullParam;
-
 import com.google.protobuf.MessageOrBuilder;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -31,18 +19,22 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.a2aproject.sdk.client.http.A2AHttpClient;
 import org.a2aproject.sdk.client.http.A2AHttpClientConfiguration;
-import org.a2aproject.sdk.client.http.A2AHttpClientFactory;
 import org.a2aproject.sdk.client.http.A2AHttpClientFactory.ClientSelection;
+import org.a2aproject.sdk.client.http.A2AHttpClientFactory;
 import org.a2aproject.sdk.client.http.A2AHttpResponse;
 import org.a2aproject.sdk.client.http.HttpStreamLifecycle;
 import org.a2aproject.sdk.client.transport.jsonrpc.sse.SSEEventListener;
 import org.a2aproject.sdk.client.transport.spi.ClientFeature;
 import org.a2aproject.sdk.client.transport.spi.ClientProtocolVersion;
 import org.a2aproject.sdk.client.transport.spi.HttpTransportSecurity;
+import org.a2aproject.sdk.client.transport.spi.LiveOpenParams;
 import org.a2aproject.sdk.client.transport.spi.SpiCallOptions;
-import org.a2aproject.sdk.client.transport.spi.TransportCall;
-import org.a2aproject.sdk.client.transport.spi.TransportObservation;
 import org.a2aproject.sdk.client.transport.spi.TaskDecodeEvidence;
+import org.a2aproject.sdk.client.transport.spi.TransportCall;
+import org.a2aproject.sdk.client.transport.spi.TransportInput;
+import org.a2aproject.sdk.client.transport.spi.TransportInputResult;
+import org.a2aproject.sdk.client.transport.spi.TransportLiveSession;
+import org.a2aproject.sdk.client.transport.spi.TransportObservation;
 import org.a2aproject.sdk.client.transport.spi.TransportResult;
 import org.a2aproject.sdk.client.transport.spi.VersionedClientTransport;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
@@ -83,6 +75,7 @@ import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.MessageSendParams;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
+import org.a2aproject.sdk.spec.StreamRequest;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskGenerationMismatchError;
@@ -92,6 +85,20 @@ import org.a2aproject.sdk.spec.TaskQueryParams;
 import org.a2aproject.sdk.spec.util.Utils;
 import org.a2aproject.sdk.util.InterceptorPayloads;
 import org.jspecify.annotations.Nullable;
+
+import static org.a2aproject.sdk.spec.A2AMethods.CANCEL_TASK_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.DELETE_TASK_PUSH_NOTIFICATION_CONFIG_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.GET_EXTENDED_AGENT_CARD_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.GET_TASK_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.GET_TASK_PUSH_NOTIFICATION_CONFIG_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.LIST_TASK_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.LIST_TASK_PUSH_NOTIFICATION_CONFIG_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.SEND_LIVE_MESSAGE_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.SEND_MESSAGE_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.SEND_STREAMING_MESSAGE_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.SET_TASK_PUSH_NOTIFICATION_CONFIG_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.SUBSCRIBE_TO_TASK_METHOD;
+import static org.a2aproject.sdk.util.Assert.checkNotNullParam;
 
 public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable {
 
@@ -103,6 +110,7 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
     private final @Nullable AgentCard agentCard;
     private final boolean followRedirects;
     private final Set<TransportObservation> activeInputObservations = ConcurrentHashMap.newKeySet();
+    private final Set<JsonRpcLiveSession> activeLiveSessions = ConcurrentHashMap.newKeySet();
 
     /** Creates a transport using protocol 1.1. Use the version overload to select 1.0. */
     public JSONRPCTransport(String agentUrl) {
@@ -150,6 +158,21 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
     @Override
     public String protocolVersion() {
         return protocolVersion;
+    }
+
+    /** Gated transport seam for controlled 1.1 JSON-RPC live legs; LIVE is not advertised yet. */
+    @Override
+    public TransportLiveSession openLive(
+            LiveOpenParams params, SpiCallOptions options, @Nullable ClientCallContext context) {
+        checkNotNullParam("params", params);
+        checkNotNullParam("options", options);
+        if (!"1.1".equals(protocolVersion)) {
+            throw new UnsupportedOperationException("Live sessions require protocol version 1.1");
+        }
+        JsonRpcLiveSession session = new JsonRpcLiveSession(params, options);
+        activeLiveSessions.add(session);
+        session.start(context);
+        return session;
     }
 
     @Override
@@ -656,6 +679,451 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
         }
     }
 
+    private final class JsonRpcLiveSession implements TransportLiveSession {
+        private final LiveOpenParams openParams;
+        private final TransportObservation observation;
+        private final AtomicReference<A2AHttpClient.AsyncSSECall> downlink =
+                new AtomicReference<>();
+        private final Set<A2AHttpClient.AsyncPostCall> inputCalls = ConcurrentHashMap.newKeySet();
+        private final Set<CompletableFuture<A2AHttpResponse>> inputResponses =
+                ConcurrentHashMap.newKeySet();
+        private final Set<CompletableFuture<Void>> halfCloseDrains =
+                ConcurrentHashMap.newKeySet();
+        private final Set<CompletableFuture<Void>> admittedWrites = ConcurrentHashMap.newKeySet();
+        private final Set<TransportInput> inputs = ConcurrentHashMap.newKeySet();
+        private final Map<TransportInput, String> inputTaskIds = new ConcurrentHashMap<>();
+        private final Object inputLock = new Object();
+        private final AtomicBoolean closed = new AtomicBoolean();
+        private final AtomicBoolean inputClosed = new AtomicBoolean();
+        private final AtomicBoolean downlinkCancelled = new AtomicBoolean();
+        private @Nullable TransportInput openingInput;
+
+        private JsonRpcLiveSession(LiveOpenParams openParams, SpiCallOptions options) {
+            this.openParams = openParams;
+            this.observation = TransportObservation.create(options, this::cancelDownlink);
+            if (openParams.input() != null) {
+                this.openingInput =
+                        TransportInput.create(UUID.randomUUID().toString(), this::close);
+                inputs.add(openingInput);
+            }
+            observation
+                    .completion()
+                    .whenComplete(
+                            (end, failure) -> {
+                                Throwable cause =
+                                        failure != null
+                                                ? failure
+                                                : end == null ? null : end.cause();
+                                closeWithCause(
+                                        cause == null
+                                                ? new java.util.concurrent.CancellationException(
+                                                        "JSON-RPC live downlink ended")
+                                                : cause);
+                            });
+        }
+
+        private void start(@Nullable ClientCallContext context) {
+            try {
+                @Nullable String tenant;
+                StreamRequest request;
+                if (openParams.input() != null) {
+                    tenant = openParams.input().tenant();
+                    request = new StreamRequest(tenant, new StreamRequest.Send(openParams.input()));
+                } else {
+                    ObserveTaskParams subscription =
+                            Objects.requireNonNull(openParams.subscription(), "subscription");
+                    tenant = subscription.tenant();
+                    request = new StreamRequest(tenant, new StreamRequest.Subscribe(subscription));
+                }
+                PayloadAndHeaders payload =
+                        applyInterceptors(
+                                SEND_LIVE_MESSAGE_METHOD,
+                                ProtoUtils.ToProto.streamRequest(request),
+                                agentCard,
+                                context);
+                String requestId = UUID.randomUUID().toString();
+                SSEEventListener listener =
+                        new SSEEventListener(protocolVersion, requestId, observation);
+                A2AHttpClient.PostBuilder builder =
+                        createPostBuilder(
+                                requestUrl(tenant),
+                                payload,
+                                SEND_LIVE_MESSAGE_METHOD,
+                                false,
+                                requestId);
+                if (openingInput != null && !openingInput.markDispatched()) {
+                    observation.fail(
+                            new IllegalStateException(
+                                    "JSON-RPC live opener was cancelled before dispatch"));
+                    return;
+                }
+                A2AHttpClient.AsyncSSECall call =
+                        builder.postAsyncSSECallStatusAware(
+                                event -> listener.onMessage(event, null),
+                                failure -> listener.onError(failure, null),
+                                listener::onComplete);
+                downlink.set(call);
+                if (closed.get() || observation.completion().toCompletableFuture().isDone()) {
+                    cancelDownlink();
+                }
+                httpLifecycle.track(call.completion(), this::close);
+                call.completion()
+                        .whenComplete(
+                                (ignored, failure) -> {
+                                    if (failure != null) {
+                                        listener.onError(
+                                                failure instanceof CompletionException
+                                                                && failure.getCause() != null
+                                                        ? failure.getCause()
+                                                        : failure,
+                                                null);
+                                    } else {
+                                        listener.onComplete();
+                                    }
+                                });
+            } catch (IOException
+                    | InterruptedException
+                    | JsonProcessingException
+                    | RuntimeException failure) {
+                if (openingInput != null) {
+                    openingInput.fail(
+                            new A2AClientException(
+                                    "Failed to prepare JSON-RPC live opener: " + failure,
+                                    failure));
+                }
+                observation.fail(
+                        new A2AClientException(
+                                "Failed to start JSON-RPC live downlink: " + failure, failure));
+            }
+        }
+
+        @Override
+        public TransportObservation observation() {
+            return observation;
+        }
+
+        @Override
+        public @Nullable TransportInput openingInput() {
+            return openingInput;
+        }
+
+        @Override
+        public TransportInput submitInput(
+                SendInputParams params,
+                SpiCallOptions options,
+                @Nullable ClientCallContext context) {
+            AtomicReference<A2AHttpClient.AsyncPostCall> call = new AtomicReference<>();
+            TransportInput input =
+                    TransportInput.create(
+                            UUID.randomUUID().toString(),
+                            () -> {
+                                A2AHttpClient.AsyncPostCall current = call.get();
+                                if (current != null) current.cancel();
+                            },
+                            this::dispatchDecision);
+            startInput(params, options, context, input, call);
+            return input;
+        }
+
+        @Override
+        public TransportInput submitInput(
+                SendInputParams params,
+                SpiCallOptions options,
+                @Nullable ClientCallContext context,
+                Duration remainingAdmissionDeadline,
+                TransportInput.DispatchPermit dispatchPermit) {
+            AtomicReference<A2AHttpClient.AsyncPostCall> call = new AtomicReference<>();
+            TransportInput input =
+                    TransportInput.create(
+                            UUID.randomUUID().toString(),
+                            () -> {
+                                A2AHttpClient.AsyncPostCall current = call.get();
+                                if (current != null) current.cancel();
+                            },
+                            dispatchPermit);
+            if (remainingAdmissionDeadline.isNegative() || remainingAdmissionDeadline.isZero()) {
+                input.seal(
+                        TransportInput.DispatchDecision.DEADLINE_EXPIRED,
+                        new TimeoutException("Live input admission deadline expired"));
+            } else {
+                startInput(params, options, context, input, call);
+            }
+            return input;
+        }
+
+        @Override
+        public void submitPreparedInput(
+                SendInputParams params,
+                SpiCallOptions options,
+                @Nullable ClientCallContext context,
+                Duration remainingAdmissionDeadline,
+                TransportInput input) {
+            if (remainingAdmissionDeadline.isNegative() || remainingAdmissionDeadline.isZero()) {
+                input.seal(
+                        TransportInput.DispatchDecision.DEADLINE_EXPIRED,
+                        new TimeoutException("Live input admission deadline expired"));
+                return;
+            }
+            startInput(params, options, context, input, new AtomicReference<>());
+        }
+
+        private void startInput(
+                SendInputParams params,
+                SpiCallOptions options,
+                @Nullable ClientCallContext context,
+                TransportInput input,
+                AtomicReference<A2AHttpClient.AsyncPostCall> callReference) {
+            Objects.requireNonNull(params, "params");
+            Objects.requireNonNull(options, "options");
+            String taskId = liveInputTaskId(params);
+            inputs.add(input);
+            if (taskId != null) inputTaskIds.put(input, taskId);
+            input.result()
+                    .whenComplete(
+                            (ignored, failure) -> {
+                                inputs.remove(input);
+                                inputTaskIds.remove(input);
+                            });
+            CompletableFuture<Void> write = new CompletableFuture<>();
+            synchronized (inputLock) {
+                if (closed.get() || inputClosed.get()) {
+                    input.seal(
+                            TransportInput.DispatchDecision.SESSION_CLOSED,
+                            new IllegalStateException("JSON-RPC live input leg is closed"));
+                    return;
+                }
+                admittedWrites.add(write);
+            }
+
+            A2AHttpClient.PostBuilder builder;
+            String requestId = UUID.randomUUID().toString();
+            try {
+                StreamRequest request =
+                        new StreamRequest(params.tenant(), new StreamRequest.Send(params));
+                PayloadAndHeaders payload =
+                        applyInterceptors(
+                                SEND_LIVE_MESSAGE_METHOD,
+                                ProtoUtils.ToProto.streamRequest(request),
+                                agentCard,
+                                context);
+                builder =
+                        createPostBuilder(
+                                requestUrl(params.tenant()),
+                                payload,
+                                SEND_LIVE_MESSAGE_METHOD,
+                                followRedirects,
+                                requestId);
+            } catch (JsonProcessingException | RuntimeException failure) {
+                input.fail(
+                        new A2AClientException(
+                                "Failed to prepare JSON-RPC live input: " + failure, failure));
+                finishWrite(write);
+                return;
+            }
+
+            if (!input.markDispatched()) {
+                finishWrite(write);
+                return;
+            }
+            try {
+                A2AHttpClient.AsyncPostCall call = builder.postAsyncResponse();
+                callReference.set(call);
+                inputCalls.add(call);
+                if (closed.get()) call.cancel();
+                CompletableFuture<A2AHttpResponse> response = call.response();
+                inputResponses.add(response);
+                httpLifecycle.track(response.handle((ignored, failure) -> null), call::cancel);
+                finishWrite(write);
+                response.whenComplete(
+                        (httpResponse, failure) -> {
+                            inputResponses.remove(response);
+                            inputCalls.remove(call);
+                            if (!closed.get() && input.currentResult() == null) {
+                                Throwable cause =
+                                        failure == null
+                                                ? httpResponse == null
+                                                        ? new IllegalStateException(
+                                                                "Empty JSON-RPC live input"
+                                                                        + " response")
+                                                        : httpResponse.success()
+                                                                ? validateLiveAck(
+                                                                        httpResponse.body(),
+                                                                        requestId)
+                                                                : liveInputHttpFailure(
+                                                                        httpResponse, requestId)
+                                                : failure instanceof CompletionException
+                                                                && failure.getCause() != null
+                                                        ? failure.getCause()
+                                                        : failure;
+                                input.complete(
+                                        TransportInputResult.indeterminate(taskId, null, cause));
+                            }
+                        });
+            } catch (IOException | InterruptedException | RuntimeException failure) {
+                input.complete(
+                        TransportInputResult.indeterminate(
+                                taskId,
+                                null,
+                                new A2AClientException(
+                                        "Failed to start JSON-RPC live input: " + failure,
+                                        failure)));
+                finishWrite(write);
+            }
+        }
+
+        private @Nullable Throwable validateLiveAck(String body, String requestId) {
+            try {
+                JsonRpcCorrelation.validate(body, requestId);
+                return null;
+            } catch (A2AClientException failure) {
+                return failure;
+            }
+        }
+
+        private Throwable liveInputHttpFailure(A2AHttpResponse response, String requestId) {
+            try {
+                JsonRpcCorrelation.validateIfErrorEnvelope(response.body(), requestId);
+            } catch (A2AClientException mismatch) {
+                return mismatch;
+            }
+            int status = response.status();
+            return new A2AClientHTTPError(
+                    status,
+                    "Request failed with HTTP " + status,
+                    response.body(),
+                    response.headers().toMap());
+        }
+
+        private void finishWrite(CompletableFuture<Void> write) {
+            admittedWrites.remove(write);
+            write.complete(null);
+        }
+
+        private TransportInput.DispatchDecision dispatchDecision() {
+            return closed.get()
+                    ? TransportInput.DispatchDecision.SESSION_CLOSED
+                    : TransportInput.DispatchDecision.PERMITTED;
+        }
+
+        private void cancelDownlink() {
+            A2AHttpClient.AsyncSSECall call = downlink.get();
+            if (call != null && downlinkCancelled.compareAndSet(false, true)) call.cancel();
+        }
+
+        @Override
+        public CompletableFuture<Void> halfCloseInput() {
+            CompletableFuture<?>[] writes;
+            synchronized (inputLock) {
+                inputClosed.set(true);
+                writes = admittedWrites.toArray(CompletableFuture[]::new);
+            }
+            CompletableFuture<Void> drain =
+                    CompletableFuture.allOf(writes)
+                    .thenCompose(
+                            ignored -> {
+                                CompletableFuture<?>[] responses =
+                                        inputResponses.toArray(CompletableFuture[]::new);
+                                return CompletableFuture.allOf(responses);
+                            });
+            halfCloseDrains.add(drain);
+            drain.whenComplete((ignored, failure) -> halfCloseDrains.remove(drain));
+            if (closed.get()) drain.complete(null);
+            return drain;
+        }
+
+        @Override
+        public void close() {
+            closeWithCause(
+                    new java.util.concurrent.CancellationException("JSON-RPC live session closed"));
+        }
+
+        private void closeWithCause(Throwable cause) {
+            synchronized (inputLock) {
+                if (!closed.compareAndSet(false, true)) return;
+                inputClosed.set(true);
+            }
+            Throwable failure = null;
+            try {
+                observation.cancel();
+            } catch (RuntimeException | Error cancellationFailure) {
+                failure = accumulateCleanupFailure(failure, cancellationFailure);
+            }
+            try {
+                cancelDownlink();
+            } catch (RuntimeException | Error cancellationFailure) {
+                failure = accumulateCleanupFailure(failure, cancellationFailure);
+            }
+            for (A2AHttpClient.AsyncPostCall call : inputCalls) {
+                try {
+                    call.cancel();
+                } catch (RuntimeException | Error cancellationFailure) {
+                    failure = accumulateCleanupFailure(failure, cancellationFailure);
+                }
+            }
+            for (CompletableFuture<Void> write : admittedWrites) finishWrite(write);
+            for (TransportInput input : inputs) {
+                if (input.currentResult() == null) {
+                    input.complete(
+                            TransportInputResult.indeterminate(
+                                    input == openingInput
+                                            ? openingTaskId()
+                                            : inputTaskIds.get(input),
+                                    null,
+                                    cause));
+                }
+            }
+            inputCalls.clear();
+            inputResponses.clear();
+            for (CompletableFuture<Void> drain : halfCloseDrains) {
+                drain.complete(null);
+            }
+            halfCloseDrains.clear();
+            inputs.clear();
+            inputTaskIds.clear();
+            activeLiveSessions.remove(this);
+            if (failure != null) {
+                if (cause != failure) cause.addSuppressed(failure);
+                if (failure instanceof Error error) throw error;
+                throw new IllegalStateException(
+                        "Failed to cancel one or more JSON-RPC live calls", failure);
+            }
+        }
+
+        private @Nullable String openingTaskId() {
+            if (openParams.input() != null) return liveInputTaskId(openParams.input());
+            return Objects.requireNonNull(openParams.subscription(), "subscription").id();
+        }
+
+        private Throwable accumulateCleanupFailure(@Nullable Throwable aggregate, Throwable next) {
+            if (aggregate == null) return next;
+            if (aggregate != next) {
+                for (Throwable suppressed : aggregate.getSuppressed()) {
+                    if (suppressed == next) return aggregate;
+                }
+                aggregate.addSuppressed(next);
+            }
+            return aggregate;
+        }
+    }
+
+    private static @Nullable String liveInputTaskId(SendInputParams input) {
+        if (input.message() != null && input.message().taskId() != null)
+            return input.message().taskId();
+        return input.artifactUpdates().isEmpty() ? null : input.artifactUpdates().get(0).taskId();
+    }
+
+    private static Throwable accumulateCleanupFailure(
+            @Nullable Throwable aggregate, Throwable next) {
+        if (aggregate == null) return next;
+        if (aggregate != next) {
+            for (Throwable suppressed : aggregate.getSuppressed()) {
+                if (suppressed == next) return aggregate;
+            }
+            aggregate.addSuppressed(next);
+        }
+        return aggregate;
+    }
+
     /**
      * Closes active streams, reporting normal completion to their terminal handlers before
      * cancelling the HTTP requests. This preserves the JSON-RPC shutdown behavior; REST
@@ -663,10 +1131,36 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
      */
     @Override
     public void close() {
-        for (TransportObservation observation : activeInputObservations) {
-            observation.cancel();
+        Throwable failure = null;
+        for (JsonRpcLiveSession session : activeLiveSessions) {
+            try {
+                session.close();
+            } catch (RuntimeException | Error closeFailure) {
+                failure = accumulateCleanupFailure(failure, closeFailure);
+            }
         }
-        httpLifecycle.close();
+        for (TransportObservation observation : activeInputObservations) {
+            try {
+                observation.cancel();
+            } catch (RuntimeException | Error closeFailure) {
+                failure = accumulateCleanupFailure(failure, closeFailure);
+            }
+        }
+        try {
+            httpLifecycle.close();
+        } catch (RuntimeException | Error closeFailure) {
+            failure = accumulateCleanupFailure(failure, closeFailure);
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        if (failure instanceof RuntimeException runtimeFailure) {
+            throw runtimeFailure;
+        }
+        if (failure != null) {
+            throw new IllegalStateException(
+                    "Failed to close JSON-RPC transport resources", failure);
+        }
     }
 
     private PayloadAndHeaders applyInterceptors(String methodName, Object payload,

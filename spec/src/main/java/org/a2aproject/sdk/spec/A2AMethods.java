@@ -21,6 +21,8 @@ public interface A2AMethods {
     String LIST_TASK_PUSH_NOTIFICATION_CONFIG_METHOD = "ListTaskPushNotificationConfigs";
     /** Method name for sending a message. */
     String SEND_MESSAGE_METHOD = "SendMessage";
+    /** Method name for a live message leg. */
+    String SEND_LIVE_MESSAGE_METHOD = "SendLiveMessage";
     /** Method name for sending a streaming message. */
     String SEND_STREAMING_MESSAGE_METHOD = "SendStreamingMessage";
     /** Method name for setting task push notification configuration. */

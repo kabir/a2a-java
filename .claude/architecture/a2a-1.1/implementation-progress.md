@@ -2415,3 +2415,122 @@ skips. The 65 route failures remain established on the unchanged base and the
 earlier webhook failure remains inconclusive. See the
 [T08 acceptance and provenance](phase-5/handoffs/P5-T08.md#independent-acceptance--2026-12-10).
 Commit pending. T08a, public REST exposure and HTTP wire gates remain open.
+
+### P5-T09 JSON-RPC controlled-leg groundwork — 2026-12-10
+
+Implemented the bounded P5-T09 slice against clean `support/a2a-1.1.0` base
+`0017279b1957f5b88a1e87b0c45971707666b19d`. Assignment window was
+2026-12-10 17:32:29–19:32:29 UTC. The implementation parses selected-1.1
+`SendLiveMessage` envelopes and exercises independently identified opener and
+short-input legs through an explicitly supplied in-process exchange. It adds
+no live route or cross-call exchange selector and does not advertise
+`ClientFeature.LIVE`. No shared HTTP helper, SPI, or exchange contract changed.
+
+The focused selector passed with failure-ignore disabled (177 passed, no
+failures/errors, one existing skip; `-am` also matched transitive REST
+`ProtocolVersionTest`, 8/8). The required multiversion `verify` selector reports
+its Phase 4 and Phase 3 failures identically to the pinned-base run, so these
+are established baseline failures. Exact commands, owning reports, controlled
+leg/race evidence, failure attribution, model request and limitations, and the
+remaining T09a gates are in the [P5-T09 handoff](phase-5/handoffs/P5-T09.md).
+
+Requested implementation model per policy: Luna (`gpt-6-luna`), medium
+reasoning, normal speed. The handoff requests independent review by Sol
+(`gpt-6-sol`), medium reasoning, normal speed per policy. Serving-model/speed
+telemetry is unavailable and is not asserted as observed. Astra was prohibited.
+Candidate remains uncommitted; stop for independent Sol review. T07 gRPC remains
+independent.
+
+### P5-T09 Sol review corrections — 2026-12-11
+
+In the bounded correction assignment (started 10:40:37 UTC; two-hour backstop
+12:40:37 UTC), six of the seven controlled-leg findings were corrected. Strict
+selected-1.1 live parsing now preserves string/numeric IDs including
+`4294967297`, while ordinary and 1.0 decoding retain their compatibility path.
+Short-call non-2xx JSON-RPC errors validate envelope IDs before HTTP wrapping;
+client drain futures/bookkeeping settle through throwing cancellation; admitted
+writes survive half-close; async SSE subscribe failures emit a terminal error
+and close once; opener preparation completes before dispatch marking.
+
+The short-call write-authorization finding remains blocked on an API seam:
+`RequestHandler.authorizeTaskAccess` only enforces read access, and
+`LiveRequestExchange.submitInput` has no short-call context parameter. The
+transport cannot safely authorize the short caller's write under the existing
+contract. No shared contract was changed. Exact seam and requested Sol review
+are recorded in the [P5-T09 correction handoff](phase-5/handoffs/P5-T09.md#review-correction-checkpoint--2026-12-11).
+
+Focused probes passed, as did the exact handoff selector with failure-ignore
+disabled: 183 reported, 182 passed, no failures/errors, one existing skip. The
+exact multiversion selector reproduced the pinned-base map (32 tests, 2
+failures, 28 errors; no candidate-only cases). Complete logs/reports and patch
+replays are referenced by the handoff. Requested model settings for this
+correction role: Luna (`gpt-6-luna`), medium reasoning, normal speed; the user
+confirmed the session configuration. Runtime telemetry remains unavailable and
+is not asserted. Sol (`gpt-6-sol`) medium/normal is requested for the independent
+review. Astra was prohibited and not used. Candidate remains uncommitted; stop
+for Sol review with T09a unstarted.
+
+### P5-T09 short-call authorization — 2026-12-11
+
+This bounded Luna implementation assignment began approximately 11:14 UTC and
+retains a 13:14 UTC two-hour backstop. Requested settings were Luna
+(`gpt-6-luna`), medium reasoning, normal speed; the user confirmed this session
+uses Luna. Serving-model telemetry is unavailable and is not asserted. Astra
+was prohibited and not used. The developer approved the additive
+`LiveRequestExchange.submitInput(SendInputParams, ServerCallContext)` seam.
+
+The interface overload defaults to `UnsupportedOperationError`, so old-only
+exchanges fail closed without falling back to the opener-context method.
+`DefaultLiveExchange` runs the existing live input plan under the short call's
+context before input acceptance; the existing one-argument method continues to
+use the opener's captured context. The JSON-RPC bound-short path preserves its
+read authorization and passes its context to the overload. Request-local JSON-RPC
+error IDs remain covered.
+
+The real `DefaultRequestHandler` regression uses one exchange and task. A
+read-authorized, write-denied short caller leaves task generation/history
+unchanged and does not complete the waiting executor mailbox read. A later
+write-authorized caller succeeds on that same exchange and delivers exactly its
+input after the opener's write permission is revoked. The old one-argument
+opener-context call remains denied. An old-only exchange regression verifies
+the overload fails closed without calling the old method.
+
+The exact focused selector passed with failure-ignore disabled: 184 test
+reports, 183 passed, zero failures/errors, one existing skip. The dedicated
+server-common live exchange selector passed 12/12. The gRPC regressions passed:
+`GrpcHandlerTest` 87/87 and `Phase5GrpcLiveHandlerTest` 8/8. Exact commands,
+owning Surefire reports, logs, and tracked-plus-untracked patch replay hashes
+are recorded in the [authorization handoff](phase-5/handoffs/P5-T09.md#short-call-authorization-implementation--2026-12-11)
+and `/tmp/p5-t09-auth-replay.txt`.
+
+The six other corrections remain independently accepted. At this checkpoint
+the authorization correction awaits independent Sol re-review. No commit was
+made. Public HTTP exchange association, acknowledgement semantics, and
+exposure remain assigned to T09a.
+
+### P5-T09 independent controlled-leg acceptance — 2026-12-11
+
+Sol independently accepted the P5-T09 controlled-leg scope in verdict
+`01a264c9-1b16-7bb1-819c-45c65b99a469`; all seven findings are closed. The
+accepted scope covers short-call write authorization under the short call's
+context, strict selected-1.1 decoding and lossless envelope IDs, short-call
+error response ID validation, half-close drain settlement and input cleanup,
+terminal cleanup after asynchronous SSE subscription failure, admitted-write
+dispatch across half-close, and opener preparation before dispatch marking.
+
+Sol's independent verification reported 183 focused passes and one existing
+skip, 12 live-exchange passes, and 95 gRPC passes, with no failures or errors.
+The base and candidate multiversion comparison each had 2 failures and 28
+errors with matching cases. Successful end-to-end behavior for the affected
+multiversion scenarios remains unverified.
+
+This acceptance covers the controlled-leg corrections only. P5-T09a retains
+public exchange association, acknowledgement semantics, and exposure; HTTP
+wire gates remain open. The accepted tracked-plus-untracked tree was
+`defd2ceb8362cfffe41822cba7c5722930f66c3f`, based on HEAD
+`0017279b1957f5b88a1e87b0c45971707666b19d`. The documentation-only patch and
+complete patch from HEAD, their hashes, replay results, and the three-file
+scope check are recorded in `/tmp/p5-t09-acceptance-artifacts.txt`. This
+documentation-only follow-up used the standing Luna medium/normal setting;
+runtime model telemetry is unavailable. Astra was prohibited. No tests were
+rerun for these documentation changes, and no commit was made.

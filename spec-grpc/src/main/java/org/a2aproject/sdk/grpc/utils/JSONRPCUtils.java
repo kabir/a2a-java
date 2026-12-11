@@ -6,13 +6,18 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
+import com.google.gson.JsonSyntaxException;
 import com.google.gson.Strictness;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
 import com.google.gson.stream.JsonWriter;
+import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.MessageOrBuilder;
 import com.google.protobuf.util.JsonFormat;
 import java.io.IOException;
+import java.io.StringReader;
 import java.io.StringWriter;
 import java.util.List;
 import java.util.Map;
@@ -23,8 +28,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import com.google.gson.JsonSyntaxException;
-import com.google.protobuf.Descriptors.Descriptor;
+import org.a2aproject.sdk.grpc.StreamRequest;
 import org.a2aproject.sdk.grpc.StreamResponse;
 import org.a2aproject.sdk.jsonrpc.common.json.IdJsonMappingException;
 import org.a2aproject.sdk.jsonrpc.common.json.InvalidParamsJsonMappingException;
@@ -54,6 +58,7 @@ import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResponse;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ObserveTaskRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendInputRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendInputStreamingRequest;
+import org.a2aproject.sdk.jsonrpc.common.wrappers.SendLiveMessageRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendMessageRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendMessageResponse;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendStreamingMessageRequest;
@@ -85,6 +90,7 @@ import static org.a2aproject.sdk.spec.A2AMethods.GET_TASK_METHOD;
 import static org.a2aproject.sdk.spec.A2AMethods.GET_TASK_PUSH_NOTIFICATION_CONFIG_METHOD;
 import static org.a2aproject.sdk.spec.A2AMethods.LIST_TASK_METHOD;
 import static org.a2aproject.sdk.spec.A2AMethods.LIST_TASK_PUSH_NOTIFICATION_CONFIG_METHOD;
+import static org.a2aproject.sdk.spec.A2AMethods.SEND_LIVE_MESSAGE_METHOD;
 import static org.a2aproject.sdk.spec.A2AMethods.SEND_MESSAGE_METHOD;
 import static org.a2aproject.sdk.spec.A2AMethods.SEND_STREAMING_MESSAGE_METHOD;
 import static org.a2aproject.sdk.spec.A2AMethods.SET_TASK_PUSH_NOTIFICATION_CONFIG_METHOD;
@@ -242,18 +248,56 @@ public class JSONRPCUtils {
             }
             return parseRequestBody(body, tenant);
         }
-        JsonElement element = JsonParser.parseString(body);
+        JsonElement element;
+        try {
+            element = parseStrictJson(body);
+        } catch (JsonMappingException strictFailure) {
+            if (hasLiveMethodLeniently(body)) {
+                throw strictFailure;
+            }
+            try {
+                element = JsonParser.parseString(body);
+            } catch (RuntimeException ignored) {
+                throw strictFailure;
+            }
+        }
         if (!element.isJsonObject()) {
             throw new JsonMappingException(null, "Invalid JSON-RPC request: the request must be a JSON object.");
         }
         JsonObject request = element.getAsJsonObject();
-        if (!request.has("method")) {
-            throw new IdJsonMappingException("JSON-RPC request missing required 'method' field.", getIdIfPossible(request));
+        JsonElement methodElement = request.get("method");
+        boolean liveMethod = methodElement != null
+                && methodElement.isJsonPrimitive()
+                && methodElement.getAsJsonPrimitive().isString()
+                && SEND_LIVE_MESSAGE_METHOD.equals(methodElement.getAsString());
+        if (!liveMethod) {
+            if (!request.has("method")) {
+                throw new IdJsonMappingException(
+                        "JSON-RPC request missing required 'method' field.", getIdIfPossible(request));
+            }
+            String version = getAndValidateJsonrpc(request);
+            Object id = getAndValidateId(request);
+            String method = getAndValidateMethod(request);
+            return parseSelected11Request(version, id, method, request.get("params"), tenant);
         }
-        String version = getAndValidateJsonrpc(request);
-        Object id = getAndValidateId(request);
-        String method = getAndValidateMethod(request);
+
+        Object id = getAndValidateId11(request);
+        if (!request.has("method")) {
+            throw new IdJsonMappingException("JSON-RPC request missing required 'method' field.", id);
+        }
+        String version = getAndValidateJsonrpc11(request, id);
+        String method = getAndValidateMethod11(request, id);
         JsonElement params = request.get("params");
+        if (params == null || params.isJsonNull()) {
+            params = new JsonObject();
+        }
+        return parseSelected11Request(version, id, method, params, tenant);
+    }
+
+    private static A2ARequest<?> parseSelected11Request(
+            String version, Object id, String method, @Nullable JsonElement params,
+            @Nullable String tenant)
+            throws A2AError, JsonMappingException, JsonProcessingException {
         if (params == null || params.isJsonNull()) {
             params = new JsonObject();
         }
@@ -265,8 +309,97 @@ public class JSONRPCUtils {
         }
     }
 
+    private static boolean hasLiveMethodLeniently(String body) {
+        try {
+            JsonElement element = JsonParser.parseString(body);
+            if (!element.isJsonObject()) return false;
+            JsonElement method = element.getAsJsonObject().get("method");
+            return method != null
+                    && method.isJsonPrimitive()
+                    && method.getAsJsonPrimitive().isString()
+                    && SEND_LIVE_MESSAGE_METHOD.equals(method.getAsString());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private static JsonElement parseStrictJson(String body) throws JsonMappingException {
+        try (JsonReader reader = new JsonReader(new StringReader(body))) {
+            reader.setStrictness(Strictness.STRICT);
+            JsonElement element = GSON.fromJson(reader, JsonElement.class);
+            if (element == null || reader.peek() != JsonToken.END_DOCUMENT) {
+                throw new JsonMappingException(null, "Invalid JSON-RPC request syntax.");
+            }
+            return element;
+        } catch (IOException | RuntimeException failure) {
+            throw new JsonMappingException(null, "Invalid JSON-RPC request syntax.", failure);
+        }
+    }
+
+    private static Object getAndValidateId11(JsonObject jsonRpc) throws JsonMappingException {
+        JsonElement id = jsonRpc.get("id");
+        if (id != null && id.isJsonPrimitive()) {
+            JsonPrimitive primitive = id.getAsJsonPrimitive();
+            if (primitive.isString()) {
+                return primitive.getAsString();
+            }
+            if (primitive.isNumber()) {
+                return primitive.getAsNumber();
+            }
+        }
+        throw new JsonMappingException(
+                null, "Invalid JSON-RPC request: id must be a string or number.");
+    }
+
+    private static String getAndValidateJsonrpc11(JsonObject jsonRpc, Object id)
+            throws IdJsonMappingException {
+        JsonElement version = jsonRpc.get("jsonrpc");
+        if (version == null || !version.isJsonPrimitive()
+                || !version.getAsJsonPrimitive().isString()
+                || !A2AMessage.JSONRPC_VERSION.equals(version.getAsString())) {
+            throw new IdJsonMappingException(
+                    "Unsupported or missing JSON-RPC version. Expected version '2.0'.", id);
+        }
+        return version.getAsString();
+    }
+
+    private static String getAndValidateMethod11(JsonObject jsonRpc, Object id)
+            throws IdJsonMappingException {
+        JsonElement method = jsonRpc.get("method");
+        if (method == null || !method.isJsonPrimitive()
+                || !method.getAsJsonPrimitive().isString()) {
+            throw new IdJsonMappingException(
+                    "Invalid JSON-RPC request: missing or invalid 'method' field", id);
+        }
+        return method.getAsString();
+    }
+
+    /** Returns a lossless string or numeric request ID for selected-1.1 error handling. */
+    public static @Nullable Object requestIdIfValid(String body) {
+        try {
+            JsonElement element = parseStrictJson(body);
+            if (!element.isJsonObject()) return null;
+            JsonElement id = element.getAsJsonObject().get("id");
+            if (id == null || !id.isJsonPrimitive()) return null;
+            JsonPrimitive primitive = id.getAsJsonPrimitive();
+            if (primitive.isString()) return primitive.getAsString();
+            return primitive.isNumber() ? primitive.getAsNumber() : null;
+        } catch (JsonMappingException ignored) {
+            return null;
+        }
+    }
+
     private static A2ARequest<?> parseSelected11Method(String version, Object id, String method, JsonElement params,
             @Nullable String tenant) throws A2AError, JsonMappingException, JsonProcessingException {
+        if (SEND_LIVE_MESSAGE_METHOD.equals(method)) {
+            StreamRequest.Builder builder = StreamRequest.newBuilder();
+            parseRequestBody(params, builder, id);
+            setTenantIfAbsent(builder::getTenant, builder::setTenant, tenant);
+            if (builder.getPayloadCase() == StreamRequest.PayloadCase.PAYLOAD_NOT_SET) {
+                throw new InvalidParamsError("StreamRequest requires sendMessage or subscribe");
+            }
+            return new SendLiveMessageRequest(version, id, ProtoUtils.FromProto.streamRequest(builder.build()));
+        }
         if (SEND_MESSAGE_METHOD.equals(method) || SEND_STREAMING_MESSAGE_METHOD.equals(method)) {
             org.a2aproject.sdk.grpc.SendMessageRequest.Builder builder =
                     org.a2aproject.sdk.grpc.SendMessageRequest.newBuilder();

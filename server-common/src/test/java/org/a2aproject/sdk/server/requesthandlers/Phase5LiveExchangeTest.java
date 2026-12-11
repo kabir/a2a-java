@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -26,6 +27,7 @@ import org.a2aproject.sdk.server.agentexecution.LiveInputSession;
 import org.a2aproject.sdk.server.agentexecution.RequestContext;
 import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
 import org.a2aproject.sdk.server.auth.TaskOperation;
+import org.a2aproject.sdk.server.auth.User;
 import org.a2aproject.sdk.server.events.EventQueueUtil;
 import org.a2aproject.sdk.server.events.InMemoryQueueManager;
 import org.a2aproject.sdk.server.events.MainEventBus;
@@ -683,6 +685,151 @@ class Phase5LiveExchangeTest {
     }
 
     @Test
+    void shortInputUsesItsOwnWriteContextAndLeavesDeniedExchangeUsable() throws Exception {
+        InMemoryTaskStore store = new InMemoryTaskStore(true);
+        Task task = Task.builder().id("short-auth-task").contextId("short-auth-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING))
+                .history(List.of()).generation(1).build();
+        store.save(task, false);
+        MainEventBus bus = new MainEventBus();
+        InMemoryQueueManager queues = new InMemoryQueueManager(store, bus);
+        MainEventBusProcessor processor = new MainEventBusProcessor(bus, store, PushNotificationSender.NOOP, queues);
+        AtomicBoolean openerWriteAllowed = new AtomicBoolean(true);
+        List<String> checkedWritePrincipals = new CopyOnWriteArrayList<>();
+        TaskAuthorizationProvider authorization = new TaskAuthorizationProvider() {
+            @Override
+            public boolean checkRead(ServerCallContext context, String taskId, TaskOperation operation) {
+                return true;
+            }
+
+            @Override
+            public boolean checkWrite(ServerCallContext context, String taskId, TaskOperation operation) {
+                String principal = Objects.requireNonNull(context.getUser()).getUsername();
+                checkedWritePrincipals.add(principal);
+                return switch (principal) {
+                    case "opener" -> openerWriteAllowed.get();
+                    case "short-reader" -> false;
+                    case "short-writer" -> true;
+                    default -> false;
+                };
+            }
+
+            @Override
+            public boolean checkCreate(ServerCallContext context, TaskOperation operation) {
+                return false;
+            }
+
+            @Override
+            public boolean isTaskRecorded(String taskId) {
+                return true;
+            }
+
+            @Override
+            public void recordOwnership(ServerCallContext context, String taskId, TaskOperation operation) {
+                throw new AssertionError("existing-task short input must not record ownership");
+            }
+        };
+        LiveAgentExecutor liveExecutor = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext context, org.a2aproject.sdk.server.tasks.AgentEmitter emitter) {
+                throw new AssertionError("existing-task input must not start another executor");
+            }
+
+            @Override
+            public void executeLive(RequestContext context,
+                    org.a2aproject.sdk.server.tasks.AgentEmitter emitter, LiveInputSession session) {
+                throw new AssertionError("existing-task input must not start another executor");
+            }
+        };
+        DefaultRequestHandler handler = DefaultRequestHandler.builder().agentExecutor(liveExecutor)
+                .taskStore(store).queueManager(queues).mainEventBusProcessor(processor)
+                .authorizationProvider(authorization).executor(Runnable::run).eventConsumerExecutor(Runnable::run)
+                .build();
+        ServerCallContext openerContext = liveContext("opener");
+        ServerCallContext readOnlyContext = liveContext("short-reader");
+        ServerCallContext writerContext = liveContext("short-writer");
+        LiveExecutorRegistry.Lease owner = handler.reserveLiveExecutor(task.id(), liveExecutor,
+                new RequestContext.Builder().setTaskId(task.id()).setContextId(task.contextId()).build());
+        owner.session().markReady();
+        EventQueueUtil.start(processor);
+
+        try (LiveRequestExchange exchange = handler.onOpenLiveExchange(openerContext)) {
+            LiveOpenResult opened = exchange.open(
+                    LiveOpenParams.subscribe(new ObserveTaskParams(task.id(), null, null)));
+            assertEquals(1, opened.generation());
+            assertTrue(exchange.isBound());
+            CompletableFuture<java.util.Optional<LiveInput>> pendingRead =
+                    owner.session().read().toCompletableFuture();
+
+            SendInputParams deniedInput = liveInput(task, "denied-short-input");
+            assertThrows(TaskNotFoundError.class, () -> exchange.submitInput(deniedInput, readOnlyContext));
+
+            Task unchanged = store.get(task.id());
+            assertEquals(1, unchanged.generation());
+            assertTrue(unchanged.history().isEmpty());
+            assertFalse(pendingRead.isDone(), "a write-denied input must not be admitted to the live mailbox");
+            assertTrue(exchange.isBound(), "a rejected short input must not close its exchange");
+            assertTrue(exchange.observation() != null);
+
+            // The old one-argument behavior remains tied to the opener context.
+            openerWriteAllowed.set(false);
+            SendInputParams acceptedInput = liveInput(task, "accepted-short-input");
+            LiveAcceptanceResult accepted = exchange.submitInput(acceptedInput, writerContext);
+            assertEquals(new LiveInput.BatchRange(2, 2), accepted.batchRange());
+            Task committed = store.get(task.id());
+            assertEquals(2, committed.generation());
+            assertEquals(1, committed.history().size());
+            assertEquals("accepted-short-input", committed.history().get(0).messageId());
+            LiveInput delivered = pendingRead.get(5, TimeUnit.SECONDS).orElseThrow();
+            assertEquals("accepted-short-input", delivered.input().message().messageId());
+            assertTrue(exchange.isBound());
+
+            assertThrows(TaskNotFoundError.class,
+                    () -> exchange.submitInput(liveInput(task, "legacy-opener-context")));
+            assertEquals(2, store.get(task.id()).generation());
+            assertEquals(1, store.get(task.id()).history().size());
+            assertEquals(List.of("short-reader", "short-writer", "opener"), checkedWritePrincipals);
+        } finally {
+            handler.closePublicationReconciler();
+            EventQueueUtil.stop(processor);
+        }
+    }
+
+    @Test
+    void oldOnlyLiveExchangeFailsClosedForContextAwareSubmission() {
+        LiveRequestExchange oldOnly = new LiveRequestExchange() {
+            @Override
+            public LiveOpenResult open(LiveOpenParams opener) {
+                throw new UnsupportedOperationError();
+            }
+
+            @Override
+            public LiveAcceptanceResult submitInput(SendInputParams input) {
+                throw new AssertionError("context-aware submission must not fall back to the legacy method");
+            }
+
+            @Override
+            public Flow.Publisher<StreamingEventKind> observation() {
+                return subscriber -> {};
+            }
+
+            @Override
+            public boolean isBound() {
+                return true;
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        assertThrows(UnsupportedOperationError.class,
+                () -> oldOnly.submitInput(liveInput(
+                        Task.builder().id("task").contextId("context")
+                                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).build(), "input"),
+                        liveContext("short-writer")));
+    }
+
+    @Test
     void closingExchangeDetachesObservationWhileItsExecutorContinues() throws Exception {
         InMemoryTaskStore store = new InMemoryTaskStore(true);
         MainEventBus bus = new MainEventBus();
@@ -740,6 +887,28 @@ class Phase5LiveExchangeTest {
     private static Message userMessage(String text) {
         return Message.builder().messageId("message-" + text.hashCode()).role(Message.Role.ROLE_USER)
                 .parts(List.of(new TextPart(text))).build();
+    }
+
+    private static ServerCallContext liveContext(String principal) {
+        return new ServerCallContext(new NamedUser(principal), Map.of(), Set.of(), "1.1");
+    }
+
+    private static SendInputParams liveInput(Task task, String messageId) {
+        return SendInputParams.builder().message(Message.builder().taskId(task.id())
+                .contextId(task.contextId()).messageId(messageId).role(Message.Role.ROLE_USER)
+                .parts(List.of(new TextPart(messageId))).build()).build();
+    }
+
+    private record NamedUser(String username) implements User {
+        @Override
+        public boolean isAuthenticated() {
+            return true;
+        }
+
+        @Override
+        public String getUsername() {
+            return username;
+        }
     }
 
     private static CommittedMutation publishStatus(MainEventBusProcessor processor, String taskId, String contextId,

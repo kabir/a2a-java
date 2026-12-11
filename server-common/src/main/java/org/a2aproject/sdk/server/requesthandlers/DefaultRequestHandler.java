@@ -2407,10 +2407,16 @@ public class DefaultRequestHandler implements RequestHandler {
 
         @Override
         public synchronized LiveAcceptanceResult submitInput(SendInputParams input) throws A2AError {
+            return submitInput(input, context);
+        }
+
+        @Override
+        public synchronized LiveAcceptanceResult submitInput(
+                SendInputParams input, ServerCallContext shortCallContext) throws A2AError {
             if (!bound || closed || taskId == null) {
                 throw new UnsupportedOperationError();
             }
-            LiveInputPlan plan = planLiveInput(input, context, taskId);
+            LiveInputPlan plan = planLiveInput(input, Objects.requireNonNull(shortCallContext), taskId);
             if (plan.newTask()) {
                 releaseUnstartedLease(plan, null);
                 throw new UnsupportedOperationError();

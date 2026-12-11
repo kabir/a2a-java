@@ -1,23 +1,26 @@
 package org.a2aproject.sdk.transport.jsonrpc.handler;
 
-import static org.a2aproject.sdk.server.AgentCardOperation.EXTENDED_CARD;
-import static org.a2aproject.sdk.server.AgentCardOperation.PUSH_NOTIFICATIONS;
-import static org.a2aproject.sdk.server.AgentCardOperation.STREAMING;
-
-import static org.a2aproject.sdk.server.util.async.AsyncUtils.createTubeConfig;
-
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
-import java.util.concurrent.Flow;
-import java.util.logging.Level;
-import java.util.logging.Logger;
-
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Any;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
-
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Flow;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import mutiny.zero.ZeroPublisher;
+import org.a2aproject.sdk.grpc.utils.JSONRPCUtils;
+import org.a2aproject.sdk.jsonrpc.common.json.IdJsonMappingException;
+import org.a2aproject.sdk.jsonrpc.common.json.InvalidParamsJsonMappingException;
+import org.a2aproject.sdk.jsonrpc.common.json.JsonProcessingException;
+import org.a2aproject.sdk.jsonrpc.common.json.MethodNotFoundJsonMappingException;
+import org.a2aproject.sdk.jsonrpc.common.wrappers.A2AErrorResponse;
+import org.a2aproject.sdk.jsonrpc.common.wrappers.A2ARequest;
+import org.a2aproject.sdk.jsonrpc.common.wrappers.A2AResponse;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.CancelTaskRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.CancelTaskResponse;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.CreateTaskPushNotificationConfigRequest;
@@ -35,10 +38,11 @@ import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTaskPushNotificationConfig
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResponse;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
-import org.a2aproject.sdk.jsonrpc.common.wrappers.SendMessageRequest;
+import org.a2aproject.sdk.jsonrpc.common.wrappers.ObserveTaskRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendInputRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendInputStreamingRequest;
-import org.a2aproject.sdk.jsonrpc.common.wrappers.ObserveTaskRequest;
+import org.a2aproject.sdk.jsonrpc.common.wrappers.SendLiveMessageRequest;
+import org.a2aproject.sdk.jsonrpc.common.wrappers.SendMessageRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendMessageResponse;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendStreamingMessageRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendStreamingMessageResponse;
@@ -57,6 +61,9 @@ import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.auth.TaskOperation;
 import org.a2aproject.sdk.server.multitenancy.AgentCardRouter;
 import org.a2aproject.sdk.server.multitenancy.TenantNotFoundException;
+import org.a2aproject.sdk.server.requesthandlers.LiveAcceptanceResult;
+import org.a2aproject.sdk.server.requesthandlers.LiveOpenParams;
+import org.a2aproject.sdk.server.requesthandlers.LiveRequestExchange;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
 import org.a2aproject.sdk.server.util.CdiUtils;
 import org.a2aproject.sdk.server.util.async.Internal;
@@ -71,14 +78,17 @@ import org.a2aproject.sdk.spec.ExtendedAgentCardNotConfiguredError;
 import org.a2aproject.sdk.spec.GetTaskPushNotificationConfigParams;
 import org.a2aproject.sdk.spec.InternalError;
 import org.a2aproject.sdk.spec.InvalidParamsError;
+import org.a2aproject.sdk.spec.InvalidRequestError;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.MessageSendConfiguration;
 import org.a2aproject.sdk.spec.MessageSendParams;
+import org.a2aproject.sdk.spec.MethodNotFoundError;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
+import org.a2aproject.sdk.spec.StreamRequest;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskIdParams;
@@ -86,7 +96,13 @@ import org.a2aproject.sdk.spec.TaskNotFoundError;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskQueryParams;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
+import org.a2aproject.sdk.spec.util.Utils;
 import org.jspecify.annotations.Nullable;
+
+import static org.a2aproject.sdk.server.AgentCardOperation.EXTENDED_CARD;
+import static org.a2aproject.sdk.server.AgentCardOperation.PUSH_NOTIFICATIONS;
+import static org.a2aproject.sdk.server.AgentCardOperation.STREAMING;
+import static org.a2aproject.sdk.server.util.async.AsyncUtils.createTubeConfig;
 
 /**
  * JSON-RPC 2.0 transport handler for processing A2A protocol requests over HTTP.
@@ -175,6 +191,11 @@ public class JSONRPCHandler {
             new CachingAgentCardTransportValidator(AgentCardValidator::validateTransportConfiguration);
     private AgentCardResolver agentCardResolver;
     private AgentCardRequestPolicy requestPolicy;
+
+    /** Package-private result for the disabled controlled leg adapter; this is not route exposure. */
+    record LiveLegResponse(
+            @Nullable A2AResponse<?> response,
+            Flow.@Nullable Publisher<SendStreamingMessageResponse> downlink) {}
 
     /**
      * No-args constructor for CDI proxy creation.
@@ -538,6 +559,288 @@ public class JSONRPCHandler {
         } catch (Throwable t) {
             return ZeroPublisher.fromItems(new SendStreamingMessageResponse(request.getId(), internalError(t)));
         }
+    }
+
+    /** One controlled JSON-RPC live leg. This method is deliberately absent from the HTTP router. */
+    LiveLegResponse dispatchLiveLeg(
+            ServerCallContext context, String tenant, String body, LiveRequestExchange exchange) {
+        A2ARequest<?> parsed = null;
+        try {
+            SendLiveMessageRequest request = parseLiveRequest(context, tenant, body);
+            parsed = request;
+            requireMatchingLiveTenant(request.getParams().tenant(), tenant);
+            EffectiveAgentCard card = preflight(tenant, context, STREAMING);
+            return dispatchLiveRequest(context, request, card, exchange);
+        } catch (InvalidParamsJsonMappingException error) {
+            return liveError(error.getId(), new InvalidParamsError(error.getMessage()));
+        } catch (MethodNotFoundJsonMappingException error) {
+            return liveError(
+                    error.getId(),
+                    new MethodNotFoundError(
+                            null,
+                            Objects.requireNonNullElse(error.getMessage(), "Method not found"),
+                            null));
+        } catch (IdJsonMappingException error) {
+            return liveError(
+                    error.getId(),
+                    new InvalidRequestError(
+                            Objects.requireNonNullElse(error.getMessage(), "Invalid request")));
+        } catch (A2AError error) {
+            return liveError(parsed == null ? requestId(body) : parsed.getId(), error);
+        } catch (JsonProcessingException error) {
+            return liveError(
+                    parsed == null ? requestId(body) : parsed.getId(),
+                    new InvalidRequestError(
+                            Objects.requireNonNullElse(error.getMessage(), "Invalid request")));
+        } catch (Throwable failure) {
+            return liveError(
+                    parsed == null ? requestId(body) : parsed.getId(), internalError(failure));
+        }
+    }
+
+    /** Direct-call probe for the default-disabled live exchange contract; no HTTP route is registered. */
+    LiveLegResponse dispatchLiveOpener(ServerCallContext context, String tenant, String body) {
+        A2ARequest<?> parsed = null;
+        try {
+            SendLiveMessageRequest request = parseLiveRequest(context, tenant, body);
+            parsed = request;
+            requireMatchingLiveTenant(request.getParams().tenant(), tenant);
+            EffectiveAgentCard card = preflight(tenant, context, STREAMING);
+            LiveRequestExchange exchange = requestHandler.onOpenLiveExchange(context);
+            return dispatchLiveRequest(context, request, card, exchange);
+        } catch (InvalidParamsJsonMappingException error) {
+            return liveError(error.getId(), new InvalidParamsError(error.getMessage()));
+        } catch (MethodNotFoundJsonMappingException error) {
+            return liveError(
+                    error.getId(),
+                    new MethodNotFoundError(
+                            null,
+                            Objects.requireNonNullElse(error.getMessage(), "Method not found"),
+                            null));
+        } catch (IdJsonMappingException error) {
+            return liveError(
+                    error.getId(),
+                    new InvalidRequestError(
+                            Objects.requireNonNullElse(error.getMessage(), "Invalid request")));
+        } catch (A2AError error) {
+            return liveError(parsed == null ? requestId(body) : parsed.getId(), error);
+        } catch (JsonProcessingException error) {
+            return liveError(
+                    parsed == null ? requestId(body) : parsed.getId(),
+                    new InvalidRequestError(
+                            Objects.requireNonNullElse(error.getMessage(), "Invalid request")));
+        } catch (Throwable failure) {
+            return liveError(
+                    parsed == null ? requestId(body) : parsed.getId(), internalError(failure));
+        }
+    }
+
+    private SendLiveMessageRequest parseLiveRequest(
+            ServerCallContext context, String tenant, String body)
+            throws A2AError, JsonProcessingException {
+        if (context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
+            throw new UnsupportedOperationError();
+        }
+        A2ARequest<?> parsed =
+                JSONRPCUtils.parseRequestBody(
+                        body, tenant, context.getVersionPolicy().protocolVersion());
+        if (!(parsed instanceof SendLiveMessageRequest request)) {
+            throw new InvalidParamsError("Expected SendLiveMessage request");
+        }
+        return request;
+    }
+
+    private LiveLegResponse dispatchLiveRequest(
+            ServerCallContext context,
+            SendLiveMessageRequest request,
+            EffectiveAgentCard card,
+            LiveRequestExchange exchange)
+            throws A2AError {
+        String tenant = Utils.defaultIfNull(card.tenant(), "");
+        StreamRequest mapped = request.getParams();
+        requireMatchingLiveTenant(mapped.tenant(), tenant);
+        if (exchange.isBound()) {
+            if (!(mapped.payload() instanceof StreamRequest.Send send)) {
+                throw new InvalidParamsError(
+                        "A bound live exchange accepts sendMessage inputs only");
+            }
+            requireMatchingLiveTenant(send.sendMessage().tenant(), tenant);
+            SendInputParams input = withTenant(send.sendMessage(), tenant);
+            validateLiveMessage(input, card);
+            String taskId = liveInputTaskId(input);
+            requestHandler.authorizeTaskAccess(taskId, context, TaskOperation.MESSAGE_SEND_STREAM);
+            LiveAcceptanceResult accepted = exchange.submitInput(input, context);
+            Task projected =
+                    VersionedOutputProjector.projectTask(
+                            accepted.snapshot(), context.getVersionPolicy());
+            return new LiveLegResponse(new SendMessageResponse(request.getId(), projected), null);
+        }
+
+        LiveOpenParams opener;
+        if (mapped.payload() instanceof StreamRequest.Send send) {
+            requireMatchingLiveTenant(send.sendMessage().tenant(), tenant);
+            SendInputParams input = withTenant(send.sendMessage(), tenant);
+            validateLiveMessage(input, card);
+            requestHandler.authorizeTaskAccess(
+                    liveInputTaskIdOrNull(input), context, TaskOperation.MESSAGE_SEND_STREAM);
+            opener = LiveOpenParams.input(input);
+        } else if (mapped.payload() instanceof StreamRequest.Subscribe subscribe) {
+            ObserveTaskParams params = subscribe.subscribe();
+            requireMatchingLiveTenant(params.tenant(), tenant);
+            requestHandler.authorizeTaskAccess(
+                    params.id(), context, TaskOperation.SUBSCRIBE_TO_TASK);
+            opener =
+                    LiveOpenParams.subscribe(
+                            new ObserveTaskParams(
+                                    params.id(), params.lastSeenGeneration(), tenant));
+        } else {
+            throw new InvalidParamsError("Unknown SendLiveMessage payload");
+        }
+
+        try {
+            exchange.open(opener);
+            Flow.Publisher<SendStreamingMessageResponse> responses =
+                    convertToSendStreamingMessageResponse(request.getId(), exchange.observation());
+            return new LiveLegResponse(null, closePublisherOnTermination(responses, exchange));
+        } catch (RuntimeException | Error failure) {
+            try {
+                exchange.close();
+            } catch (RuntimeException | Error closeFailure) {
+                if (closeFailure != failure) {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+            throw failure;
+        }
+    }
+
+    private static void validateLiveMessage(SendInputParams input, EffectiveAgentCard card)
+            throws A2AError {
+        if (input.message() != null) {
+            InputModeValidator.validate(input.message(), card.card());
+        }
+    }
+
+    private static void requireMatchingLiveTenant(
+            @Nullable String requestedTenant, String effectiveTenant) throws InvalidParamsError {
+        if (requestedTenant != null
+                && !requestedTenant.isBlank()
+                && !Objects.equals(requestedTenant, effectiveTenant)) {
+            throw new InvalidParamsError(
+                    "SendLiveMessage tenant does not match the selected JSON-RPC tenant");
+        }
+    }
+
+    private static String liveInputTaskId(SendInputParams input) throws InvalidParamsError {
+        String taskId = liveInputTaskIdOrNull(input);
+        if (taskId == null || taskId.isBlank()) {
+            throw new InvalidParamsError("Live input must name the task bound to this exchange");
+        }
+        return taskId;
+    }
+
+    private static @Nullable String liveInputTaskIdOrNull(SendInputParams input) {
+        if (input.message() != null) {
+            return input.message().taskId();
+        }
+        return input.artifactUpdates().isEmpty() ? null : input.artifactUpdates().get(0).taskId();
+    }
+
+    private static LiveLegResponse liveError(@Nullable Object id, A2AError error) {
+        return new LiveLegResponse(new A2AErrorResponse(id, error), null);
+    }
+
+    private static @Nullable Object requestId(String body) {
+        return JSONRPCUtils.requestIdIfValid(body);
+    }
+
+    private static <T> Flow.Publisher<T> closePublisherOnTermination(
+            Flow.Publisher<T> publisher, LiveRequestExchange exchange) {
+        AtomicBoolean closed = new AtomicBoolean();
+        Runnable close =
+                () -> {
+                    if (closed.compareAndSet(false, true)) {
+                        exchange.close();
+                    }
+                };
+        return downstream -> {
+            AtomicReference<Flow.Subscription> upstream = new AtomicReference<>();
+            AtomicBoolean cancelled = new AtomicBoolean();
+            try {
+                publisher.subscribe(
+                        new Flow.Subscriber<>() {
+                            @Override
+                            public void onSubscribe(Flow.Subscription subscription) {
+                                upstream.set(subscription);
+                                try {
+                                    downstream.onSubscribe(
+                                            new Flow.Subscription() {
+                                                @Override
+                                                public void request(long count) {
+                                                    subscription.request(count);
+                                                }
+
+                                                @Override
+                                                public void cancel() {
+                                                    try {
+                                                        if (cancelled.compareAndSet(false, true))
+                                                            subscription.cancel();
+                                                    } finally {
+                                                        close.run();
+                                                    }
+                                                }
+                                            });
+                                } catch (RuntimeException | Error failure) {
+                                    try {
+                                        if (cancelled.compareAndSet(false, true))
+                                            subscription.cancel();
+                                    } finally {
+                                        close.run();
+                                    }
+                                    throw failure;
+                                }
+                            }
+
+                            @Override
+                            public void onNext(T item) {
+                                try {
+                                    downstream.onNext(item);
+                                } catch (RuntimeException | Error failure) {
+                                    try {
+                                        if (cancelled.compareAndSet(false, true)) {
+                                            Flow.Subscription subscription = upstream.get();
+                                            if (subscription != null) subscription.cancel();
+                                        }
+                                    } finally {
+                                        close.run();
+                                    }
+                                    throw failure;
+                                }
+                            }
+
+                            @Override
+                            public void onError(Throwable failure) {
+                                try {
+                                    downstream.onError(failure);
+                                } finally {
+                                    close.run();
+                                }
+                            }
+
+                            @Override
+                            public void onComplete() {
+                                try {
+                                    downstream.onComplete();
+                                } finally {
+                                    close.run();
+                                }
+                            }
+                        });
+            } catch (RuntimeException | Error failure) {
+                close.run();
+                throw failure;
+            }
+        };
     }
 
     /**
@@ -954,7 +1257,8 @@ public class JSONRPCHandler {
             // via Subscriber.onError() rather than as part of the SendStreamingResponse payload
             return ZeroPublisher.create(createTubeConfig(), tube -> {
                 CompletableFuture.runAsync(() -> {
-                    publisher.subscribe(new Flow.Subscriber<StreamingEventKind>() {
+                    try {
+                        publisher.subscribe(new Flow.Subscriber<StreamingEventKind>() {
                         @SuppressWarnings("NullAway")
                         Flow.Subscription subscription;
                         @Override
@@ -985,7 +1289,13 @@ public class JSONRPCHandler {
                         public void onComplete() {
                             tube.complete();
                         }
-                    });
+                        });
+                    } catch (RuntimeException | Error setupFailure) {
+                        tube.send(
+                                new SendStreamingMessageResponse(
+                                        requestId, internalError(setupFailure)));
+                        tube.complete();
+                    }
                 }, executor);
             });
     }
