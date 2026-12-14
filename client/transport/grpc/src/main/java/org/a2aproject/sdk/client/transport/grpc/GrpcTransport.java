@@ -71,6 +71,7 @@ import org.a2aproject.sdk.spec.DeleteTaskPushNotificationConfigParams;
 import org.a2aproject.sdk.spec.EventKind;
 import org.a2aproject.sdk.spec.GetExtendedAgentCardParams;
 import org.a2aproject.sdk.spec.GetTaskPushNotificationConfigParams;
+import org.a2aproject.sdk.spec.InvalidParamsError;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
@@ -216,14 +217,16 @@ public class GrpcTransport implements VersionedClientTransport {
             throw new UnsupportedOperationException("gRPC live sessions require the opt-in 1.1 fixture mode");
         }
         // T07b: openers may carry a message plus artifact updates, or target an existing task with
-        // artifact updates only. A taskless artifact-only opener is refused before any RPC.
+        // artifact updates only. A taskless artifact-only opener is refused before any RPC, and the
+        // opener's artifact task identity is validated before dispatch (T07b R3 correction).
         if (params.input() != null) {
             SendInputParams opening = params.input();
             if (opening.message() == null && opening.artifactUpdates().isEmpty()) {
                 throw new A2AClientException("A live gRPC opener requires a message or artifact updates");
             }
-            if (opening.message() == null && artifactOnlyTaskTarget(opening) == null) {
-                throw new A2AClientException("An artifact-only gRPC live opener must target an existing task");
+            String identityError = liveOpenerIdentityError(opening);
+            if (identityError != null) {
+                throw new A2AClientException(identityError);
             }
         }
         String tenant = params.input() != null ? resolveTenant(params.input().tenant())
@@ -237,7 +240,22 @@ public class GrpcTransport implements VersionedClientTransport {
         PayloadAndHeaders payloadAndHeaders = applyInterceptors("SendLiveMessage", encoded, agentCard, context);
         org.a2aproject.sdk.grpc.StreamRequest effective = interceptedPayload(payloadAndHeaders, encoded);
         // Decode the interceptor result before opening the call so malformed known payloads fail locally.
-        StreamRequest decoded = FromProto.streamRequest(effective);
+        StreamRequest decoded;
+        try {
+            decoded = FromProto.streamRequest(effective);
+        } catch (IllegalArgumentException | InvalidParamsError malformed) {
+            throw new A2AClientException(
+                    "gRPC live opener interceptor produced a malformed payload: " + malformed.getMessage());
+        }
+        // T07b R3 correction: post-interceptor opener validation. The interceptor result must keep one
+        // task identity: no other task may be accepted by the opener after a rewrite.
+        if (params.input() != null && decoded.payload() instanceof StreamRequest.Send send) {
+            String identityError = liveOpenerIdentityError(send.sendMessage());
+            if (identityError != null) {
+                throw new A2AClientException(
+                        "gRPC live opener interceptor produced an invalid artifact task identity: " + identityError);
+            }
+        }
         if (!effective.getTenant().equals(tenant)
                 || (params.input() != null && (!effective.hasSendMessage() || effective.hasSubscribe()))
                 || (params.subscription() != null && (!effective.hasSubscribe() || effective.hasSendMessage()))
@@ -245,8 +263,7 @@ public class GrpcTransport implements VersionedClientTransport {
                 || (decoded.payload() instanceof StreamRequest.Send send
                         && (!tenant.equals(normalizeTenant(send.sendMessage().tenant()))
                                 || (send.sendMessage().message() == null
-                                        && (send.sendMessage().artifactUpdates().isEmpty()
-                                                || artifactOnlyTaskTarget(send.sendMessage()) == null))))
+                                        && send.sendMessage().artifactUpdates().isEmpty())))
                 || (decoded.payload() instanceof StreamRequest.Subscribe subscribe
                         && !tenant.equals(normalizeTenant(subscribe.subscribe().tenant())))
                 || (params.input() != null && !sameLiveOpenerIdentity(encoded, effective))
@@ -280,17 +297,44 @@ public class GrpcTransport implements VersionedClientTransport {
                 && expectedMessage.getContextId().equals(actualMessage.getContextId());
     }
 
-    private static @Nullable String artifactOnlyTaskTarget(SendInputParams params) {
-        String first = null;
-        for (TaskArtifactUpdateEvent update : params.artifactUpdates()) {
-            if (update.taskId() == null || update.taskId().isBlank()) {
-                return null;
+    /**
+     * Returns null when a live opener's artifact task identity is valid, or the reason it is not.
+     * Artifact-only openers must target one consistent nonblank existing task across all updates; a mixed
+     * opener's artifact updates must match its message's task identity; only a bootstrap (new-task) opener
+     * may carry blank provisional update IDs, which the server replaces with its own task ID (T07b R3
+     * correction: no other task is accepted by the opener, before dispatch and again post-interceptor).
+     */
+    private static @Nullable String liveOpenerIdentityError(SendInputParams opening) {
+        if (opening.message() == null) {
+            String taskId = null;
+            for (TaskArtifactUpdateEvent update : opening.artifactUpdates()) {
+                if (update.taskId() == null || update.taskId().isBlank()) {
+                    return "An artifact-only gRPC live opener must target one consistent existing task";
+                }
+                if (taskId == null) {
+                    taskId = update.taskId();
+                } else if (!taskId.equals(update.taskId())) {
+                    return "An artifact-only gRPC live opener must target one consistent existing task";
+                }
             }
-            if (first == null) {
-                first = update.taskId();
+            return null;
+        }
+        String messageTaskId = opening.message().taskId();
+        if (messageTaskId == null || messageTaskId.isBlank()) {
+            for (TaskArtifactUpdateEvent update : opening.artifactUpdates()) {
+                if ((update.taskId() != null && !update.taskId().isBlank())
+                        || (update.contextId() != null && !update.contextId().isBlank())) {
+                    return "A new-task gRPC live opener must use blank provisional artifact update IDs";
+                }
+            }
+            return null;
+        }
+        for (TaskArtifactUpdateEvent update : opening.artifactUpdates()) {
+            if (update.taskId() == null || !messageTaskId.equals(update.taskId())) {
+                return "Live opener artifact updates must match the opener's task";
             }
         }
-        return first;
+        return null;
     }
 
     /**

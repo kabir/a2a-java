@@ -1791,8 +1791,31 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
                 throw new InvalidParamsError("A live gRPC opener must carry a message, artifact updates, or a subscribe");
             }
             String openerTaskId = message == null ? artifactOnlyTaskId(input) : message.taskId();
-            if (message == null && openerTaskId == null) {
-                throw new InvalidParamsError("An artifact-only live gRPC opener must target an existing task");
+            // T07b R3 correction: the opener must accept exactly one task identity. Artifact-only openers
+            // target one consistent nonblank existing task across all updates; a mixed opener's artifact
+            // updates must match its message's task identity; only a bootstrap (new-task) opener may carry
+            // blank provisional update IDs, which the server replaces with its own task ID. Checked at raw
+            // ingress before authorization, admission or mutation so no other task is accepted by the opener.
+            if (message == null) {
+                if (openerTaskId == null) {
+                    throw new InvalidParamsError(
+                            "An artifact-only live gRPC opener must target one consistent existing task");
+                }
+            } else if (openerTaskId == null || openerTaskId.isBlank()) {
+                for (TaskArtifactUpdateEvent update : input.artifactUpdates()) {
+                    if ((update.taskId() != null && !update.taskId().isBlank())
+                            || (update.contextId() != null && !update.contextId().isBlank())) {
+                        throw new InvalidParamsError(
+                                "A new-task live gRPC opener must use blank provisional artifact update IDs");
+                    }
+                }
+            } else {
+                for (TaskArtifactUpdateEvent update : input.artifactUpdates()) {
+                    if (update.taskId() == null || !openerTaskId.equals(update.taskId())) {
+                        throw new InvalidParamsError(
+                                "Live opener artifact updates must match the opener's task");
+                    }
+                }
             }
             InterfaceRegistration selected = requireFixtureRegistration(frameTenant);
             ServerCallContext context = createLiveFixtureCallContext(response, frameTenant, selected);
@@ -1999,13 +2022,23 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             return false;
         }
 
+        /**
+         * The single task an artifact-only opener targets, or null unless every update carries the same
+         * nonblank existing task ID. T07b R3 correction: raw ingress accepts one consistent target only.
+         */
         private static @Nullable String artifactOnlyTaskId(SendInputParams input) {
+            String taskId = null;
             for (TaskArtifactUpdateEvent update : input.artifactUpdates()) {
                 if (update.taskId() == null || update.taskId().isBlank()) {
                     return null;
                 }
+                if (taskId == null) {
+                    taskId = update.taskId();
+                } else if (!taskId.equals(update.taskId())) {
+                    return null;
+                }
             }
-            return input.artifactUpdates().get(0).taskId();
+            return taskId;
         }
 
         private void reject(A2AError error, @Nullable String reference, @Nullable String taskId) {

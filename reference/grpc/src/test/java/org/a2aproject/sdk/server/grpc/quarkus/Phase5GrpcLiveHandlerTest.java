@@ -446,6 +446,68 @@ class Phase5GrpcLiveHandlerTest {
     }
 
     @Test
+    void rawIngressRejectsOpenerArtifactTaskIdentityConflictsBeforeAdmission() throws Exception {
+        TestLiveExchange exchange = new TestLiveExchange(new ManualPublisher());
+        startFixture(requestHandler(exchange));
+        ClientObserver response = new ClientObserver();
+        StreamObserver<StreamRequest> input = openClient(response, true);
+        assertTrue(response.headers.await(5, TimeUnit.SECONDS));
+
+        // A bootstrap (new-task) mixed opener whose artifact updates identify another task is rejected at
+        // raw ingress: no other task is accepted by the opener, before authorization, admission or mutation.
+        StreamRequest conflictingBootstrap = StreamRequest.newBuilder().setSendMessage(SendMessageRequest.newBuilder()
+                .setMessage(org.a2aproject.sdk.grpc.Message.newBuilder().setMessageId("bootstrap-other-task")
+                        .setRole(Role.ROLE_USER).addParts(Part.newBuilder().setText("bootstrap-other-task")))
+                .addArtifactUpdates(artifactUpdate("task-9", "context-9", "conflicting-artifact", 1001)).build())
+                .build();
+        input.onNext(conflictingBootstrap);
+        StreamResponse otherTask = response.takeFrame();
+        assertTrue(otherTask.hasError());
+        assertEquals("INVALID_ARGUMENT", otherTask.getError().getCode());
+        assertEquals("bootstrap-other-task", otherTask.getError().getReferenceId(),
+                "a request-local opening rejection carries its unique message reference");
+        assertEquals(0, exchange.openAttempts.get(), "the conflicting opener never reaches admission");
+
+        // An existing-task mixed opener whose artifact updates target a different task is rejected too.
+        StreamRequest conflictingExisting = StreamRequest.newBuilder().setSendMessage(SendMessageRequest.newBuilder()
+                .setMessage(org.a2aproject.sdk.grpc.Message.newBuilder().setMessageId("existing-other-task")
+                        .setTaskId("task-8").setContextId("context-8").setRole(Role.ROLE_USER)
+                        .addParts(Part.newBuilder().setText("existing-other-task")))
+                .addArtifactUpdates(artifactUpdate("task-9", "context-9", "conflicting-artifact", 1002)).build())
+                .build();
+        input.onNext(conflictingExisting);
+        StreamResponse mismatched = response.takeFrame();
+        assertTrue(mismatched.hasError());
+        assertEquals("INVALID_ARGUMENT", mismatched.getError().getCode());
+        assertEquals(0, exchange.openAttempts.get(), "the mismatched opener never reaches admission");
+
+        // Artifact-only openers must target one consistent nonblank existing task across all updates.
+        input.onNext(StreamRequest.newBuilder().setSendMessage(SendMessageRequest.newBuilder()
+                .addArtifactUpdates(artifactUpdate("task-9", "context-9", "consistent", 1003))
+                .addArtifactUpdates(artifactUpdate("task-10", "context-9", "inconsistent", 1004))).build());
+        StreamResponse inconsistent = response.takeFrame();
+        assertTrue(inconsistent.hasError());
+        assertEquals("INVALID_ARGUMENT", inconsistent.getError().getCode());
+        assertEquals("", inconsistent.getError().getReferenceId(),
+                "an uncorrelatable artifact-only opener carries no reference");
+        assertEquals(0, exchange.openAttempts.get(), "the inconsistent opener never reaches admission");
+
+        // Valid bootstrap input is preserved: blank provisional update IDs open a new task and the server
+        // supplies its task ID. The rejections above were request-local, so the same call stays usable.
+        input.onNext(sendWithArtifact("valid-bootstrap", "", "", "provisional", 1005));
+        StreamResponse opening = response.takeFrame();
+        assertTrue(opening.hasTask());
+        assertEquals(1, exchange.openAttempts.get());
+        org.a2aproject.sdk.spec.SendInputParams opener = exchange.lastOpener.get().input();
+        assertEquals("valid-bootstrap", opener.message().messageId());
+        String provisionalTaskId = opener.artifactUpdates().get(0).taskId();
+        assertTrue(provisionalTaskId == null || provisionalTaskId.isBlank(),
+                "the valid bootstrap opener keeps its blank provisional update IDs");
+        assertEquals("valid-bootstrap", opening.getTask().getHistory(0).getMessageId());
+        response.cancel("test complete");
+    }
+
+    @Test
     void silentRetainedCursorAttachAcceptsItsFirstUplinkWithoutUnrelatedOutput() throws Exception {
         TestLiveExchange exchange = new TestLiveExchange(new ManualPublisher());
         startFixture(requestHandler(exchange));

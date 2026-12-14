@@ -530,8 +530,14 @@ class Phase5GrpcLiveTransportTest {
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
                         AgentCard card, org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
                     var stream = (StreamRequest) payload;
+                    // T07b R3 correction: only blank provisional update IDs keep this bootstrap opener's
+                    // identity; an artifact naming another task would change the opener's task target.
+                    var provisional = TaskArtifactUpdateEvent.builder().taskId("").contextId("")
+                            .artifact(Artifact.builder().artifactId("rewritten-opener-artifact")
+                                    .parts(List.of(new TextPart("payload"))).role(Message.Role.ROLE_USER).build())
+                            .append(false).lastChunk(true).generation(73).build();
                     var artifactProto = org.a2aproject.sdk.grpc.utils.ProtoUtils.ToProto
-                            .taskArtifactUpdateEvent(artifact("rewritten-opener-artifact", "payload", false, true, 73));
+                            .taskArtifactUpdateEvent(provisional);
                     return new PayloadAndHeaders(stream.toBuilder().setSendMessage(
                             stream.getSendMessage().toBuilder().addArtifactUpdates(artifactProto).build()).build(),
                             headers);
@@ -539,8 +545,11 @@ class Phase5GrpcLiveTransportTest {
             };
             GrpcTransport transport = peer.transport(List.of(addArtifact));
             try {
+                Message rewrittenOpener = Message.builder().messageId("rewritten-opener")
+                        .role(Message.Role.ROLE_USER).parts(new TextPart("rewritten-opener")).build();
                 TransportLiveSession session = transport.openLive(
-                        LiveOpenParams.sendInput(input("rewritten-opener", null)),
+                        LiveOpenParams.sendInput(SendInputParams.from(
+                                new MessageSendParams(rewrittenOpener, null, null))),
                         SpiCallOptions.defaults(), null);
                 session.observation().subscribe(new FrameSubscriber(new CountDownLatch(1), new AtomicReference<>()));
                 session.observation().ready().toCompletableFuture().get(5, TimeUnit.SECONDS);
@@ -627,6 +636,89 @@ class Phase5GrpcLiveTransportTest {
                 assertEquals(1, peer.liveCalls.get());
             } finally {
                 session.close();
+                transport.close();
+            }
+        }
+    }
+
+    @Test
+    void openerArtifactTaskIdentityIsValidatedBeforeAndAfterInterceptors() throws Exception {
+        // Pre-encode: a bootstrap (new-task) opener whose artifact updates identify another task is
+        // refused locally before any RPC (T07b R3 correction).
+        try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
+            GrpcTransport transport = peer.transport(List.of());
+            try {
+                Message bootstrap = Message.builder().messageId("bootstrap-opener")
+                        .role(Message.Role.ROLE_USER).parts(new TextPart("bootstrap-opener")).build();
+                SendInputParams conflicting = SendInputParams.builder().message(bootstrap)
+                        .artifactUpdates(
+                                List.of(artifact(TASK_ID, "other-task-artifact", "payload", false, true, 90)))
+                        .build();
+                A2AClientException rejected = assertThrows(A2AClientException.class, () -> transport.openLive(
+                        LiveOpenParams.sendInput(conflicting), SpiCallOptions.defaults(), null));
+                assertEquals("A new-task gRPC live opener must use blank provisional artifact update IDs",
+                        rejected.getMessage());
+                assertEquals(0, peer.liveCalls.get());
+            } finally {
+                transport.close();
+            }
+        }
+        // Post-interceptor: an identity-preserving rewrite that points a bootstrap opener's artifact
+        // updates at another task cannot dispatch.
+        try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
+            ClientCallInterceptor targetOtherTask = new ClientCallInterceptor() {
+                @Override
+                public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
+                        AgentCard card, ClientCallContext context) {
+                    StreamRequest stream = (StreamRequest) payload;
+                    var update = ToProto.taskArtifactUpdateEvent(
+                            artifact("other-task", "other-task-artifact", "payload", false, true, 91));
+                    return new PayloadAndHeaders(stream.toBuilder().setSendMessage(
+                            stream.getSendMessage().toBuilder().addArtifactUpdates(update).build()).build(), headers);
+                }
+            };
+            GrpcTransport transport = peer.transport(List.of(targetOtherTask));
+            try {
+                Message bootstrap = Message.builder().messageId("bootstrap-rewritten")
+                        .role(Message.Role.ROLE_USER).parts(new TextPart("bootstrap-rewritten")).build();
+                A2AClientException rejected = assertThrows(A2AClientException.class, () -> transport.openLive(
+                        LiveOpenParams.sendInput(SendInputParams.from(new MessageSendParams(bootstrap, null, null))),
+                        SpiCallOptions.defaults(), null));
+                assertTrue(rejected.getMessage().contains(
+                        "A new-task gRPC live opener must use blank provisional artifact update IDs"),
+                        "the post-interceptor validation reports the conflicting task identity: "
+                                + rejected.getMessage());
+                assertEquals(0, peer.liveCalls.get(),
+                        "the post-interceptor validation rejects the conflicting rewrite before call start");
+            } finally {
+                transport.close();
+            }
+        }
+        // Post-interceptor: an artifact-only opener must keep one consistent nonblank task across all
+        // updates; a rewrite adding a second task target fails locally as malformed.
+        try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
+            ClientCallInterceptor addInconsistent = new ClientCallInterceptor() {
+                @Override
+                public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
+                        AgentCard card, ClientCallContext context) {
+                    StreamRequest stream = (StreamRequest) payload;
+                    var update = ToProto.taskArtifactUpdateEvent(
+                            artifact("other-task", "inconsistent-artifact", "payload", false, true, 92));
+                    return new PayloadAndHeaders(stream.toBuilder().setSendMessage(
+                            stream.getSendMessage().toBuilder().addArtifactUpdates(update).build()).build(), headers);
+                }
+            };
+            GrpcTransport transport = peer.transport(List.of(addInconsistent));
+            try {
+                SendInputParams artifactOnly = SendInputParams.builder()
+                        .artifactUpdates(
+                                List.of(artifact(TASK_ID, "artifact-only-opener", "payload", false, true, 93)))
+                        .build();
+                assertThrows(A2AClientException.class, () -> transport.openLive(
+                        LiveOpenParams.sendInput(artifactOnly), SpiCallOptions.defaults(), null));
+                assertEquals(0, peer.liveCalls.get(),
+                        "the post-interceptor validation rejects inconsistent artifact-only task targets");
+            } finally {
                 transport.close();
             }
         }
