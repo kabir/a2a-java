@@ -21,8 +21,10 @@ import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.quarkus.grpc.GlobalInterceptor;
 import org.a2aproject.sdk.grpc.A2AServiceGrpc;
+import org.a2aproject.sdk.grpc.SendMessageRequest;
 import org.a2aproject.sdk.grpc.StreamRequest;
 import org.a2aproject.sdk.server.requesthandlers.LiveOpenParams;
+import org.a2aproject.sdk.spec.SendInputParams;
 import org.jspecify.annotations.Nullable;
 
 /** Call-local wire and attach barriers for the public SDK duplex fixture. */
@@ -46,7 +48,27 @@ public class Phase5GrpcLiveWireProbe implements ServerInterceptor {
         if (opener.subscription() != null) {
             return subscribeKey(opener.subscription().id(), opener.subscription().lastSeenGeneration());
         }
-        return sendKey(opener.input().message().messageId());
+        SendInputParams input = opener.input();
+        if (input == null) {
+            throw new IllegalArgumentException("A live opener requires a subscription or an input");
+        }
+        // T07b R6: artifact-only openers carry no message; key them by the task their updates target so
+        // each opener records its own trace instead of dereferencing the missing message.
+        if (input.message() == null) {
+            return artifactKey(artifactOnlyTaskId(input));
+        }
+        return sendKey(input.message().messageId());
+    }
+
+    private static String artifactOnlyTaskId(SendInputParams input) {
+        if (input.artifactUpdates().isEmpty()) {
+            throw new IllegalArgumentException("An artifact-only live opener requires artifact updates");
+        }
+        String taskId = input.artifactUpdates().get(0).taskId();
+        if (taskId == null || taskId.isBlank()) {
+            throw new IllegalArgumentException("An artifact-only live opener requires an existing task ID");
+        }
+        return taskId;
     }
 
     static void attached(LiveOpenParams opener, String taskId) {
@@ -177,7 +199,17 @@ public class Phase5GrpcLiveWireProbe implements ServerInterceptor {
             case SUBSCRIBE -> subscribeKey(frame.getSubscribe().getId(),
                     frame.getSubscribe().hasLastSeenGeneration()
                             ? frame.getSubscribe().getLastSeenGeneration() : null);
-            case SEND_MESSAGE -> sendKey(frame.getSendMessage().getMessage().getMessageId());
+            case SEND_MESSAGE -> {
+                SendMessageRequest send = frame.getSendMessage();
+                // T07b R6: an artifact-only wire opener carries no proto message; key it by its first
+                // update's task ID so concurrent artifact-only openers never share one empty bucket.
+                if (!send.hasMessage()) {
+                    yield send.getArtifactUpdatesCount() > 0
+                            ? artifactKey(send.getArtifactUpdates(0).getTaskId())
+                            : "send\u0000malformed";
+                }
+                yield sendKey(send.getMessage().getMessageId());
+            }
             case PAYLOAD_NOT_SET -> "unset";
         };
     }
@@ -188,6 +220,10 @@ public class Phase5GrpcLiveWireProbe implements ServerInterceptor {
 
     private static String sendKey(String messageId) {
         return "send\u0000" + messageId;
+    }
+
+    private static String artifactKey(String taskId) {
+        return "artifact\u0000" + taskId;
     }
 
     static final class Trace {
@@ -225,7 +261,9 @@ public class Phase5GrpcLiveWireProbe implements ServerInterceptor {
         private synchronized void recordSubsequent(StreamRequest frame) {
             subsequentFrames++;
             subsequentRequests.add(frame);
-            if (frame.hasSendMessage()) {
+            // T07b R6: only message-bearing frames contribute message IDs, so an artifact-only batch
+            // records its frame without polluting the message-id control with an empty entry.
+            if (frame.hasSendMessage() && frame.getSendMessage().hasMessage()) {
                 subsequentMessageIds.add(frame.getSendMessage().getMessage().getMessageId());
             }
         }

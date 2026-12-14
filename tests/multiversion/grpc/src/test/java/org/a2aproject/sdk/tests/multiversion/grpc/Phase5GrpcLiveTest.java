@@ -731,6 +731,79 @@ class Phase5GrpcLiveTest {
         }
     }
 
+    @Test
+    void artifactOnlyOpenersBindTheirOwnTraceWithoutAMessageReference() throws Exception {
+        assertTrue(taskStore instanceof InMemoryTaskStore);
+        Phase5LiveScenarios.reset();
+        Phase5GrpcLiveWireProbe.reset();
+        Client client = liveClient();
+        LiveSession owner = null;
+        LiveSession artifacts = null;
+        try {
+            owner = openLiveTask(client, "t07b-r6-owner-opener");
+            LiveSession ownerSession = owner;
+            Task baseline = ownerSession.observation().currentView().task();
+            assertNotNull(baseline, "the owner opener must establish the target task");
+
+            // T07b R6 regression: an artifact-only opener carries no message, so the probe must key it
+            // by the task its updates target instead of dereferencing the missing message or sharing
+            // one empty bucket with every other artifact-only opener.
+            SendInputParams openingArtifacts = SendInputParams.builder()
+                    .artifactUpdates(List.of(
+                            artifactUpdate(baseline, "t07b-r6-artifact", "opener chunk", false, true, 881)))
+                    .build();
+            Phase5GrpcLiveWireProbe.Trace artifactTrace = Phase5GrpcLiveWireProbe.expect(
+                    org.a2aproject.sdk.server.requesthandlers.LiveOpenParams.input(openingArtifacts), false, false);
+            artifacts = client.openLive(LiveOpenParams.sendInput(openingArtifacts), null,
+                    LiveSessionOptions.builder().maxPendingInputs(2).inputTimeout(Duration.ofSeconds(2))
+                            .openingTimeout(Duration.ofSeconds(15)).build());
+            artifacts.ready().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            assertTrue(artifactTrace.awaitOpener(10, TimeUnit.SECONDS),
+                    "the artifact-only opener was not claimed by its own wire trace; responses were "
+                            + artifactTrace.responses());
+            assertTrue(artifactTrace.awaitAttached(10, TimeUnit.SECONDS),
+                    "the artifact-only opener did not bind the existing task; responses were "
+                            + artifactTrace.responses());
+            assertEquals(baseline.id(), artifactTrace.attachedTaskId());
+            assertEquals(1, artifactTrace.openerFrames());
+            assertEquals(0, artifactTrace.subsequentFrames());
+            assertFalse(artifacts.openingInput().result().toCompletableFuture().isDone(),
+                    "an artifact-only opener has no message reference to correlate");
+
+            // An artifact-only subsequent batch crosses the wire without contributing a message-id entry.
+            Task afterOpen = ((AtomicTaskStore) taskStore).readSnapshot(baseline.id()).task();
+            SendInputParams followUp = SendInputParams.builder()
+                    .artifactUpdates(List.of(
+                            artifactUpdate(afterOpen, "t07b-r6-artifact", "second chunk", true, true, 882)))
+                    .build();
+            InputOutcome followUpOutcome = artifacts.sendInput(followUp, null).result().toCompletableFuture()
+                    .get(10, TimeUnit.SECONDS);
+            assertEquals(InputOutcome.Kind.INDETERMINATE, followUpOutcome.kind());
+            assertTrue(Phase5LiveScenarios.await(() -> artifactTrace.subsequentFrames() == 1, Duration.ofSeconds(10)),
+                    "the artifact-only follow-up frame did not cross the gRPC boundary");
+            assertTrue(artifactTrace.subsequentMessageIds().isEmpty(),
+                    "an artifact-only batch must not record an empty message ID");
+            assertTrue(artifactTrace.subsequentRequests().stream().allMatch(
+                    request -> !request.getSendMessage().hasMessage()),
+                    "the wire frames of an artifact-only exchange carry no proto message");
+
+            artifacts.close();
+            artifacts = null;
+            assertTrue(artifactTrace.awaitReleased(10, TimeUnit.SECONDS),
+                    "closing the artifact-only exchange must release the server exchange");
+        } finally {
+            if (artifacts != null) {
+                artifacts.close();
+            }
+            if (owner != null) {
+                owner.close();
+            }
+            client.close();
+            Phase5LiveScenarios.await(() -> liveAdmission.activeCallCount() == 0, Duration.ofSeconds(10));
+            Phase5GrpcLiveWireProbe.reset();
+        }
+    }
+
     private static boolean baselineViewReady(LiveSession session) {
         return session.observation().currentView().task() != null;
     }
