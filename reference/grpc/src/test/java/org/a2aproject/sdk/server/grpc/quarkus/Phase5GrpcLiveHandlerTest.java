@@ -383,6 +383,89 @@ class Phase5GrpcLiveHandlerTest {
     }
 
     @Test
+    void openingMessagePlusArtifactsAndExistingTaskArtifactOnlyOpenersBindTheirExchanges() throws Exception {
+        TestLiveExchange mixed = new TestLiveExchange(new ManualPublisher());
+        TestLiveExchange artifactOnly = new TestLiveExchange(new ManualPublisher());
+        TestLiveExchange rejecting = new TestLiveExchange(new ManualPublisher());
+        RequestHandler requestHandler = requestHandler(List.of(mixed, artifactOnly, rejecting));
+        startFixture(requestHandler);
+        ClientObserver response = new ClientObserver();
+        StreamObserver<StreamRequest> input = openClient(response, true);
+        assertTrue(response.headers.await(5, TimeUnit.SECONDS));
+
+        input.onNext(artifactOnly("", "", "taskless-artifact", 1001));
+        StreamResponse taskless = response.takeFrame();
+        assertTrue(taskless.hasError());
+        assertEquals("INVALID_ARGUMENT", taskless.getError().getCode());
+        assertEquals("", taskless.getError().getReferenceId(),
+                "a taskless artifact-only opener has no unambiguous reference");
+        assertEquals(0, mixed.openAttempts.get());
+
+        input.onNext(sendWithArtifact("mixed-opener", "", "", "opener-artifact", 1002));
+        StreamResponse opening = response.takeFrame();
+        assertTrue(opening.hasTask());
+        assertEquals("mixed-opener", opening.getTask().getHistory(0).getMessageId());
+        assertEquals(1, mixed.openAttempts.get());
+        org.a2aproject.sdk.spec.SendInputParams opened = mixed.lastOpener.get().input();
+        assertEquals("mixed-opener", opened.message().messageId());
+        assertEquals("opener-artifact", opened.artifactUpdates().get(0).artifact().artifactId());
+        String taskId = opening.getTask().getId();
+        String contextId = opening.getTask().getContextId();
+
+        input.onNext(artifactOnly(taskId, contextId, "existing-artifact", 1003));
+        assertTrue(await(() -> mixed.inputCount.get() == 1),
+                "an artifact input on the already bound call is a subsequent uplink, not an opener");
+        assertNull(response.frames.poll(250, TimeUnit.MILLISECONDS),
+                "the subsequent artifact uplink publishes nothing on this scripted exchange");
+
+        ClientObserver artifactResponse = new ClientObserver();
+        StreamObserver<StreamRequest> artifactInput = openClient(artifactResponse, true);
+        assertTrue(artifactResponse.headers.await(5, TimeUnit.SECONDS));
+        artifactInput.onNext(artifactOnly(taskId, contextId, "existing-artifact", 1003));
+        StreamResponse existingOpening = artifactResponse.takeFrame();
+        assertTrue(existingOpening.hasTask());
+        assertEquals(1, artifactOnly.openAttempts.get());
+        org.a2aproject.sdk.spec.SendInputParams artifactOpener = artifactOnly.lastOpener.get().input();
+        assertNull(artifactOpener.message());
+        assertEquals("existing-artifact", artifactOpener.artifactUpdates().get(0).artifact().artifactId());
+        assertEquals(taskId, artifactOpener.artifactUpdates().get(0).taskId());
+
+        ClientObserver rejectedResponse = new ClientObserver();
+        StreamObserver<StreamRequest> rejectedInput = openClient(rejectedResponse, true);
+        assertTrue(rejectedResponse.headers.await(5, TimeUnit.SECONDS));
+        rejectedInput.onNext(sendWithArtifact("reject-mixed", "", "", "reject-artifact", 1004));
+        StreamResponse rejected = rejectedResponse.takeFrame();
+        assertTrue(rejected.hasError());
+        assertEquals("reject-mixed", rejected.getError().getReferenceId(),
+                "an opening batch rejection is batch-local and carries its unique message reference");
+        assertEquals(1, rejecting.openAttempts.get());
+        assertTrue(rejecting.closed);
+        response.cancel("test complete");
+        artifactResponse.cancel("test complete");
+        rejectedResponse.cancel("test complete");
+    }
+
+    @Test
+    void silentRetainedCursorAttachAcceptsItsFirstUplinkWithoutUnrelatedOutput() throws Exception {
+        TestLiveExchange exchange = new TestLiveExchange(new ManualPublisher());
+        startFixture(requestHandler(exchange));
+        ClientObserver response = new ClientObserver();
+        StreamObserver<StreamRequest> input = openClient(response, true);
+        assertTrue(response.headers.await(5, TimeUnit.SECONDS));
+        input.onNext(subscribe(1L));
+        assertTrue(await(exchange::isBound), "the retained-cursor subscribe binds the exchange");
+        assertNull(response.frames.poll(250, TimeUnit.MILLISECONDS),
+                "a retained cursor at the idle head has headers and no task-bearing frame");
+        input.onNext(send("first-uplink", "", "task-1", "context-1"));
+        assertTrue(await(() -> exchange.inputCount.get() == 1),
+                "the bound exchange accepts the first uplink without a baseline or unrelated output");
+        assertEquals("first-uplink", exchange.lastInput.get().message().messageId());
+        assertNull(response.frames.poll(250, TimeUnit.MILLISECONDS),
+                "no frame is emitted before or after the silent-attach first uplink");
+        response.cancel("test complete");
+    }
+
+    @Test
     void authenticatedListenerRejectsMissingCredentialsBeforeLiveExchangeEntry() throws Exception {
         RequestHandler requestHandler = requestHandler(new TestLiveExchange(new ManualPublisher()));
         startFixture(requestHandler);
@@ -709,6 +792,7 @@ class Phase5GrpcLiveHandlerTest {
         private final AtomicInteger inputCount = new AtomicInteger();
         private final AtomicReference<String> lastInputTenant = new AtomicReference<>();
         private final AtomicReference<org.a2aproject.sdk.spec.SendInputParams> lastInput = new AtomicReference<>();
+        private final AtomicReference<LiveOpenParams> lastOpener = new AtomicReference<>();
         private final CountDownLatch closedLatch = new CountDownLatch(1);
         private final @org.jspecify.annotations.Nullable CountDownLatch openerEntered;
         private final @org.jspecify.annotations.Nullable CountDownLatch allowOpenerReturn;
@@ -730,7 +814,9 @@ class Phase5GrpcLiveHandlerTest {
         @Override
         public LiveOpenResult open(LiveOpenParams opener) {
             openAttempts.incrementAndGet();
-            if (opener.input() != null && opener.input().message().messageId().startsWith("reject")) {
+            lastOpener.set(opener);
+            if (opener.input() != null && opener.input().message() != null
+                    && opener.input().message().messageId().startsWith("reject")) {
                 throw new InvalidParamsError("rejected opening message");
             }
             if (openerEntered != null) {
@@ -741,7 +827,9 @@ class Phase5GrpcLiveHandlerTest {
             if (opener.subscription() != null && opener.subscription().lastSeenGeneration() != null) {
                 return new LiveOpenResult("task-1", null, 1, 0, 0);
             }
-            Task baseline = baselineTask(opener.input() == null ? "accepted" : opener.input().message().messageId());
+            String openingMessageId = opener.input() == null || opener.input().message() == null
+                    ? "accepted" : opener.input().message().messageId();
+            Task baseline = baselineTask(openingMessageId);
             publisher.emit(baseline);
             return new LiveOpenResult("task-1", baseline, 1, 1, 1);
         }

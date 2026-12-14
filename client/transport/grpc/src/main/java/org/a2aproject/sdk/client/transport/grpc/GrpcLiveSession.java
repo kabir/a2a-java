@@ -100,11 +100,11 @@ final class GrpcLiveSession implements TransportLiveSession {
                 ? TransportInput.create(UUID.randomUUID().toString(), this::close)
                 : null;
         if (openingInput != null) {
+            String openingReference = openerReference();
             PendingWrite openingWrite = new PendingWrite(openingInput, opener, inputTaskIdFromOpener(),
-                    opener.getSendMessage().getMessage().getMessageId(), true, true);
+                    openingReference, true, true);
             writes.add(openingWrite);
-            String openingReference = opener.getSendMessage().getMessage().getMessageId();
-            if (!openingReference.isEmpty()) {
+            if (openingReference != null) {
                 byReference.put(openingReference, openingWrite);
             }
         } else {
@@ -604,7 +604,7 @@ final class GrpcLiveSession implements TransportLiveSession {
         if (openingInput != null && openingInput.currentResult() == null) {
             if (openingInput.wasDispatched()) {
                 openingInput.complete(TransportInputResult.indeterminate(inputTaskIdFromOpener(),
-                        opener.getSendMessage().getMessage().getMessageId(), cause));
+                        openerReference(), cause));
             } else {
                 openingInput.seal(TransportInput.DispatchDecision.SESSION_CLOSED, cause);
             }
@@ -616,8 +616,28 @@ final class GrpcLiveSession implements TransportLiveSession {
         return closeCause;
     }
 
+    /** The opener's message reference when it carries one; artifact-only openers have no correlation token. */
+    private @Nullable String openerReference() {
+        if (!opener.hasSendMessage()) {
+            return null;
+        }
+        String id = opener.getSendMessage().getMessage().getMessageId();
+        return id.isEmpty() ? null : id;
+    }
+
     private @Nullable String inputTaskIdFromOpener() {
-        return opener.hasSendMessage() ? opener.getSendMessage().getMessage().getTaskId() : null;
+        if (!opener.hasSendMessage()) {
+            return null;
+        }
+        if (opener.getSendMessage().hasMessage() && !opener.getSendMessage().getMessage().getTaskId().isEmpty()) {
+            return opener.getSendMessage().getMessage().getTaskId();
+        }
+        for (var update : opener.getSendMessage().getArtifactUpdatesList()) {
+            if (!update.getTaskId().isEmpty()) {
+                return update.getTaskId();
+            }
+        }
+        return null;
     }
 
     private void retire(PendingWrite pending) {

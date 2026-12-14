@@ -967,7 +967,15 @@ final class LiveSessionImpl implements LiveSession {
         });
     }
 
-    /** Classifies and claims usable evidence under the session lock. Ambiguous evidence leaves the handle open. */
+    /**
+     * Classifies and claims usable evidence under the session lock. Ambiguous evidence leaves the handle open.
+     *
+     * <p>T07b draft choice: the opening Task settles a message-bearing opener (message-only or with artifact
+     * updates) as COMMITTED/EXACT_REQUEST_ACKNOWLEDGEMENT. The message proof is RC-defined; extending the
+     * acknowledgement to the whole opening batch rests on this server's accepted batch-final opening
+     * baseline and the post-RC dev-1.1 opening-application prose, and is not claimed as RC conformance.
+     * Subsequent mixed batches keep the accepted T07a bounded-INDETERMINATE policy.
+     */
     private @Nullable InputOutcome classifyRecordedLocked(InputState state, TerminalSnapshot snapshot) {
         TransportInputResult result = snapshot.result();
         if (result == null) {
@@ -1137,6 +1145,16 @@ final class LiveSessionImpl implements LiveSession {
         }
     }
 
+    /**
+     * Proves a dispatched message-bearing opener from an opening Task: its history must contain the opener's
+     * uniquely identified message exactly once, unreplayed and untainted.
+     *
+     * <p>T07b draft choice: the proof covers a message-bearing opener with artifact updates too. The message
+     * proof is RC-defined; treating the batch-final opening Task as the whole opening batch's
+     * EXACT_REQUEST_ACKNOWLEDGEMENT rests on this server's accepted batch-final opening baseline and the
+     * post-RC dev-1.1 opening-application prose, and is not claimed as RC conformance. Artifact-only openers
+     * have no message reference and stay bounded INDETERMINATE.
+     */
     private @Nullable OpeningSettlement openingTaskProofLocked(Task task, boolean afterOpeningDispatch,
             boolean referenceWasObserved) {
         InputState opener = openingInputState;
@@ -1147,7 +1165,7 @@ final class LiveSessionImpl implements LiveSession {
             return new OpeningSettlement(opener, opener.claimedOutcome);
         }
         if (!afterOpeningDispatch || openingInput == null || active.get(openingInput.localId()) != opener
-                || opener.finished || !messageOnly(opener) || opener.reference == null
+                || opener.finished || opener.params.message() == null || opener.reference == null
                 || !opener.transportInput.wasDispatched() || !sameTaskOrUnbound(opener, task.id())) {
             return null;
         }

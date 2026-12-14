@@ -2325,6 +2325,84 @@ class Phase5LiveSessionTest {
     }
 
     @Test
+    void openingTaskSettlesAMixedOpenerBatchWhileAnArtifactOnlyOpenerStaysIndeterminate() throws Exception {
+        ClientConfig config = new ClientConfig.Builder().setProtocolVersion("1.1").setStreaming(true).build();
+        AgentCard batchCard = AgentCard.builder().name("phase5-opening").description("scripted opening client")
+                .version("test").capabilities(AgentCapabilities.builder().streaming(true)
+                        .userArtifacts(true).build())
+                .defaultInputModes(List.of("text")).defaultOutputModes(List.of("text")).skills(List.of())
+                .supportedInterfaces(List.of(new AgentInterface("JSONRPC", "http://localhost", null, "1.1")))
+                .build();
+
+        // T07b draft: the batch-final opening Task acknowledges a dispatched message-plus-artifacts opener.
+        ScriptedTransport mixedPeer = new ScriptedTransport(true);
+        Client mixedClient = new Client(batchCard, config, mixedPeer, List.of(), null);
+        TaskArtifactUpdateEvent openingArtifact = new TaskArtifactUpdateEvent(TASK,
+                new Artifact("opening-artifact", null, null, List.of(new TextPart("opening")), null, null),
+                CONTEXT, false, true, null);
+        SendInputParams mixedOpener = SendInputParams.builder()
+                .message(input("mixed-opening", TASK, null).message())
+                .artifactUpdates(List.of(openingArtifact)).build();
+        LiveSession mixed = mixedClient.openLive(LiveOpenParams.sendInput(mixedOpener), null);
+        ScriptedLiveSession mixedExchange = mixedPeer.live(0);
+        try {
+            assertTrue(mixedExchange.openingInput.markDispatched());
+            mixedExchange.observation.markReady();
+            mixedExchange.observation.publish(frame(taskWithHistory("mixed-opening")));
+            InputOutcome mixedOutcome = mixed.openingInput().result().toCompletableFuture().get(1, TimeUnit.SECONDS);
+            assertEquals(InputOutcome.Kind.COMMITTED, mixedOutcome.kind());
+            assertEquals(InputOutcome.Evidence.EXACT_REQUEST_ACKNOWLEDGEMENT, mixedOutcome.evidence());
+            mixed.ready().toCompletableFuture().get(1, TimeUnit.SECONDS);
+
+            InputHandle followUp = mixed.sendInput(input("mixed-opened-follow-up", TASK, null), null);
+            TransportInput followUpTransport = mixedExchange.submitted.get(0);
+            assertTrue(followUpTransport.markDispatched());
+            followUpTransport.complete(TransportInputResult.committed(TASK, "mixed-opened-follow-up",
+                    TransportInputResult.Evidence.EXACT_MESSAGE_UPDATE));
+            mixedExchange.observation.publish(frame(messageUpdate("mixed-opened-follow-up", 2)));
+            InputOutcome followUpOutcome = followUp.result().toCompletableFuture().get(1, TimeUnit.SECONDS);
+            assertEquals(InputOutcome.Kind.COMMITTED, followUpOutcome.kind());
+            assertEquals(InputOutcome.Evidence.EXACT_MESSAGE_UPDATE, followUpOutcome.evidence());
+        } finally {
+            mixedClient.close();
+        }
+
+        // An artifact-only opener has no message reference: its handle stays bounded INDETERMINATE while the
+        // opening Task still binds the exchange for later exact message inputs.
+        ScriptedTransport artifactPeer = new ScriptedTransport(true);
+        Client artifactClient = new Client(batchCard, config, artifactPeer, List.of(), null);
+        SendInputParams artifactOpener = SendInputParams.builder()
+                .artifactUpdates(List.of(new TaskArtifactUpdateEvent(TASK,
+                        new Artifact("artifact-only-opening", null, null, List.of(new TextPart("chunk")), null, null),
+                        CONTEXT, false, true, null)))
+                .build();
+        LiveSession artifactOnly = artifactClient.openLive(LiveOpenParams.sendInput(artifactOpener), null);
+        ScriptedLiveSession artifactExchange = artifactPeer.live(0);
+        try {
+            assertTrue(artifactExchange.openingInput.markDispatched());
+            artifactExchange.observation.markReady();
+            artifactExchange.observation.publish(frame(taskWithHistory("unrelated-prior")));
+            artifactOnly.ready().toCompletableFuture().get(1, TimeUnit.SECONDS);
+            assertFalse(artifactOnly.openingInput().result().toCompletableFuture().isDone(),
+                    "an artifact-only opener has no unambiguous whole-batch receipt");
+
+            InputHandle later = artifactOnly.sendInput(input("artifact-opened-follow-up", TASK, null), null);
+            TransportInput laterTransport = artifactExchange.submitted.get(0);
+            assertTrue(laterTransport.markDispatched());
+            laterTransport.complete(TransportInputResult.committed(TASK, "artifact-opened-follow-up",
+                    TransportInputResult.Evidence.EXACT_MESSAGE_UPDATE));
+            artifactExchange.observation.publish(frame(messageUpdate("artifact-opened-follow-up", 2)));
+            assertEquals(InputOutcome.Kind.COMMITTED,
+                    later.result().toCompletableFuture().get(1, TimeUnit.SECONDS).kind());
+        } finally {
+            artifactClient.close();
+        }
+        InputOutcome artifactOutcome = artifactOnly.openingInput().result().toCompletableFuture().get(1, TimeUnit.SECONDS);
+        assertEquals(InputOutcome.Kind.INDETERMINATE, artifactOutcome.kind(),
+                "closing settles the unattributed opening batch as INDETERMINATE, never REJECTED");
+    }
+
+    @Test
     void openingTaskHistoryProvesMessageOnlyOpenerAndCallLocalErrorRejectsBeforeBinding() throws Exception {
         String reference = "opening-task-proof";
         ScriptedTransport proofPeer = new ScriptedTransport(true);

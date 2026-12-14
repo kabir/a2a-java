@@ -87,6 +87,7 @@ import org.a2aproject.sdk.spec.MethodNotFoundError;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.StreamError;
 import org.a2aproject.sdk.spec.Task;
+import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskIdParams;
 import org.a2aproject.sdk.spec.TaskNotCancelableError;
 import org.a2aproject.sdk.spec.TaskNotFoundError;
@@ -1783,14 +1784,23 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
                 return;
             }
 
-            if (message == null || !input.artifactUpdates().isEmpty()) {
-                throw new InvalidParamsError("A live gRPC opener must be a message or subscribe");
+            // T07b: an opener may carry a message plus artifact updates, or target an existing task with
+            // artifact updates only. A new task still requires an opening message (enforced again in the
+            // handler seam), and a taskless artifact-only opener is rejected before exchange allocation.
+            if (message == null && input.artifactUpdates().isEmpty()) {
+                throw new InvalidParamsError("A live gRPC opener must carry a message, artifact updates, or a subscribe");
+            }
+            String openerTaskId = message == null ? artifactOnlyTaskId(input) : message.taskId();
+            if (message == null && openerTaskId == null) {
+                throw new InvalidParamsError("An artifact-only live gRPC opener must target an existing task");
             }
             InterfaceRegistration selected = requireFixtureRegistration(frameTenant);
             ServerCallContext context = createLiveFixtureCallContext(response, frameTenant, selected);
-            InputModeValidator.validate(message, Objects.requireNonNull(context.getEffectiveAgentCard()).card());
-            getRequestHandler().authorizeTaskAccess(message.taskId(), context, TaskOperation.MESSAGE_SEND_STREAM);
-            String reference = reserveReference(message.messageId());
+            if (message != null) {
+                InputModeValidator.validate(message, Objects.requireNonNull(context.getEffectiveAgentCard()).card());
+            }
+            getRequestHandler().authorizeTaskAccess(openerTaskId, context, TaskOperation.MESSAGE_SEND_STREAM);
+            String reference = message == null ? null : reserveReference(message.messageId());
             try {
                 openAttempt(context, selected, frameTenant, LiveOpenParams.input(input));
             } catch (RuntimeException | Error failure) {
@@ -1989,6 +1999,15 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             return false;
         }
 
+        private static @Nullable String artifactOnlyTaskId(SendInputParams input) {
+            for (TaskArtifactUpdateEvent update : input.artifactUpdates()) {
+                if (update.taskId() == null || update.taskId().isBlank()) {
+                    return null;
+                }
+            }
+            return input.artifactUpdates().get(0).taskId();
+        }
+
         private void reject(A2AError error, @Nullable String reference, @Nullable String taskId) {
             A2AErrorCodes errorCode = A2AErrorCodes.fromCode(error.getCode());
             String code = errorCode == null ? "UNKNOWN" : errorCode.grpcStatus();
@@ -2045,16 +2064,30 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
             }
         }
 
+        /**
+         * Returns the reference a request-local rejection may carry. Message-only sends keep their unique
+         * message reference. T07b draft: an opening batch that also carries artifacts is still uniquely
+         * identified by its message reference, and a rejected opening request is batch-local noncommit, so
+         * the opening rejection carries it too. Subsequent mixed batches keep the accepted T07a
+         * reference-less policy because a message update proves only the message of a later batch.
+         */
         private @Nullable String unambiguousReference(org.a2aproject.sdk.grpc.StreamRequest frame) {
             if (!frame.hasSendMessage()) {
                 return null;
             }
             org.a2aproject.sdk.grpc.SendMessageRequest send = frame.getSendMessage();
-            if (send.hasMessage() && send.getArtifactUpdatesCount() == 0) {
-                String id = send.getMessage().getMessageId();
-                return id.isBlank() ? null : id;
+            if (!send.hasMessage()) {
+                return null;
             }
-            return null;
+            String id = send.getMessage().getMessageId();
+            if (id.isBlank()) {
+                return null;
+            }
+            if (send.getArtifactUpdatesCount() == 0) {
+                return id;
+            }
+            boolean opening = exchange == null || !exchange.isBound();
+            return opening ? id : null;
         }
 
         private static boolean isTerminal(StreamResponse frame) {

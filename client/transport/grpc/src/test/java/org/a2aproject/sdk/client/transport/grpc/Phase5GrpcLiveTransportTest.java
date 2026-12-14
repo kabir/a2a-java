@@ -460,44 +460,173 @@ class Phase5GrpcLiveTransportTest {
     }
 
     @Test
-    void artifactBearingOpenersAreRejectedBeforeRpcAndAfterInterceptorRewrite() throws Exception {
-        try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
+    void openingShapesCrossToThePeerAndKeepOpenerIdentityUnderInterceptorRewrite() throws Exception {
+        // A mixed new-task opening batch crosses with its message and provisional artifact updates and
+        // receives its opening Task.
+        try (ScriptedPeer peer = new ScriptedPeer(false, false, true, false, false, false)) {
             GrpcTransport transport = peer.transport(List.of());
-            SendInputParams mixed = inputWithArtifacts("artifact-opener", true,
-                    List.of(artifact("opener-artifact", "payload", false, true, 70)));
-            SendInputParams artifactOnly = inputWithArtifacts("unused", false,
-                    List.of(artifact("artifact-only-opener", "payload", false, true, 71)));
+            Message openingMessage = Message.builder().messageId("mixed-opener")
+                    .role(Message.Role.ROLE_USER).parts(new TextPart("mixed-opener")).build();
+            TaskArtifactUpdateEvent provisionalArtifact = TaskArtifactUpdateEvent.builder().taskId("")
+                    .contextId("")
+                    .artifact(Artifact.builder().artifactId("opener-artifact")
+                            .parts(List.of(new TextPart("payload"))).role(Message.Role.ROLE_USER).build())
+                    .append(false).lastChunk(true).generation(71).build();
+            SendInputParams mixed = SendInputParams.builder().message(openingMessage)
+                    .artifactUpdates(List.of(provisionalArtifact)).build();
+            TransportLiveSession session = transport.openLive(LiveOpenParams.sendInput(mixed),
+                    SpiCallOptions.defaults(), null);
+            CountDownLatch taskSeen = new CountDownLatch(1);
+            AtomicReference<Throwable> streamFailure = new AtomicReference<>();
+            FrameSubscriber subscriber = new FrameSubscriber(taskSeen, streamFailure);
+            session.observation().subscribe(subscriber);
             try {
-                assertThrows(A2AClientException.class, () ->
-                        transport.openLive(LiveOpenParams.sendInput(mixed), SpiCallOptions.defaults(), null));
-                assertThrows(A2AClientException.class, () ->
-                        transport.openLive(LiveOpenParams.sendInput(artifactOnly), SpiCallOptions.defaults(), null));
-                assertEquals(0, peer.liveCalls.get());
+                session.observation().ready().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertTrue(taskSeen.await(5, TimeUnit.SECONDS),
+                        "opening Task baseline not observed: " + streamFailure.get());
+                Task task = assertInstanceOf(Task.class, subscriber.observedTask.get().event());
+                assertEquals(List.of("mixed-opener"), task.history().stream().map(Message::messageId).toList());
+                StreamRequest frame = peer.requests.poll(5, TimeUnit.SECONDS);
+                assertNotNull(frame);
+                assertTrue(frame.getSendMessage().hasMessage());
+                assertEquals("mixed-opener", frame.getSendMessage().getMessage().getMessageId());
+                assertEquals("opener-artifact",
+                        frame.getSendMessage().getArtifactUpdates(0).getArtifact().getArtifactId());
+                assertEquals(1, peer.liveCalls.get());
+                assertEquals(1, peer.requestFrames.get());
             } finally {
+                session.close();
                 transport.close();
             }
         }
+        // An artifact-only opener bound to an existing task crosses; its handle stays uncorrelated.
         try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
-            ClientCallInterceptor rewriteToMixed = new ClientCallInterceptor() {
+            GrpcTransport transport = peer.transport(List.of());
+            SendInputParams artifactOnly = SendInputParams.builder()
+                    .artifactUpdates(List.of(artifact(TASK_ID, "artifact-only-opener", "payload", false, true, 72)))
+                    .build();
+            TransportLiveSession session = transport.openLive(LiveOpenParams.sendInput(artifactOnly),
+                    SpiCallOptions.defaults(), null);
+            try {
+                session.observation().subscribe(new FrameSubscriber(new CountDownLatch(1), new AtomicReference<>()));
+                session.observation().ready().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertTrue(peer.awaitMessageFrames(1, Duration.ofSeconds(5)));
+                StreamRequest frame = peer.requests.poll(5, TimeUnit.SECONDS);
+                assertNotNull(frame);
+                assertFalse(frame.getSendMessage().hasMessage());
+                assertEquals("artifact-only-opener",
+                        frame.getSendMessage().getArtifactUpdates(0).getArtifact().getArtifactId());
+                assertFalse(session.openingInput().result().toCompletableFuture().isDone(),
+                        "an artifact-only opener has no message reference to correlate");
+            } finally {
+                session.close();
+                transport.close();
+            }
+        }
+        // Interceptor rewrites that keep the opener identity are dispatched; identity-breaking rewrites are not.
+        try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
+            ClientCallInterceptor addArtifact = new ClientCallInterceptor() {
                 @Override
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
                         AgentCard card, org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
                     var stream = (StreamRequest) payload;
                     var artifactProto = org.a2aproject.sdk.grpc.utils.ProtoUtils.ToProto
-                            .taskArtifactUpdateEvent(artifact("rewritten-opener-artifact", "payload", false, true, 72));
+                            .taskArtifactUpdateEvent(artifact("rewritten-opener-artifact", "payload", false, true, 73));
                     return new PayloadAndHeaders(stream.toBuilder().setSendMessage(
                             stream.getSendMessage().toBuilder().addArtifactUpdates(artifactProto).build()).build(),
                             headers);
                 }
             };
-            GrpcTransport transport = peer.transport(List.of(rewriteToMixed));
+            GrpcTransport transport = peer.transport(List.of(addArtifact));
+            try {
+                TransportLiveSession session = transport.openLive(
+                        LiveOpenParams.sendInput(input("rewritten-opener", null)),
+                        SpiCallOptions.defaults(), null);
+                session.observation().subscribe(new FrameSubscriber(new CountDownLatch(1), new AtomicReference<>()));
+                session.observation().ready().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                StreamRequest frame = peer.requests.poll(5, TimeUnit.SECONDS);
+                assertNotNull(frame);
+                assertEquals("rewritten-opener", frame.getSendMessage().getMessage().getMessageId());
+                assertEquals("rewritten-opener-artifact",
+                        frame.getSendMessage().getArtifactUpdates(0).getArtifact().getArtifactId());
+                assertEquals(1, peer.liveCalls.get());
+                session.close();
+            } finally {
+                transport.close();
+            }
+        }
+        try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
+            ClientCallInterceptor breakIdentity = new ClientCallInterceptor() {
+                @Override
+                public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
+                        AgentCard card, org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
+                    var stream = (StreamRequest) payload;
+                    return new PayloadAndHeaders(stream.toBuilder().setSendMessage(
+                            stream.getSendMessage().toBuilder()
+                                    .setMessage(stream.getSendMessage().getMessage().toBuilder()
+                                            .setMessageId("other-identity").build()).build()).build(),
+                            headers);
+                }
+            };
+            GrpcTransport transport = peer.transport(List.of(breakIdentity));
             try {
                 assertThrows(A2AClientException.class, () ->
-                        transport.openLive(LiveOpenParams.sendInput(input("rewritten-opener", null)),
+                        transport.openLive(LiveOpenParams.sendInput(input("identity-opener", null)),
                                 SpiCallOptions.defaults(), null));
                 assertEquals(0, peer.liveCalls.get(),
-                        "the post-interceptor opener gate rejects a rewritten mixed batch before call start");
+                        "the post-interceptor opener gate rejects a rewritten message identity before call start");
             } finally {
+                transport.close();
+            }
+        }
+        try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
+            ClientCallInterceptor breakArtifactIdentity = new ClientCallInterceptor() {
+                @Override
+                public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
+                        AgentCard card, org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
+                    var stream = (StreamRequest) payload;
+                    var rewritten = org.a2aproject.sdk.grpc.utils.ProtoUtils.ToProto.taskArtifactUpdateEvent(
+                            artifact("other-task", "artifact-only-opener", "payload", false, true, 74));
+                    return new PayloadAndHeaders(stream.toBuilder().setSendMessage(
+                            stream.getSendMessage().toBuilder().clearArtifactUpdates()
+                                    .addArtifactUpdates(rewritten).build()).build(), headers);
+                }
+            };
+            GrpcTransport transport = peer.transport(List.of(breakArtifactIdentity));
+            try {
+                SendInputParams artifactOnly = SendInputParams.builder()
+                        .artifactUpdates(List.of(artifact(TASK_ID, "artifact-only-opener", "payload", false, true, 75)))
+                        .build();
+                assertThrows(A2AClientException.class, () ->
+                        transport.openLive(LiveOpenParams.sendInput(artifactOnly), SpiCallOptions.defaults(), null));
+                assertEquals(0, peer.liveCalls.get(),
+                        "the post-interceptor opener gate rejects a rewritten artifact-only task identity");
+            } finally {
+                transport.close();
+            }
+        }
+    }
+
+    @Test
+    void openingMixedBatchRejectionCarriesItsMessageReference() throws Exception {
+        try (ScriptedPeer peer = new ScriptedPeer(false, true)) {
+            GrpcTransport transport = peer.transport(List.of());
+            SendInputParams mixed = SendInputParams.builder().message(input("reject-me", TASK_ID).message())
+                    .artifactUpdates(List.of(artifact(TASK_ID, "reject-artifact", "payload", false, true, 80)))
+                    .build();
+            TransportLiveSession session = transport.openLive(LiveOpenParams.sendInput(mixed),
+                    SpiCallOptions.defaults(), null);
+            try {
+                session.observation().subscribe(new FrameSubscriber(new CountDownLatch(1), new AtomicReference<>()));
+                session.observation().ready().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                TransportInputResult rejected = session.openingInput().result().toCompletableFuture()
+                        .get(5, TimeUnit.SECONDS);
+                assertEquals(TransportInputResult.Kind.REJECTED, rejected.kind());
+                assertEquals(TransportInputResult.Evidence.EXACT_REQUEST_REJECTION, rejected.evidence());
+                assertEquals("reject-me", rejected.protocolReference());
+                assertEquals(1, peer.liveCalls.get());
+            } finally {
+                session.close();
                 transport.close();
             }
         }
@@ -540,7 +669,12 @@ class Phase5GrpcLiveTransportTest {
 
     private static TaskArtifactUpdateEvent artifact(String id, String text, boolean append,
             boolean lastChunk, long generation) {
-        return TaskArtifactUpdateEvent.builder().taskId(TASK_ID).contextId(CONTEXT_ID)
+        return artifact(TASK_ID, id, text, append, lastChunk, generation);
+    }
+
+    private static TaskArtifactUpdateEvent artifact(@org.jspecify.annotations.Nullable String taskId,
+            String id, String text, boolean append, boolean lastChunk, long generation) {
+        return TaskArtifactUpdateEvent.builder().taskId(taskId).contextId(CONTEXT_ID)
                 .artifact(Artifact.builder().artifactId(id).parts(List.of(new TextPart(text)))
                         .role(Message.Role.ROLE_USER).build())
                 .append(append).lastChunk(lastChunk).generation(generation).build();

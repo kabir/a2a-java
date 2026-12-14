@@ -151,7 +151,7 @@ class GrpcChannelMetadataTest {
     }
 
     @Test
-    void liveOpenerInterceptorCannotAddAnArtifact() throws Exception {
+    void liveOpenerInterceptorMayAddArtifactsWhileKeepingMessageIdentity() throws Exception {
         try (Fixture fixture = fixture("1.1")) {
             AgentCard card = fixture.card();
             AtomicInteger intercepts = new AtomicInteger();
@@ -173,11 +173,20 @@ class GrpcChannelMetadataTest {
                     card.supportedInterfaces().get(1), List.of(appendArtifact), true);
             try {
                 Message opener = Message.builder(MESSAGE).taskId("metadata-task").contextId("metadata-context").build();
-                assertThrows(A2AClientException.class, () -> transport.openLive(
+                TransportLiveSession session = transport.openLive(
                         LiveOpenParams.sendInput(SendInputParams.from(new MessageSendParams(opener, null, null))),
-                        SpiCallOptions.defaults(), null));
-                assertEquals(0, fixture.liveCalls().get());
-                assertEquals(1, intercepts.get());
+                        SpiCallOptions.defaults(), null);
+                try {
+                    assertTrue(fixture.liveInputSeen().await(5, TimeUnit.SECONDS),
+                            "the rewritten mixed opening batch reaches the peer");
+                    StreamRequest request = fixture.liveRequest().get();
+                    assertEquals("metadata-task", request.getSendMessage().getMessage().getTaskId());
+                    assertEquals(1, request.getSendMessage().getArtifactUpdatesCount(),
+                            "a mixed opening batch is a supported opener shape and reaches the peer");
+                    assertEquals(1, intercepts.get());
+                } finally {
+                    session.close();
+                }
             } finally {
                 transport.close();
             }
