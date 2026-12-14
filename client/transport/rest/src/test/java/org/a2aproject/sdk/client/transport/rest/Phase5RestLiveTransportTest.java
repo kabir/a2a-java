@@ -3,6 +3,7 @@ package org.a2aproject.sdk.client.transport.rest;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -18,6 +19,7 @@ import static org.mockito.Mockito.withSettings;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.protobuf.util.JsonFormat;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
@@ -33,6 +35,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.a2aproject.sdk.client.http.A2AHttpClient;
 import org.a2aproject.sdk.client.http.A2AHttpClientFactory.ClientSelection;
+import org.a2aproject.sdk.client.http.A2AHttpHeaders;
 import org.a2aproject.sdk.client.http.A2AHttpResponse;
 import org.a2aproject.sdk.client.http.ServerSentEvent;
 import org.a2aproject.sdk.client.transport.spi.ClientFeature;
@@ -44,12 +47,18 @@ import org.a2aproject.sdk.client.transport.spi.TransportInputResult;
 import org.a2aproject.sdk.client.transport.spi.TransportLiveSession;
 import org.a2aproject.sdk.client.transport.spi.TransportObservation;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
+import org.a2aproject.sdk.grpc.utils.ProtoJsonUtils;
+import org.a2aproject.sdk.grpc.utils.ProtoUtils;
+import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.AgentCapabilities;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
+import org.a2aproject.sdk.spec.Task;
+import org.a2aproject.sdk.spec.TaskState;
+import org.a2aproject.sdk.spec.TaskStatus;
 import org.a2aproject.sdk.spec.TextPart;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.junit.jupiter.api.Test;
@@ -488,6 +497,188 @@ class Phase5RestLiveTransportTest {
         assertEquals(2, thrown.getSuppressed().length);
         assertSame(b, thrown.getSuppressed()[0]);
         assertSame(c, thrown.getSuppressed()[1]);
+    }
+
+    @Test
+    void shortCallAcknowledgementCommitsItsOwnRequestLocally() throws Exception {
+        A2AHttpClient client = mock(A2AHttpClient.class);
+        A2AHttpClient.PostBuilder openerBuilder = mock(A2AHttpClient.PostBuilder.class, RETURNS_SELF);
+        A2AHttpClient.PostBuilder inputBuilder = mock(A2AHttpClient.PostBuilder.class, RETURNS_SELF);
+        A2AHttpClient.AsyncSSECall downlink = mock(A2AHttpClient.AsyncSSECall.class);
+        A2AHttpClient.AsyncPostCall inputCall = mock(A2AHttpClient.AsyncPostCall.class);
+        CompletableFuture<Void> downlinkCompletion = new CompletableFuture<>();
+        CompletableFuture<A2AHttpResponse> inputResponse = new CompletableFuture<>();
+        when(client.createPost()).thenReturn(openerBuilder, inputBuilder);
+        when(openerBuilder.postAsyncSSECallStatusAware(any(), any(), any())).thenReturn(downlink);
+        when(downlink.completion()).thenReturn(downlinkCompletion);
+        when(inputBuilder.postAsyncResponse()).thenReturn(inputCall);
+        when(inputCall.response()).thenReturn(inputResponse);
+        RestTransport transport = new RestTransport(client, CARD, INTERFACE, null);
+        TransportLiveSession session = transport.openLive(
+                LiveOpenParams.subscribe(new ObserveTaskParams("task-sub", null, null)),
+                SpiCallOptions.defaults(), null);
+        TransportInput input = session.submitInput(input("message-ack"), SpiCallOptions.defaults(), null);
+
+        inputResponse.complete(httpResponse(200, true, taskAckBody("task-sub", 4)));
+        TransportInputResult result = input.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        assertEquals(TransportInputResult.Kind.COMMITTED, result.kind());
+        assertEquals(TransportInputResult.Evidence.EXACT_REQUEST_ACKNOWLEDGEMENT, result.evidence());
+        assertEquals("task-sub", result.taskId());
+        assertEquals("message-ack", result.protocolReference());
+        assertTrue(result.afterDispatch());
+        verify(downlink, never()).cancel();
+        assertFalse(session.observation().completion().toCompletableFuture().isDone(),
+                "an acknowledged short call must not end the downlink");
+        session.close();
+        transport.close();
+    }
+
+    @Test
+    void shortCallAcknowledgementUsesTheMessagesOwnReference() throws Exception {
+        A2AHttpClient client = mock(A2AHttpClient.class);
+        A2AHttpClient.PostBuilder openerBuilder = mock(A2AHttpClient.PostBuilder.class, RETURNS_SELF);
+        A2AHttpClient.PostBuilder inputBuilder = mock(A2AHttpClient.PostBuilder.class, RETURNS_SELF);
+        A2AHttpClient.AsyncSSECall downlink = mock(A2AHttpClient.AsyncSSECall.class);
+        A2AHttpClient.AsyncPostCall inputCall = mock(A2AHttpClient.AsyncPostCall.class);
+        CompletableFuture<Void> downlinkCompletion = new CompletableFuture<>();
+        CompletableFuture<A2AHttpResponse> inputResponse = new CompletableFuture<>();
+        when(client.createPost()).thenReturn(openerBuilder, inputBuilder);
+        when(openerBuilder.postAsyncSSECallStatusAware(any(), any(), any())).thenReturn(downlink);
+        when(downlink.completion()).thenReturn(downlinkCompletion);
+        when(inputBuilder.postAsyncResponse()).thenReturn(inputCall);
+        when(inputCall.response()).thenReturn(inputResponse);
+        RestTransport transport = new RestTransport(client, CARD, INTERFACE, null);
+        TransportLiveSession session = transport.openLive(
+                LiveOpenParams.subscribe(new ObserveTaskParams("task-sub", null, null)),
+                SpiCallOptions.defaults(), null);
+        Message message = Message.builder().role(Message.Role.ROLE_USER).taskId("task-sub")
+                .contextId("context-sub").parts(List.of(new TextPart("hello"))).build();
+        TransportInput input = session.submitInput(SendInputParams.builder().message(message).build(),
+                SpiCallOptions.defaults(), null);
+
+        inputResponse.complete(httpResponse(200, true, taskAckBody("task-sub", 5)));
+        TransportInputResult result = input.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        assertEquals(TransportInputResult.Kind.COMMITTED, result.kind());
+        assertEquals(message.messageId(), result.protocolReference(),
+                "an input carrying a message ID is acknowledged under that caller-local reference");
+        session.close();
+        transport.close();
+    }
+
+    @Test
+    void shortCallRejectionIsCallerLocalAndLeavesTheSessionUsable() throws Exception {
+        A2AHttpClient client = mock(A2AHttpClient.class);
+        A2AHttpClient.PostBuilder openerBuilder = mock(A2AHttpClient.PostBuilder.class, RETURNS_SELF);
+        A2AHttpClient.PostBuilder firstInputBuilder = mock(A2AHttpClient.PostBuilder.class, RETURNS_SELF);
+        A2AHttpClient.PostBuilder secondInputBuilder = mock(A2AHttpClient.PostBuilder.class, RETURNS_SELF);
+        A2AHttpClient.AsyncSSECall downlink = mock(A2AHttpClient.AsyncSSECall.class);
+        A2AHttpClient.AsyncPostCall firstInputCall = mock(A2AHttpClient.AsyncPostCall.class);
+        A2AHttpClient.AsyncPostCall secondInputCall = mock(A2AHttpClient.AsyncPostCall.class);
+        CompletableFuture<Void> downlinkCompletion = new CompletableFuture<>();
+        CompletableFuture<A2AHttpResponse> firstResponse = new CompletableFuture<>();
+        CompletableFuture<A2AHttpResponse> secondResponse = new CompletableFuture<>();
+        when(client.createPost()).thenReturn(openerBuilder, firstInputBuilder, secondInputBuilder);
+        when(openerBuilder.postAsyncSSECallStatusAware(any(), any(), any())).thenReturn(downlink);
+        when(downlink.completion()).thenReturn(downlinkCompletion);
+        when(firstInputBuilder.postAsyncResponse()).thenReturn(firstInputCall);
+        when(secondInputBuilder.postAsyncResponse()).thenReturn(secondInputCall);
+        when(firstInputCall.response()).thenReturn(firstResponse);
+        when(secondInputCall.response()).thenReturn(secondResponse);
+        RestTransport transport = new RestTransport(client, CARD, INTERFACE, null);
+        TransportLiveSession session = transport.openLive(
+                LiveOpenParams.subscribe(new ObserveTaskParams("task-sub", null, null)),
+                SpiCallOptions.defaults(), null);
+        TransportInput rejected = session.submitInput(input("message-rejected"), SpiCallOptions.defaults(), null);
+        TransportInput pending = session.submitInput(input("message-later"), SpiCallOptions.defaults(), null);
+
+        firstResponse.complete(httpResponse(422, false,
+                structuredErrorBody("INVALID_PARAMS", "Live input identity does not match the task")));
+        TransportInputResult rejectedResult = rejected.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        assertEquals(TransportInputResult.Kind.REJECTED, rejectedResult.kind());
+        assertEquals(TransportInputResult.Evidence.EXACT_REQUEST_REJECTION, rejectedResult.evidence());
+        assertEquals("task-sub", rejectedResult.taskId());
+        assertEquals("message-rejected", rejectedResult.protocolReference());
+        assertTrue(rejectedResult.cause() instanceof A2AClientException);
+        assertNull(pending.currentResult(), "a caller-local rejection must not settle another input");
+        verify(downlink, never()).cancel();
+
+        secondResponse.complete(httpResponse(200, true, taskAckBody("task-sub", 6)));
+        TransportInputResult laterResult = pending.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertEquals(TransportInputResult.Kind.COMMITTED, laterResult.kind(),
+                "the session stays usable after a caller-local rejection");
+        session.close();
+        transport.close();
+    }
+
+    @Test
+    void ambiguousShortCallErrorsStayIndeterminate() throws Exception {
+        A2AHttpClient client = mock(A2AHttpClient.class);
+        A2AHttpClient.PostBuilder openerBuilder = mock(A2AHttpClient.PostBuilder.class, RETURNS_SELF);
+        A2AHttpClient.PostBuilder firstInputBuilder = mock(A2AHttpClient.PostBuilder.class, RETURNS_SELF);
+        A2AHttpClient.PostBuilder secondInputBuilder = mock(A2AHttpClient.PostBuilder.class, RETURNS_SELF);
+        A2AHttpClient.AsyncSSECall downlink = mock(A2AHttpClient.AsyncSSECall.class);
+        A2AHttpClient.AsyncPostCall firstInputCall = mock(A2AHttpClient.AsyncPostCall.class);
+        A2AHttpClient.AsyncPostCall secondInputCall = mock(A2AHttpClient.AsyncPostCall.class);
+        when(client.createPost()).thenReturn(openerBuilder, firstInputBuilder, secondInputBuilder);
+        when(openerBuilder.postAsyncSSECallStatusAware(any(), any(), any())).thenReturn(downlink);
+        when(downlink.completion()).thenReturn(new CompletableFuture<>());
+        when(firstInputBuilder.postAsyncResponse()).thenReturn(firstInputCall);
+        when(secondInputBuilder.postAsyncResponse()).thenReturn(secondInputCall);
+        when(firstInputCall.response()).thenReturn(new CompletableFuture<>());
+        when(secondInputCall.response()).thenReturn(new CompletableFuture<>());
+        RestTransport transport = new RestTransport(client, CARD, INTERFACE, null);
+        TransportLiveSession session = transport.openLive(
+                LiveOpenParams.subscribe(new ObserveTaskParams("task-sub", null, null)),
+                SpiCallOptions.defaults(), null);
+        TransportInput internalErrored = session.submitInput(input("message-internal"),
+                SpiCallOptions.defaults(), null);
+        TransportInput unmapped = session.submitInput(input("message-unmapped"), SpiCallOptions.defaults(), null);
+
+        CompletableFuture<A2AHttpResponse> firstResponse = (CompletableFuture<A2AHttpResponse>)
+                firstInputCall.response();
+        CompletableFuture<A2AHttpResponse> secondResponse = (CompletableFuture<A2AHttpResponse>)
+                secondInputCall.response();
+        firstResponse.complete(httpResponse(500, false, structuredErrorBody("INTERNAL", "Internal error")));
+        secondResponse.complete(httpResponse(502, false, "{\"unexpected\":true}"));
+
+        TransportInputResult internalResult = internalErrored.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        TransportInputResult unmappedResult = unmapped.result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertEquals(TransportInputResult.Kind.INDETERMINATE, internalResult.kind(),
+                "INTERNAL may mask a post-commit unknown outcome and cannot prove noncommit");
+        assertEquals("message-internal", internalResult.protocolReference());
+        assertEquals(TransportInputResult.Kind.INDETERMINATE, unmappedResult.kind(),
+                "an unmapped status cannot prove noncommit");
+        session.close();
+        transport.close();
+    }
+
+    private static A2AHttpResponse httpResponse(int status, boolean success, String body) {
+        A2AHttpResponse response = mock(A2AHttpResponse.class);
+        when(response.status()).thenReturn(status);
+        when(response.success()).thenReturn(success);
+        when(response.body()).thenReturn(body);
+        when(response.headers()).thenReturn(A2AHttpHeaders.EMPTY);
+        return response;
+    }
+
+    private static String taskAckBody(String taskId, long generation) throws Exception {
+        Task task = Task.builder().id(taskId).contextId("context-sub")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).generation(generation).build();
+        return ProtoJsonUtils.toJson(JsonFormat.printer().alwaysPrintFieldsWithNoPresence(),
+                ProtoUtils.ToProto.task(task));
+    }
+
+    private static String structuredErrorBody(String reason, String message) {
+        return "{\"error\":{\"code\":422,\"message\":" + quotes(message)
+                + ",\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\","
+                + "\"reason\":\"" + reason + "\",\"domain\":\"a2a-protocol.org\"}]}}";
+    }
+
+    private static String quotes(String value) {
+        return "\"" + value + "\"";
     }
 
     private static A2AHttpClient.AsyncSSECall pendingDownlink(A2AHttpClient client,

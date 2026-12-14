@@ -75,6 +75,7 @@ import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
 import org.a2aproject.sdk.spec.A2AClientError;
 import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.A2AClientHTTPError;
+import org.a2aproject.sdk.spec.A2AError;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.CancelTaskParams;
@@ -82,10 +83,13 @@ import org.a2aproject.sdk.spec.DeleteTaskPushNotificationConfigParams;
 import org.a2aproject.sdk.spec.EventKind;
 import org.a2aproject.sdk.spec.GetExtendedAgentCardParams;
 import org.a2aproject.sdk.spec.GetTaskPushNotificationConfigParams;
+import org.a2aproject.sdk.spec.InternalError;
+import org.a2aproject.sdk.spec.InvalidAgentResponseError;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsResult;
 import org.a2aproject.sdk.spec.ListTasksParams;
 import org.a2aproject.sdk.spec.MessageSendParams;
+import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
@@ -1200,13 +1204,7 @@ public class RestTransport implements VersionedClientTransport, AutoCloseable {
                     inputResponses.remove(response);
                     inputCalls.remove(call);
                     if (!closed.get() && input.currentResult() == null) {
-                        Throwable cause = failure == null
-                                ? httpResponse == null ? new IllegalStateException("Empty REST live input response")
-                                        : httpResponse.success() ? null : RestErrorMapper.mapRestError(httpResponse)
-                                : failure instanceof CompletionException && failure.getCause() != null
-                                        ? failure.getCause() : failure;
-                        // RC acknowledgement correlation is intentionally left to the REST binding completion task.
-                        input.complete(TransportInputResult.indeterminate(taskId, null, cause));
+                        input.complete(classifyShortCallResponse(params, input, taskId, httpResponse, failure));
                     }
                     finishInputWrite(inputWrite);
                 });
@@ -1225,6 +1223,72 @@ public class RestTransport implements VersionedClientTransport, AutoCloseable {
         private TransportInput.DispatchDecision dispatchDecision() {
             return closed.get() || inputClosed.get() ? TransportInput.DispatchDecision.SESSION_CLOSED
                     : TransportInput.DispatchDecision.PERMITTED;
+        }
+
+        /**
+         * Classifies one short-call response against its own request. The resolved HTTP call's response is
+         * caller-local: a 2xx body carrying the mapped Task is that call's own whole-request commit
+         * acknowledgement, and a definitive structured rejection proves that call's noncommit. Transport loss,
+         * unmapped statuses, unparseable bodies, INTERNAL and agent-response errors stay INDETERMINATE because
+         * they cannot exclude a post-commit outcome. This is a dev-1.1-informed draft choice under the pinned RC:
+         * the controlled server returns the committed Task only after the whole batch commits, and G5-H
+         * cross-exchange association is not claimed here.
+         */
+        private static TransportInputResult classifyShortCallResponse(SendInputParams params, TransportInput input,
+                @Nullable String localTaskId, @Nullable A2AHttpResponse httpResponse, @Nullable Throwable failure) {
+            String reference = shortCallReference(params, input);
+            if (failure != null) {
+                return TransportInputResult.indeterminate(localTaskId, reference,
+                        failure instanceof CompletionException && failure.getCause() != null ? failure.getCause()
+                                : failure);
+            }
+            if (httpResponse == null) {
+                return TransportInputResult.indeterminate(localTaskId, reference,
+                        new IllegalStateException("Empty REST live input response"));
+            }
+            if (httpResponse.success()) {
+                Task acknowledged = parseAcknowledgedTask(httpResponse.body());
+                if (acknowledged == null || acknowledged.id() == null || acknowledged.id().isBlank()) {
+                    return TransportInputResult.indeterminate(localTaskId, reference,
+                            new A2AClientException("REST live input response carried no mapped Task acknowledgement"));
+                }
+                return TransportInputResult.committed(acknowledged.id(), reference,
+                        TransportInputResult.Evidence.EXACT_REQUEST_ACKNOWLEDGEMENT);
+            }
+            A2AClientException mapped = RestErrorMapper.mapRestError(httpResponse);
+            Throwable cause = mapped.getCause() != null ? mapped.getCause() : mapped;
+            if (localTaskId != null && isDefinitiveRejection(cause)) {
+                return TransportInputResult.rejected(localTaskId, reference, mapped);
+            }
+            return TransportInputResult.indeterminate(localTaskId, reference, mapped);
+        }
+
+        /** The caller-local reference of one short call: its message ID, else the input's local ID. */
+        private static String shortCallReference(SendInputParams params, TransportInput input) {
+            Message message = params.message();
+            return message != null && message.messageId() != null ? message.messageId() : input.localId();
+        }
+
+        /**
+         * Definitive request-local noncommit evidence. INTERNAL may mask an unknown post-commit storage outcome on
+         * the live short leg, and INVALID_AGENT_RESPONSE concerns output validation, so neither can prove noncommit.
+         */
+        private static boolean isDefinitiveRejection(Throwable cause) {
+            return cause instanceof A2AError error && !(cause instanceof InternalError)
+                    && !(cause instanceof InvalidAgentResponseError);
+        }
+
+        private static @Nullable Task parseAcknowledgedTask(@Nullable String body) {
+            if (body == null || body.isBlank()) {
+                return null;
+            }
+            try {
+                org.a2aproject.sdk.grpc.Task.Builder builder = org.a2aproject.sdk.grpc.Task.newBuilder();
+                ProtoJsonUtils.mergeIgnoringUnknownFields(body, builder);
+                return ProtoUtils.FromProto.task(builder);
+            } catch (RuntimeException | InvalidProtocolBufferException failure) {
+                return null;
+            }
         }
 
         private @Nullable String openingTaskId() {

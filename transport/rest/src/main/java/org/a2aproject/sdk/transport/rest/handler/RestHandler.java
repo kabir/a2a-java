@@ -59,6 +59,7 @@ import org.a2aproject.sdk.server.requesthandlers.LiveRequestExchange;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
 import org.a2aproject.sdk.server.util.CdiUtils;
 import org.a2aproject.sdk.server.util.async.Internal;
+import org.a2aproject.sdk.server.version.InterfaceRegistration;
 import org.a2aproject.sdk.server.version.ServerVersionPolicy;
 import org.a2aproject.sdk.server.version.VersionedOutputProjector;
 import org.a2aproject.sdk.spec.A2AError;
@@ -87,6 +88,7 @@ import org.a2aproject.sdk.spec.TaskNotFoundError;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskQueryParams;
 import org.a2aproject.sdk.spec.TaskState;
+import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.a2aproject.sdk.spec.util.ErrorDetail;
 import org.a2aproject.sdk.spec.util.Utils;
@@ -392,6 +394,7 @@ public class RestHandler {
             if (context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
                 throw new UnsupportedOperationError();
             }
+            requirePrivateFixtureLiveRegistration(context);
             EffectiveAgentCard effectiveCard = preflight(tenant, context, STREAMING);
             org.a2aproject.sdk.grpc.StreamRequest.Builder request = org.a2aproject.sdk.grpc.StreamRequest
                     .newBuilder();
@@ -463,6 +466,7 @@ public class RestHandler {
             if (context.getVersionPolicy() != ServerVersionPolicy.V1_1) {
                 throw new UnsupportedOperationError();
             }
+            requirePrivateFixtureLiveRegistration(context);
             EffectiveAgentCard effectiveCard = preflight(tenant, context, STREAMING);
             org.a2aproject.sdk.grpc.StreamRequest.Builder request = org.a2aproject.sdk.grpc.StreamRequest
                     .newBuilder();
@@ -504,6 +508,21 @@ public class RestHandler {
             throws InvalidParamsError {
         if (!requestedTenant.isEmpty() && !Objects.equals(requestedTenant, effectiveTenant)) {
             throw new InvalidParamsError("StreamRequest tenant does not match the selected REST tenant");
+        }
+    }
+
+    /**
+     * T06 exposure gate at the first REST live entry point. Live dispatch is confined to an explicitly opted-in
+     * experimental 1.1 private-fixture registration for this HTTP binding; a discoverable registration is a gated
+     * shape and is rejected before any exchange is allocated or dispatched. A context without an attached
+     * registration keeps the controlled-leg contract: no public route is registered for it.
+     */
+    private static void requirePrivateFixtureLiveRegistration(ServerCallContext context)
+            throws UnsupportedOperationError {
+        InterfaceRegistration registration = context.getInterfaceRegistration();
+        if (registration != null && (!registration.privateFixture()
+                || registration.binding() != TransportProtocol.HTTP_JSON)) {
+            throw new UnsupportedOperationError();
         }
     }
 
