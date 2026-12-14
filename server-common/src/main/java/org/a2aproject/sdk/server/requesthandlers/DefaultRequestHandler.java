@@ -298,6 +298,13 @@ public class DefaultRequestHandler implements RequestHandler {
     @SuppressWarnings("NullAway")
     @Nullable Instance<LiveCommandAdapter> liveCommandAdapterInstance;
 
+    // Only used inside initConfig() (CDI lifecycle). In static create() paths this field
+    // remains null and is never accessed, hence the NullAway suppression.
+    @Inject
+    @Any
+    @SuppressWarnings("NullAway")
+    @Nullable Instance<LiveCommandClock> liveCommandClockInstance;
+
     private @Nullable TaskAuthorizationProvider authorizationProvider;
 
     private @Nullable AgentExecutorRouter agentExecutorRouter;
@@ -612,7 +619,8 @@ public class DefaultRequestHandler implements RequestHandler {
         requirePositiveProposalTimeout(proposalResultObservationTimeoutMillis, A2A_TASK_PROPOSAL_RESULT_TIMEOUT_MILLIS);
         authorizationProvider = CdiUtils.getIfResolvable(authorizationProviderInstance);
         agentExecutorRouter = CdiUtils.getIfResolvable(agentExecutorRouterInstance);
-        installLiveCommandSupport(CdiUtils.getIfResolvable(liveCommandAdapterInstance), null, null);
+        installLiveCommandSupport(CdiUtils.getIfResolvable(liveCommandAdapterInstance),
+                resolveLiveCommandClock(), null);
         if (agentExecutor == null && agentExecutorInstance != null) {
             agentExecutor = CdiUtils.resolveDefault(agentExecutorInstance);
         }
@@ -2807,6 +2815,30 @@ public class DefaultRequestHandler implements RequestHandler {
                         "the live owner could not confirm the command outcome"
                                 + (reply.message() == null ? "" : ": " + reply.message()));
         }
+    }
+
+    /**
+     * Resolves the deployment's live-command clock from CDI, reusing the local selection idiom of the
+     * other optional beans. An unambiguously selected {@link LiveCommandClock} keeps its existing
+     * verified attestation in the handler; an absent bean keeps the fail-closed unattested default
+     * ({@link LiveCommandClock#systemUtc()}), and an ambiguous selection fails startup instead of
+     * guessing which clock attests this node. The programmatic builder path is unaffected: without
+     * CDI this instance field is null and the builder-supplied clock (if any) stays in place.
+     */
+    private @Nullable LiveCommandClock resolveLiveCommandClock() {
+        Instance<LiveCommandClock> instance = liveCommandClockInstance;
+        if (instance == null) {
+            return null;
+        }
+        if (instance.isResolvable()) {
+            return instance.get();
+        }
+        if (instance.isAmbiguous()) {
+            throw new IllegalStateException(
+                    "Multiple LiveCommandClock beans detected — ensure exactly one unambiguous "
+                            + "LiveCommandClock bean exists");
+        }
+        return null;
     }
 
     /** Installs the optional cluster live-command seam; {@code null} keeps the existing behavior. */
