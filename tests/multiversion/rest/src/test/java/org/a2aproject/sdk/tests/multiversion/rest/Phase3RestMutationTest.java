@@ -1,6 +1,8 @@
 package org.a2aproject.sdk.tests.multiversion.rest;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.URI;
@@ -22,6 +24,7 @@ import com.google.protobuf.util.JsonFormat;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
 import io.vertx.core.Vertx;
+import org.a2aproject.sdk.client.Client;
 import org.a2aproject.sdk.client.ClientBuilder;
 import org.a2aproject.sdk.client.http.vertx.VertxA2AHttpClient;
 import org.a2aproject.sdk.client.transport.rest.RestTransport;
@@ -39,20 +42,27 @@ import org.a2aproject.sdk.grpc.utils.StreamDecoder;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.apps.common.Phase3MutationScenarios;
 import org.a2aproject.sdk.server.apps.common.Phase3OldObserver;
+import org.a2aproject.sdk.server.apps.common.Phase3Webhook;
 import org.a2aproject.sdk.server.apps.common.TestUtilsBean;
 import org.a2aproject.sdk.server.auth.UnauthenticatedUser;
 import org.a2aproject.sdk.spec.Artifact;
+import org.a2aproject.sdk.spec.Message;
+import org.a2aproject.sdk.spec.MessageSendConfiguration;
+import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskMessageUpdateEvent;
+import org.a2aproject.sdk.spec.TaskState;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
+import org.a2aproject.sdk.spec.TextPart;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.transport.rest.handler.RestHandler;
 import org.a2aproject.sdk.transport.rest.handler.RestHandler.HTTPRestResponse;
 import org.a2aproject.sdk.transport.rest.handler.RestHandler.HTTPRestStreamingResponse;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 
 /** P3-T18 REST production slice: the shared scenarios against the real reference server. */
 @QuarkusTest
@@ -155,6 +165,73 @@ public class Phase3RestMutationTest extends Phase3MutationScenarios {
     void noFrameWasUndecodableByTheOlderClient() {
         assertTrue(undecodableOldFrames.isEmpty(),
                 () -> "older-version clients could not decode these REST frames: " + undecodableOldFrames);
+    }
+
+    /**
+     * REST wiring of the shared terminal-proposal scenario onto the fixture's valid profiles.
+     *
+     * <p>The approved Phase 5 exposure decision keeps every discoverable 1.1 tuple on a streaming card intentionally
+     * invalid while the live contract is incomplete, so this fixture cannot carry either leg through 1.1 (the
+     * version validator answers a 1.1 request with VERSION_NOT_SUPPORTED, stream-enabled or not). The stream-disabled
+     * leg therefore runs on the ordinary 1.0 registration and the streaming leg on the tenant's genuine legacy-only
+     * streaming registration ({@code phase1-2} provisions only the 1.0 tuple of the streaming card). Every assertion
+     * of the shared scenario is retained: terminal closure of the calling response, the final artifact before
+     * closure, the inline config registered before notification eligibility, the committed terminal state delivered
+     * through that config with its final artifact, and the negative no-config control that is never notified.</p>
+     */
+    @Override
+    @Test
+    public void terminalFullProposalDeliversFinalArtifactsBeforeClosureAndTheInlineConfigPrecedesEligibility()
+            throws Exception {
+        for (boolean streaming : new boolean[] {false, true}) {
+            Client client = open("1.0", streaming, false);
+            Collected seen = new Collected();
+            int mark = executionMark();
+            String id = "p3-terminal-" + streaming;
+            SendInputParams.Builder input = SendInputParams.builder()
+                    .message(Message.builder().messageId(id).contextId(id)
+                            .role(Message.Role.ROLE_USER).parts(List.of(new TextPart("phase3:terminal-proposal")))
+                            .build())
+                    .configuration(MessageSendConfiguration.builder().taskPushNotificationConfig(inlineConfig()).build());
+            if (streaming) {
+                input.tenant("phase1-2");
+            }
+            client.sendInput(input.build(), List.of(seen.consumer()), seen.errors(), null);
+
+            assertTrue(seen.awaitTerminal(15), () -> "terminal proposal must close the stream: " + seen.events);
+            assertNull(seen.failure.get());
+            Task last = seen.lastTask();
+            track(last.id());
+            assertEquals(TaskState.TASK_STATE_COMPLETED, last.status().state());
+            assertEquals("p3-final", last.artifacts().get(0).artifactId(), "final artifacts arrive before closure");
+            assertEquals(last.id(), executionTaskAt(mark));
+            assertEquals(1, pushConfigCount(last.id()),
+                    "the inline config of an immediately terminal task is registered");
+
+            // The config was registered before the task became notification-eligible, so the terminal state itself
+            // is delivered to the webhook, with its final artifact, and exactly the committed state.
+            List<StreamingEventKind> delivered = awaitTerminalNotification(last.id());
+            assertFalse(delivered.isEmpty(), () -> "the terminal state must be notified through the inline config; "
+                    + "everything the receiver saw: " + Phase3Webhook.RECEIVED);
+            assertTrue(delivered.stream().anyMatch(event -> event instanceof Task task
+                            && task.artifacts().stream().anyMatch(a -> a.artifactId().equals("p3-final"))
+                            || event instanceof TaskArtifactUpdateEvent artifact
+                            && artifact.artifact().artifactId().equals("p3-final")),
+                    () -> "the final artifact is part of the notified state: " + delivered);
+        }
+
+        // Negative control: the same input without an inline config is never notified.
+        Client client = open("1.0", false, false);
+        int mark = executionMark();
+        client.sendMessage(Message.builder().messageId("p3-terminal-noconfig").contextId("p3-terminal-noconfig")
+                .role(Message.Role.ROLE_USER).parts(List.of(new TextPart("phase3:terminal-proposal"))).build(),
+                List.of((event, card) -> { }), null, null);
+        String noConfigTask = executionTaskAt(mark);
+        track(noConfigTask);
+        Thread.sleep(1_000);
+        assertEquals(0, pushConfigCount(noConfigTask));
+        assertTrue(Phase3Webhook.eventsFor(noConfigTask).isEmpty(),
+                "without a registered config nothing is notified");
     }
 
     private static Flow.Publisher<String> streamingPublisher(HTTPRestResponse response) {

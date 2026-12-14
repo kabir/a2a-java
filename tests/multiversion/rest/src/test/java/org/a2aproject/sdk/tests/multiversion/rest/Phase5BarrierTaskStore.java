@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import jakarta.annotation.PreDestroy;
 import jakarta.annotation.Priority;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.inject.Any;
 import jakarta.enterprise.inject.Instance;
 import jakarta.enterprise.inject.Alternative;
 import jakarta.inject.Inject;
@@ -15,7 +16,9 @@ import jakarta.inject.Inject;
 import io.quarkus.arc.Arc;
 import io.quarkus.arc.ClientProxy;
 import org.a2aproject.sdk.server.ServerCallContext;
+import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
 import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
+import org.a2aproject.sdk.server.tasks.InMemoryWebhookDispatchGate;
 import org.a2aproject.sdk.server.tasks.TaskSnapshot;
 import org.a2aproject.sdk.server.common.quarkus.ReferenceHttpPollCall;
 import org.jspecify.annotations.Nullable;
@@ -25,6 +28,18 @@ import org.jspecify.annotations.Nullable;
 @Priority(1)
 @ApplicationScoped
 public class Phase5BarrierTaskStore extends InMemoryTaskStore {
+
+    /**
+     * Forwards to the CDI constructor so the barrier alternative keeps the production store semantics: the resolved
+     * authorization provider, the app-scoped {@link InMemoryWebhookDispatchGate} that {@code OrderedWebhookDispatcher}
+     * reads, and the default-off live cohort. The implicit no-arg constructor would instead initialize webhook lanes
+     * on a private raw gate, so every ordered webhook batch would be silently dropped (lane missing).
+     */
+    @Inject
+    public Phase5BarrierTaskStore(@Any Instance<TaskAuthorizationProvider> authorizationProviderInstance,
+            InMemoryWebhookDispatchGate webhookDispatchGate) {
+        super(authorizationProviderInstance, webhookDispatchGate);
+    }
 
     @Inject
     Instance<Phase5PollRequestContext> requestContext;

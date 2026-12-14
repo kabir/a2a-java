@@ -246,6 +246,10 @@ public abstract class Phase3ScenarioSupport {
         public final AtomicReference<Throwable> failure = new AtomicReference<>();
         private final CountDownLatch failed = new CountDownLatch(1);
 
+        /** Explicitly public so a different-package scenario subclass can instantiate the inherited collector. */
+        public Collected() {
+        }
+
         public BiConsumer<ClientEvent, AgentCard> consumer() {
             return (event, card) -> events.add(event);
         }

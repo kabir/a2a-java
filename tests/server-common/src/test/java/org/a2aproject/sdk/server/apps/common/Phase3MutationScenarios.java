@@ -1103,12 +1103,22 @@ public abstract class Phase3MutationScenarios extends Phase3ScenarioSupport {
 
     // ---- helpers -----------------------------------------------------------------------------------------------
 
-    private static TaskPushNotificationConfig inlineConfig() {
+    /** Snapshot of the executor's occurrence counter; pair with {@link #executionTaskAt(int)}. */
+    protected static int executionMark() {
+        return Phase3Executions.count();
+    }
+
+    /** The task id of the execution started at or after the given mark, for a different-package scenario subclass. */
+    protected static String executionTaskAt(int mark) {
+        return Phase3Executions.taskIdAt(mark);
+    }
+
+    protected static TaskPushNotificationConfig inlineConfig() {
         return TaskPushNotificationConfig.builder().url(Phase3Webhook.url()).build();
     }
 
     /** Waits until the webhook has received the COMPLETED state of the task, as a task or a status update. */
-    private static List<StreamingEventKind> awaitTerminalNotification(String taskId) throws InterruptedException {
+    protected static List<StreamingEventKind> awaitTerminalNotification(String taskId) throws InterruptedException {
         for (int i = 0; i < 200; i++) {
             List<StreamingEventKind> events = Phase3Webhook.eventsFor(taskId);
             if (events.stream().anyMatch(event -> event instanceof Task task
