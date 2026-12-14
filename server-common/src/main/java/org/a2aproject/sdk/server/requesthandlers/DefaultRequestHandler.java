@@ -2483,6 +2483,12 @@ public class DefaultRequestHandler implements RequestHandler {
         if (message != null && message.role() != Message.Role.ROLE_USER) {
             throw new InvalidParamsError("Client message role must be ROLE_USER");
         }
+        // The existing embedded push-config contract (disabled runtime flag, missing configuration store or
+        // missing card capability) is enforced before any live side effect: lease reservation, task or
+        // configuration write, mailbox reservation, executor start or publication. This covers the opening
+        // input and every subsequent combined input on a bound exchange, with the same typed rejection and
+        // the same ordering (before authorization) as the ordinary send paths.
+        validateEmbeddedPushConfig(rawInput.configuration(), context);
 
         String requestedTaskId = firstNonBlank(message == null ? null : message.taskId(),
                 rawInput.artifactUpdates().isEmpty() ? null : rawInput.artifactUpdates().get(0).taskId());
@@ -2799,9 +2805,21 @@ public class DefaultRequestHandler implements RequestHandler {
     }
 
     private void validateEmbeddedPushConfig(MessageSendParams params, @Nullable ServerCallContext context) {
+        validateEmbeddedPushConfig(params.configuration(), context);
+    }
+
+    /**
+     * The embedded push-config contract shared by the ordinary and live input paths: inline push
+     * notification configuration is rejected with {@link PushNotificationNotSupportedError} when the
+     * runtime flag is disabled, no configuration store is wired, or the effective agent card does not
+     * advertise the push-notifications capability. Absent request policy (no effective card) leaves the
+     * values to the store-level refusal rules, exactly like the ordinary send paths.
+     */
+    private void validateEmbeddedPushConfig(@Nullable MessageSendConfiguration configuration,
+            @Nullable ServerCallContext context) {
         EffectiveAgentCard effectiveCard = context != null ? context.getEffectiveAgentCard() : null;
-        if (effectiveCard != null && params.configuration() != null
-                && params.configuration().taskPushNotificationConfig() != null
+        if (effectiveCard != null && configuration != null
+                && configuration.taskPushNotificationConfig() != null
                 && (!pushNotificationsEnabled || pushConfigStore == null
                         || !effectiveCard.card().capabilities().pushNotifications())) {
             throw new PushNotificationNotSupportedError();

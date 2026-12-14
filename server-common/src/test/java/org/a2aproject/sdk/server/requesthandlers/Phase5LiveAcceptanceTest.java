@@ -31,6 +31,7 @@ import org.a2aproject.sdk.server.events.InMemoryQueueManager;
 import org.a2aproject.sdk.server.events.MainEventBus;
 import org.a2aproject.sdk.server.events.MainEventBusProcessor;
 import org.a2aproject.sdk.server.events.MainEventBusProcessorTestSupport;
+import org.a2aproject.sdk.server.tasks.CombinedInputEnrollment;
 import org.a2aproject.sdk.server.tasks.CommittedMutation;
 import org.a2aproject.sdk.server.tasks.ExecutorSubmissionService;
 import org.a2aproject.sdk.server.tasks.ExecutionClaim;
@@ -39,13 +40,17 @@ import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
 import org.a2aproject.sdk.server.tasks.InMemoryTaskStoreTestSupport;
 import org.a2aproject.sdk.server.tasks.LiveInput;
 import org.a2aproject.sdk.server.tasks.PendingTaskInput;
+import org.a2aproject.sdk.server.tasks.PushNotificationConfigStore;
 import org.a2aproject.sdk.server.tasks.PushNotificationSender;
+import org.a2aproject.sdk.server.tasks.TaskCommitSlotCallback;
+import org.a2aproject.sdk.server.tasks.TaskMutation;
 import org.a2aproject.sdk.server.tasks.TaskMutationPlanner;
 import org.a2aproject.sdk.server.tasks.TaskMutationOutcomeUnknownException;
 import org.a2aproject.sdk.server.tasks.TaskProposal;
 import org.a2aproject.sdk.server.tasks.TaskSnapshot;
 import org.a2aproject.sdk.server.tasks.ProposalResult;
 import org.a2aproject.sdk.spec.Artifact;
+import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.MessageSendConfiguration;
 import org.a2aproject.sdk.spec.Task;
@@ -517,6 +522,49 @@ class Phase5LiveAcceptanceTest {
         }
     }
 
+    /**
+     * Review N2 positive seam: when a verified enrollment supports the handler's configuration store,
+     * the combined branch of {@code acceptLiveInput} stages the inline config, commits the joined fenced
+     * mutation, hands the exact batch to the mailbox and publishes it in reserved order — the supported
+     * counterpart of {@link #liveInlineEnrollmentIsRejectedBeforeAnyStoreOrMailboxWrite(boolean)}.
+     */
+    @Test
+    void supportedCombinedLiveInputEnrollsConfigAndDeliversTheExactMailboxBatchOnce() throws Exception {
+        InMemoryTaskStore store = new InMemoryTaskStore(true);
+        Task task = active("combined-live-input");
+        store.save(task, false);
+        InMemoryPushNotificationConfigStore configs = new InMemoryPushNotificationConfigStore();
+        InMemoryCombinedEnrollment enrollment = new InMemoryCombinedEnrollment(store, configs);
+        try (Rig rig = new Rig(store, null, configs, null, enrollment)) {
+            LiveExecutorRegistry.Lease lease = rig.readyLease(task.id(), task.contextId());
+            CompletableFuture<Optional<LiveInput>> read = lease.session().read().toCompletableFuture();
+
+            TaskPushNotificationConfig inline = TaskPushNotificationConfig.builder()
+                    .id("combined-config").url("https://example.test/combined").build();
+            PendingTaskInput pending = new PendingTaskInput(message("combined-message", "combined"), List.of(),
+                    MessageSendConfiguration.builder().taskPushNotificationConfig(inline).build(), Map.of(),
+                    new PendingTaskInput.Admission(task.id(), task.contextId(), null, true, false));
+
+            CommittedMutation committed = rig.handler.acceptLiveInput(lease, pending, "combined-command", false);
+
+            assertEquals(2, committed.snapshot().task().generation());
+            List<TaskPushNotificationConfig> stored = configs.getInfo(
+                    new ListTaskPushNotificationConfigsParams(task.id())).configs();
+            assertEquals(1, stored.size(), "the inline config is enrolled with the committed input");
+            assertEquals(task.id(), stored.get(0).taskId(), "the inline config is defaulted to the live task");
+            assertEquals("combined-config", stored.get(0).id());
+            assertEquals("https://example.test/combined", stored.get(0).url());
+
+            LiveInput delivered = read.get(2, TimeUnit.SECONDS).orElseThrow();
+            assertEquals("combined-command", delivered.commandId());
+            assertEquals(new LiveInput.BatchRange(2, 2), delivered.batchRange());
+            assertEquals(List.of("combined"), textParts(delivered.input().message()));
+            lease.session().stopAccepting();
+            assertFalse(lease.session().read().toCompletableFuture().get(2, TimeUnit.SECONDS).isPresent(),
+                    "the combined input is delivered exactly once");
+        }
+    }
+
     private static List<String> textParts(@org.jspecify.annotations.Nullable Message message) {
         if (message == null) {
             return List.of();
@@ -625,6 +673,46 @@ class Phase5LiveAcceptanceTest {
         }
     }
 
+    /**
+     * Test-only joined enrollment mirroring the JPA profile's order at in-memory fidelity: stage the
+     * configuration write, then run the fenced joined mutation reserving the publication slot before the
+     * commit. It exists to exercise {@code acceptLiveInput}'s supported combined branch without exposing
+     * any new public seam and without enabling durable JPA live admission.
+     */
+    private static final class InMemoryCombinedEnrollment implements CombinedInputEnrollment {
+        private final InMemoryTaskStore store;
+        private final InMemoryPushNotificationConfigStore configs;
+
+        InMemoryCombinedEnrollment(InMemoryTaskStore store, InMemoryPushNotificationConfigStore configs) {
+            this.store = store;
+            this.configs = configs;
+        }
+
+        @Override
+        public boolean supportsCombinedInput(PushNotificationConfigStore configStore) {
+            return configStore == configs;
+        }
+
+        @Override
+        public CommittedMutation enrollAndCommit(PushNotificationConfigStore configStore, String taskId,
+                ExecutionClaim liveClaim, TaskPushNotificationConfig config,
+                @org.jspecify.annotations.Nullable String protocolVersion, TaskMutation mutation,
+                TaskCommitSlotCallback slotCallback) {
+            if (!supportsCombinedInput(configStore)) {
+                throw new UnsupportedOperationError();
+            }
+            if (liveClaim.mode() != ExecutionClaim.Mode.LIVE || !taskId.equals(liveClaim.taskId())) {
+                throw new IllegalArgumentException("combined live input requires the exact LIVE execution claim");
+            }
+            TaskPushNotificationConfig request = config.taskId() == null
+                    ? TaskPushNotificationConfig.builder(config).taskId(taskId).build()
+                    : config;
+            // Staged configuration write first, then the joined fenced mutation in the same enrollment.
+            configs.setInfo(request, protocolVersion);
+            return store.mutateWithExecutionClaim(taskId, liveClaim, mutation, slotCallback);
+        }
+    }
+
     private static final class Rig implements AutoCloseable {
         final InMemoryTaskStore store;
         final InMemoryPushNotificationConfigStore configs;
@@ -651,6 +739,12 @@ class Phase5LiveAcceptanceTest {
 
         Rig(InMemoryTaskStore store, @org.jspecify.annotations.Nullable EventEnqueueHook hook,
                 InMemoryPushNotificationConfigStore configs, @Nullable String taskId) {
+            this(store, hook, configs, taskId, null);
+        }
+
+        Rig(InMemoryTaskStore store, @org.jspecify.annotations.Nullable EventEnqueueHook hook,
+                InMemoryPushNotificationConfigStore configs, @Nullable String taskId,
+                @Nullable CombinedInputEnrollment enrollment) {
             this.store = store;
             this.configs = configs;
             this.hook = hook;
@@ -668,8 +762,10 @@ class Phase5LiveAcceptanceTest {
             this.processor = new MainEventBusProcessor(bus, store, PushNotificationSender.NOOP, queues);
             this.processor.setPushNotificationExecutor(Runnable::run);
             this.handler = DefaultRequestHandler.builder().agentExecutor(liveExecutor()).taskStore(store)
-                    .queueManager(queues).pushConfigStore(configs).mainEventBusProcessor(processor)
-                    .executor(Runnable::run).eventConsumerExecutor(Runnable::run).authorizationRequired(false).build();
+                    .queueManager(queues).pushConfigStore(configs).combinedInputEnrollment(enrollment)
+                    .mainEventBusProcessor(processor)
+                    .executor(Runnable::run).eventConsumerExecutor(Runnable::run).authorizationRequired(false)
+                    .build();
         }
 
         LiveExecutorRegistry.Lease readyLease(String taskId, String contextId) {

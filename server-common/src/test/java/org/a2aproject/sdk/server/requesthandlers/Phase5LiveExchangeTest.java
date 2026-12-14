@@ -38,12 +38,17 @@ import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
 import org.a2aproject.sdk.server.tasks.LiveInput;
 import org.a2aproject.sdk.server.tasks.PushNotificationSender;
 import org.a2aproject.sdk.server.tasks.TaskMutationPlanner;
+import org.a2aproject.sdk.spec.AgentCapabilities;
+import org.a2aproject.sdk.spec.AgentCard;
+import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.InvalidParamsError;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
 import org.a2aproject.sdk.spec.ListTasksParams;
+import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.MessageSendConfiguration;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
+import org.a2aproject.sdk.spec.PushNotificationNotSupportedError;
 import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
@@ -884,9 +889,152 @@ class Phase5LiveExchangeTest {
         }
     }
 
+    /**
+     * The existing embedded push-config contract also governs live openers: a disabled runtime flag or a
+     * card without the push-notifications capability rejects an inline config before any side effect.
+     * The two disabling conditions alternate with the parameter: the capability advertised but the
+     * runtime flag disabled, or the flag enabled without the advertised capability.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void inlinePushConfigOpenerIsRejectedByTheExistingContractBeforeAnyLiveSideEffect(
+            boolean capabilityAdvertised) throws Exception {
+        InMemoryTaskStore store = new InMemoryTaskStore(true);
+        InMemoryPushNotificationConfigStore configs = new InMemoryPushNotificationConfigStore();
+        MainEventBus bus = new MainEventBus();
+        InMemoryQueueManager queues = new InMemoryQueueManager(store, bus);
+        MainEventBusProcessor processor = new MainEventBusProcessor(bus, store, PushNotificationSender.NOOP, queues);
+        ExecutorService agentPool = Executors.newSingleThreadExecutor();
+        ExecutorService eventConsumerPool = Executors.newCachedThreadPool();
+        CountDownLatch executorStarted = new CountDownLatch(1);
+        CountDownLatch allowExecutorExit = new CountDownLatch(1);
+        LiveAgentExecutor liveExecutor = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext context, org.a2aproject.sdk.server.tasks.AgentEmitter emitter) {
+                throw new AssertionError("a rejected opener must not start an executor");
+            }
+
+            @Override
+            public void executeLive(RequestContext context,
+                    org.a2aproject.sdk.server.tasks.AgentEmitter emitter, LiveInputSession session) {
+                session.markReady();
+                executorStarted.countDown();
+                await(allowExecutorExit);
+            }
+        };
+        DefaultRequestHandler handler = DefaultRequestHandler.builder().agentExecutor(liveExecutor)
+                .taskStore(store).queueManager(queues).pushConfigStore(configs).mainEventBusProcessor(processor)
+                .executor(agentPool).eventConsumerExecutor(eventConsumerPool).authorizationRequired(false)
+                .pushNotificationsEnabled(!capabilityAdvertised).build();
+        EventQueueUtil.start(processor);
+        ServerCallContext context = new ServerCallContext(null, Map.of(), Set.of(), "1.1");
+        context.attachEffectiveAgentCard(null, agentCard(capabilityAdvertised));
+        TaskPushNotificationConfig inline = TaskPushNotificationConfig.builder().id("inline-opener")
+                .taskId("provisional-id").url("https://example.test/hook").build();
+        SendInputParams rejected = SendInputParams.builder().message(userMessage("rejected by contract"))
+                .configuration(MessageSendConfiguration.builder().taskPushNotificationConfig(inline).build())
+                .build();
+
+        try (LiveRequestExchange exchange = handler.onOpenLiveExchange(context)) {
+            assertThrows(PushNotificationNotSupportedError.class,
+                    () -> exchange.open(LiveOpenParams.input(rejected)));
+            assertFalse(exchange.isBound());
+            assertEquals(0, store.list(new ListTasksParams(), null).tasks().size());
+            assertEquals(-1, queues.getActiveChildQueueCount("provisional-id"),
+                    "the rejected opener reserved no provisional queue");
+            assertTrue(configs.getInfo(new ListTaskPushNotificationConfigsParams("provisional-id"))
+                    .configs().isEmpty());
+
+            LiveOpenResult opened = exchange.open(LiveOpenParams.input(SendInputParams.builder()
+                    .message(userMessage("valid opener without inline config")).build()));
+            assertTrue(exchange.isBound());
+            assertTrue(executorStarted.await(5, TimeUnit.SECONDS));
+            assertEquals(1, store.list(new ListTasksParams(), null).tasks().size());
+            assertTrue(configs.getInfo(new ListTaskPushNotificationConfigsParams(opened.taskId()))
+                    .configs().isEmpty());
+        } finally {
+            allowExecutorExit.countDown();
+            handler.closePublicationReconciler();
+            EventQueueUtil.stop(processor);
+            agentPool.shutdownNow();
+            eventConsumerPool.shutdownNow();
+        }
+    }
+
+    @Test
+    void subsequentInlinePushConfigIsRejectedByTheExistingContractBeforeAnyLiveSideEffect() throws Exception {
+        InMemoryTaskStore store = new InMemoryTaskStore(true);
+        Task task = Task.builder().id("contract-subsequent").contextId("contract-subsequent-context")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).history(List.of()).generation(1).build();
+        store.save(task, false);
+        InMemoryPushNotificationConfigStore configs = new InMemoryPushNotificationConfigStore();
+        MainEventBus bus = new MainEventBus();
+        InMemoryQueueManager queues = new InMemoryQueueManager(store, bus);
+        MainEventBusProcessor processor = new MainEventBusProcessor(bus, store, PushNotificationSender.NOOP, queues);
+        LiveAgentExecutor liveExecutor = new LiveAgentExecutor() {
+            @Override
+            public void execute(RequestContext context, org.a2aproject.sdk.server.tasks.AgentEmitter emitter) {
+                throw new AssertionError("existing-task input must not start another executor");
+            }
+
+            @Override
+            public void executeLive(RequestContext context,
+                    org.a2aproject.sdk.server.tasks.AgentEmitter emitter, LiveInputSession session) {
+                session.markReady();
+            }
+        };
+        DefaultRequestHandler handler = DefaultRequestHandler.builder().agentExecutor(liveExecutor)
+                .taskStore(store).queueManager(queues).pushConfigStore(configs).mainEventBusProcessor(processor)
+                .authorizationRequired(false).executor(Runnable::run).eventConsumerExecutor(Runnable::run)
+                .pushNotificationsEnabled(false).build();
+        LiveExecutorRegistry.Lease owner = handler.reserveLiveExecutor(task.id(), liveExecutor,
+                new RequestContext.Builder().setTaskId(task.id()).setContextId(task.contextId()).build());
+        owner.session().markReady();
+        EventQueueUtil.start(processor);
+        ServerCallContext context = new ServerCallContext(null, Map.of(), Set.of(), "1.1");
+        context.attachEffectiveAgentCard(null, agentCard(true));
+
+        try (LiveRequestExchange exchange = handler.onOpenLiveExchange(context)) {
+            LiveOpenResult opened = exchange.open(LiveOpenParams.input(liveInput(task, "binding opener")));
+            assertEquals(2, opened.generation());
+
+            TaskPushNotificationConfig inline = TaskPushNotificationConfig.builder().id("inline-subsequent")
+                    .taskId(task.id()).url("https://example.test/hook").build();
+            SendInputParams rejected = SendInputParams.builder()
+                    .message(Message.builder().taskId(task.id()).contextId(task.contextId())
+                            .messageId("rejected-subsequent").role(Message.Role.ROLE_USER)
+                            .parts(List.of(new TextPart("rejected subsequent"))).build())
+                    .configuration(MessageSendConfiguration.builder().taskPushNotificationConfig(inline).build())
+                    .build();
+            assertThrows(PushNotificationNotSupportedError.class, () -> exchange.submitInput(rejected));
+            assertEquals(2, store.get(task.id()).generation(),
+                    "the rejected subsequent input commits nothing");
+            assertEquals(1, store.get(task.id()).history().size());
+            assertTrue(configs.getInfo(new ListTaskPushNotificationConfigsParams(task.id())).configs().isEmpty());
+            assertTrue(exchange.isBound(), "the rejected subsequent input leaves its exchange usable");
+
+            LiveAcceptanceResult accepted = exchange.submitInput(liveInput(task, "valid subsequent"));
+            assertEquals(3, accepted.snapshot().generation());
+            assertTrue(configs.getInfo(new ListTaskPushNotificationConfigsParams(task.id())).configs().isEmpty());
+        } finally {
+            handler.closePublicationReconciler();
+            EventQueueUtil.stop(processor);
+        }
+    }
+
     private static Message userMessage(String text) {
         return Message.builder().messageId("message-" + text.hashCode()).role(Message.Role.ROLE_USER)
                 .parts(List.of(new TextPart(text))).build();
+    }
+
+    private static AgentCard agentCard(boolean pushNotifications) {
+        return AgentCard.builder().name("live-contract-agent").description("Test Agent")
+                .supportedInterfaces(List.of(new AgentInterface(TransportProtocol.JSONRPC.asString(),
+                        "http://localhost:9999", null, "1.0")))
+                .version("1.0.0")
+                .capabilities(AgentCapabilities.builder().pushNotifications(pushNotifications).build())
+                .defaultInputModes(List.of("text")).defaultOutputModes(List.of("text"))
+                .skills(List.of()).build();
     }
 
     private static ServerCallContext liveContext(String principal) {
