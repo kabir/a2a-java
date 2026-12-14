@@ -6,6 +6,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 
+import jakarta.annotation.Priority;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
@@ -35,7 +36,10 @@ public class Phase3AdminRoutes {
     @Inject
     JpaWebhookDispatchGate lanes;
 
-    void onStart(@Observes StartupEvent event) {
+    // Early deterministic priority: the epoch activation and migration must complete before any observer
+    // (fixture or otherwise) resolves the task store, because the execution-owner cohort validates the
+    // fully migrated writer epoch in its PostConstruct.
+    void onStart(@Observes @Priority(10) StartupEvent event) {
         if (!ConfigProvider.getConfig().getOptionalValue("a2a.test.bootstrap-epoch", Boolean.class).orElse(false)) {
             return;
         }

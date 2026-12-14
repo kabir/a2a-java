@@ -61,6 +61,38 @@
             <artifactId>quarkus-arc</artifactId>
             <scope>provided</scope>
         </dependency>
+        <!-- Phase 5 live fixture wiring: the reviewed private command route adapter and its Vert.x listener -->
+        <dependency>
+            <groupId>org.a2aproject.sdk</groupId>
+            <artifactId>a2a-java-sdk-reference-common</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <!-- Phase 5 live fixture observation: the gRPC call-context tracer delegates to the reference factory -->
+        <dependency>
+            <groupId>org.a2aproject.sdk</groupId>
+            <artifactId>a2a-java-sdk-transport-grpc</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.a2aproject.sdk</groupId>
+            <artifactId>a2a-java-sdk-reference-grpc</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkus</groupId>
+            <artifactId>quarkus-grpc</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.quarkus</groupId>
+            <artifactId>quarkus-core</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.vertx</groupId>
+            <artifactId>vertx-core</artifactId>
+            <scope>provided</scope>
+        </dependency>
 
         <!-- CDI -->
         <dependency>

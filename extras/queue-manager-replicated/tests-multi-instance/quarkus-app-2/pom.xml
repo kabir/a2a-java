@@ -102,4 +102,38 @@
             </plugin>
         </plugins>
     </build>
+
+    <!-- Opt-in Phase 5 live fixture packaging: the identity provider behind the fixture's Basic-auth gRPC
+         callers is added ONLY when this explicit Maven profile builds the app (mvn ... -Pphase5-live-fixture).
+         The default package path keeps the exact pre-fixture dependency set, so the @Authenticated JSON-RPC
+         route stays anonymous for the stock unauthenticated packaged tests. -->
+    <profiles>
+        <profile>
+            <id>phase5-live-fixture</id>
+            <!-- Bakes the app in the dedicated "phase5-live" Quarkus build profile: the fixture-only
+                 @IfBuildProfile beans (gRPC registration resolver) are deployed, the %phase5-live.
+                 Basic-auth/embedded-user build-time configuration becomes the app's fixed runtime
+                 profile, and the elytron identity provider is packaged. The default build (this
+                 profile absent) produces the exact pre-fixture stock app. -->
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>io.quarkus</groupId>
+                        <artifactId>quarkus-maven-plugin</artifactId>
+                        <configuration>
+                            <systemProperties>
+                                <quarkus.profile>phase5-live</quarkus.profile>
+                            </systemProperties>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+            <dependencies>
+                <dependency>
+                    <groupId>io.quarkus</groupId>
+                    <artifactId>quarkus-elytron-security-properties-file</artifactId>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 </project>

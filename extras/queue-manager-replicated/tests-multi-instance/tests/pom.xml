@@ -26,6 +26,11 @@
             <artifactId>a2a-java-sdk-transport-jsonrpc</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>org.a2aproject.sdk</groupId>
+            <artifactId>a2a-java-sdk-client-transport-grpc</artifactId>
+            <scope>test</scope>
+        </dependency>
 
         <!-- Quarkus Testing -->
         <dependency>
@@ -96,6 +101,16 @@
             <plugin>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
+                    <!-- The Phase 5 live public fixture needs the opt-in auth packaging
+                         (mvn -Pphase5-live-fixture on quarkus-app-1/quarkus-app-2). The default verify runs
+                         against the default-packaged apps, so it must not attempt this suite: it is excluded
+                         here and re-included only by the phase5-live-fixture profile below, which documents
+                         the deterministic package-then-verify command pair. Never a silent skip: without the
+                         profile the suite is not attempted at all, and with the profile against a default
+                         (non-auth) image it fails loudly at the authenticated-caller assertion. -->
+                    <excludes>
+                        <exclude>**/Phase5LivePublicMultiInstanceTest.java</exclude>
+                    </excludes>
                     <!-- Ensure tests run with proper module path for Testcontainers -->
                     <systemPropertyVariables>
                         <java.util.logging.manager>org.jboss.logmanager.LogManager</java.util.logging.manager>
@@ -104,4 +119,30 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- Opt-in Phase 5 live public fixture verification: re-includes the auth-fixture suite so it runs
+             ONLY against the explicitly auth-built packaged apps:
+               1. mvn -pl extras/queue-manager-replicated/tests-multi-instance/quarkus-app-1,\
+extras/queue-manager-replicated/tests-multi-instance/quarkus-app-2 -am -DskipTests clean package -Pphase5-live-fixture
+               2. mvn -pl extras/queue-manager-replicated/tests-multi-instance/tests -am \
+                    -Dtest=Phase5LivePublicMultiInstanceTest -Pphase5-live-fixture verify
+             The default package/verify path above keeps every stock suite and never attempts this one. -->
+        <profile>
+            <id>phase5-live-fixture</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <excludes combine.self="override"/>
+                            <systemPropertyVariables>
+                                <java.util.logging.manager>org.jboss.logmanager.LogManager</java.util.logging.manager>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

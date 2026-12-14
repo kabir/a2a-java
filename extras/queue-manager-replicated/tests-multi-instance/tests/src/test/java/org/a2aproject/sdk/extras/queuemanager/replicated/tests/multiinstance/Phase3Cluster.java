@@ -7,6 +7,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -74,6 +75,16 @@ final class Phase3Cluster {
     }
 
     void start() throws Exception {
+        startInfrastructure();
+        app1 = new Node("app1", 8081, "../quarkus-app-1");
+        app2 = new Node("app2", 8082, "../quarkus-app-2");
+        Map<String, String> env = authorityEnv(1);
+        app1.start(env);
+        app2.start(env);
+    }
+
+    /** The shared real topology (webhook receiver, SASL/ACL Kafka broker, PostgreSQL) without any app node. */
+    void startInfrastructure() throws Exception {
         receiver = new Receiver();
         Testcontainers.exposeHostPorts(receiver.port());
 
@@ -125,12 +136,41 @@ final class Phase3Cluster {
                 .withNetwork(network).withNetworkAliases("postgres")
                 .withDatabaseName("a2adb").withUsername("a2auser").withPassword("a2apass");
         postgres.start();
+    }
 
-        app1 = new Node("app1", 8081, "../quarkus-app-1");
-        app2 = new Node("app2", 8082, "../quarkus-app-2");
+    /**
+     * Boots one actual packaged Quarkus application container in the explicit Phase 5 live fixture profile: the
+     * test-only {@code a2a.test.phase5-live-fixture} opt-in, the gated gRPC live fixture registration, the real
+     * durable JPA authority and replication wiring, and the private mutual-TLS command lane with the supplied
+     * credentials. No production default changes: a boot without this profile keeps the NORMAL production gate.
+     */
+    Node startLiveNode(String name, int httpPort, String imageDir, String liveNodeId, int commandPort,
+            Path keystore, Path truststore, String keystorePassword, Map<String, String> peers,
+            Map<String, String> fingerprints) throws IOException, InterruptedException {
+        Node node = new Node(name, httpPort, imageDir);
         Map<String, String> env = authorityEnv(1);
-        app1.start(env);
-        app2.start(env);
+        env.put("A2A_TEST_PHASE5_LIVE_FIXTURE", "true");
+        env.put("A2A_TEST_LIVE_COMMAND_ENABLED", "true");
+        env.put("A2A_TEST_LIVE_COMMAND_NODE_ID", liveNodeId);
+        env.put("A2A_TEST_LIVE_COMMAND_PORT", Integer.toString(commandPort));
+        env.put("A2A_TEST_LIVE_COMMAND_KEYSTORE", "/certs/node.p12");
+        env.put("A2A_TEST_LIVE_COMMAND_KEYSTORE_PASSWORD", keystorePassword);
+        env.put("A2A_TEST_LIVE_COMMAND_TRUSTSTORE", "/certs/truststore.p12");
+        env.put("A2A_TEST_LIVE_COMMAND_TRUSTSTORE_PASSWORD", keystorePassword);
+        env.put("A2A_TEST_LIVE_COMMAND_PEERS", peers.entrySet().stream()
+                .map(e -> e.getKey() + "=" + e.getValue()).reduce((a, b) -> a + "," + b).orElse(""));
+        env.put("A2A_TEST_LIVE_COMMAND_FINGERPRINTS", fingerprints.entrySet().stream()
+                .map(e -> e.getKey() + "=" + e.getValue()).reduce((a, b) -> a + "," + b).orElse(""));
+        // Real gRPC caller identity: the app image must be the opt-in auth build (mvn -Pphase5-live-fixture, see
+        // the tests-module profile); booting it in the "phase5-live" config profile activates the baked
+        // Basic-auth mechanism and embedded user store the fixture's gRPC callers authenticate against.
+        env.put("QUARKUS_PROFILE", "phase5-live");
+        env.put("QUARKUS_SECURITY_USERS_EMBEDDED_ENABLED", "true");
+        env.put("QUARKUS_SECURITY_USERS_EMBEDDED_PLAIN_TEXT", "true");
+        env.put("QUARKUS_SECURITY_USERS_EMBEDDED_USERS_LIVEUSER", "livepass");
+        env.put("QUARKUS_SECURITY_USERS_EMBEDDED_ROLES_LIVEUSER", "user");
+        node.start(env, commandPort, keystore, truststore);
+        return node;
     }
 
     Map<String, String> authorityEnv(long epoch) {
@@ -287,16 +327,37 @@ final class Phase3Cluster {
         }
 
         void start(Map<String, String> env) throws IOException, InterruptedException {
+            start(env, -1, null, null);
+        }
+
+        /** As {@link #start(Map)}, optionally exposing the private command port and mounting its credentials. */
+        void start(Map<String, String> env, int commandPort, Path keystore, Path truststore)
+                throws IOException, InterruptedException {
             String previousConsumer = consumerId(group());
-            container = new GenericContainer<>(image)
+            GenericContainer<?> configured = new GenericContainer<>(image)
                     .withNetwork(network).withNetworkAliases(name)
                     .withEnv("KAFKA_BOOTSTRAP_SERVERS", "kafka:19092")
                     .withEnv("DATABASE_URL", "jdbc:postgresql://postgres:5432/a2adb")
                     .withEnv("DATABASE_USER", "a2auser")
-                    .withEnv("DATABASE_PASSWORD", "a2apass")
-                    .withExposedPorts(port)
-                    .waitingFor(Wait.forHttp("/q/health/ready").forPort(port)
-                            .withStartupTimeout(Duration.ofMinutes(3)));
+                    .withEnv("DATABASE_PASSWORD", "a2apass");
+            if (commandPort > 0) {
+                configured.withExposedPorts(port, commandPort);
+            } else {
+                configured.withExposedPorts(port);
+            }
+            if (keystore != null) {
+                configured.withCopyFileToContainer(
+                        org.testcontainers.utility.MountableFile.forHostPath(keystore.toString()),
+                        "/certs/node.p12");
+            }
+            if (truststore != null) {
+                configured.withCopyFileToContainer(
+                        org.testcontainers.utility.MountableFile.forHostPath(truststore.toString()),
+                        "/certs/truststore.p12");
+            }
+            configured.waitingFor(Wait.forHttp("/q/health/ready").forPort(port)
+                    .withStartupTimeout(Duration.ofMinutes(3)));
+            container = configured;
             env.forEach(container::withEnv);
             container.start();
             // A restarted node rejoins its consumer group only after the dead member's session expires; records are
@@ -420,6 +481,11 @@ final class Phase3Cluster {
 
     static String encode(String value) {
         return java.net.URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8);
+    }
+
+    /** One admin-route JSON document; used by the public live test only for control and evidence. */
+    JsonObject adminJson(Node node, String method, String path) throws IOException, InterruptedException {
+        return JsonParser.parseString(node.admin(method, path)).getAsJsonObject();
     }
 
     // ---- webhook receiver ----
