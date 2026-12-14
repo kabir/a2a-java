@@ -43,6 +43,7 @@ import org.a2aproject.sdk.spec.TaskState;
 import org.a2aproject.sdk.spec.TaskStatus;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
@@ -422,6 +423,164 @@ class Phase5JsonRpcLiveTransportTest {
     }
 
     @Test
+    void sameTaskObserversKeepSeparateExchangesDownlinksAndTheirOwnCallIds()
+            throws Exception {
+        RequestHandler requestHandler = Mockito.mock(RequestHandler.class);
+        JSONRPCHandler handler = new JSONRPCHandler(CARD, requestHandler, Runnable::run);
+        LiveRequestExchange firstExchange = Mockito.mock(LiveRequestExchange.class);
+        LiveRequestExchange secondExchange = Mockito.mock(LiveRequestExchange.class);
+        when(firstExchange.isBound()).thenReturn(false, true);
+        when(secondExchange.isBound()).thenReturn(false, true);
+        when(firstExchange.open(any())).thenReturn(new LiveOpenResult(TASK_ID, task(), 3, 0, 0));
+        when(secondExchange.open(any())).thenReturn(new LiveOpenResult(TASK_ID, task(), 3, 0, 0));
+        when(firstExchange.observation()).thenReturn(completeWithTask(task()));
+        when(secondExchange.observation()).thenReturn(completeWithTask(task()));
+        ServerCallContext context = selected11Context();
+        when(secondExchange.submitInput(any(), Mockito.eq(context)))
+                .thenReturn(new LiveAcceptanceResult(task(), new BatchRange(2, 2)));
+
+        JSONRPCHandler.LiveLegResponse firstOpened =
+                handler.dispatchLiveLeg(
+                        context, TENANT, subscribeEnvelope("observer-first"), firstExchange);
+        JSONRPCHandler.LiveLegResponse secondOpened =
+                handler.dispatchLiveLeg(
+                        context, TENANT, subscribeEnvelope("observer-second"), secondExchange);
+        String firstId = collectedSingleEventId(firstOpened, "observer-first");
+        String secondId = collectedSingleEventId(secondOpened, "observer-second");
+
+        JSONRPCHandler.LiveLegResponse shortCall =
+                handler.dispatchLiveLeg(
+                        context, TENANT, sendEnvelope("second-short", "message-B"), secondExchange);
+        assertEquals(
+                "second-short",
+                assertInstanceOf(SendMessageResponse.class, shortCall.response()).getId());
+
+        assertEquals("observer-first", firstId);
+        assertEquals("observer-second", secondId);
+        verify(firstExchange).open(any());
+        verify(secondExchange).open(any());
+        verify(firstExchange, never()).submitInput(any(), any());
+        verify(secondExchange).submitInput(any(), Mockito.eq(context));
+        verify(requestHandler, Mockito.times(2))
+                .authorizeTaskAccess(TASK_ID, context, TaskOperation.SUBSCRIBE_TO_TASK);
+        verify(requestHandler).authorizeTaskAccess(TASK_ID, context, TaskOperation.MESSAGE_SEND_STREAM);
+        verify(firstExchange).close();
+        verify(secondExchange).close();
+    }
+
+    private static String collectedSingleEventId(
+            JSONRPCHandler.LiveLegResponse opened, String expectedId) throws Exception {
+        assertNotNull(opened.downlink());
+        AtomicReference<SendStreamingMessageResponse> event = new AtomicReference<>();
+        CountDownLatch completed = new CountDownLatch(1);
+        opened.downlink()
+                .subscribe(
+                        new Flow.Subscriber<>() {
+                            @Override
+                            public void onSubscribe(Flow.Subscription subscription) {
+                                subscription.request(Long.MAX_VALUE);
+                            }
+
+                            @Override
+                            public void onNext(SendStreamingMessageResponse item) {
+                                event.set(item);
+                            }
+
+                            @Override
+                            public void onError(Throwable throwable) {
+                                completed.countDown();
+                            }
+
+                            @Override
+                            public void onComplete() {
+                                completed.countDown();
+                            }
+                        });
+        assertTrue(completed.await(5, TimeUnit.SECONDS));
+        assertNotNull(event.get());
+        assertEquals(expectedId, event.get().getId());
+        return String.valueOf(event.get().getId());
+    }
+
+    @Test
+    void boundSubscribeExchangeContinuesOpenerObservationAfterAShortInput()
+            throws Exception {
+        RequestHandler requestHandler = Mockito.mock(RequestHandler.class);
+        JSONRPCHandler handler = new JSONRPCHandler(CARD, requestHandler, Runnable::run);
+        ManualEventPublisher events = new ManualEventPublisher();
+        LiveRequestExchange exchange = Mockito.mock(LiveRequestExchange.class);
+        when(exchange.isBound()).thenReturn(false, true);
+        when(exchange.open(any())).thenReturn(new LiveOpenResult(TASK_ID, task(), 1, 0, 0));
+        when(exchange.observation()).thenReturn(events.publisher());
+        ServerCallContext context = selected11Context();
+        when(exchange.submitInput(any(), Mockito.eq(context)))
+                .thenReturn(new LiveAcceptanceResult(task(), new BatchRange(2, 2)));
+
+        JSONRPCHandler.LiveLegResponse opened =
+                handler.dispatchLiveLeg(
+                        context, TENANT, subscribeEnvelope("observe-open"), exchange);
+        List<SendStreamingMessageResponse> received = new java.util.concurrent.CopyOnWriteArrayList<>();
+        CountDownLatch completed = new CountDownLatch(1);
+        opened.downlink()
+                .subscribe(
+                        new Flow.Subscriber<>() {
+                            @Override
+                            public void onSubscribe(Flow.Subscription subscription) {
+                                subscription.request(Long.MAX_VALUE);
+                            }
+
+                            @Override
+                            public void onNext(SendStreamingMessageResponse item) {
+                                received.add(item);
+                            }
+
+                            @Override
+                            public void onError(Throwable throwable) {
+                                completed.countDown();
+                            }
+
+                            @Override
+                            public void onComplete() {
+                                completed.countDown();
+                            }
+                        });
+        events.emit(task());
+
+        JSONRPCHandler.LiveLegResponse shortCall =
+                handler.dispatchLiveLeg(
+                        context, TENANT, sendEnvelope("observe-short", "message-B"), exchange);
+        SendMessageResponse ack = assertInstanceOf(SendMessageResponse.class, shortCall.response());
+        assertEquals("observe-short", ack.getId());
+        assertEquals(1, received.size());
+
+        events.emit(task());
+        events.complete();
+        assertTrue(completed.await(5, TimeUnit.SECONDS));
+        assertEquals(2, received.size());
+        assertEquals("observe-open", received.get(0).getId());
+        assertEquals("observe-open", received.get(1).getId());
+        verify(exchange).submitInput(any(), Mockito.eq(context));
+        verify(exchange).close();
+    }
+
+    @Test
+    void selected10DirectLiveDispatchIsRejectedWithItsOwnIdBeforeAnyExchangeOpen() {
+        RequestHandler requestHandler = Mockito.mock(RequestHandler.class);
+        JSONRPCHandler handler = new JSONRPCHandler(CARD, requestHandler, Runnable::run);
+        ServerCallContext legacyContext =
+                new ServerCallContext(UnauthenticatedUser.INSTANCE, Map.of(), Set.of(), "1.0");
+
+        JSONRPCHandler.LiveLegResponse response =
+                handler.dispatchLiveOpener(legacyContext, TENANT, subscribeEnvelope("legacy-1.0"));
+
+        A2AErrorResponse error = assertInstanceOf(A2AErrorResponse.class, response.response());
+        assertEquals("legacy-1.0", error.getId());
+        assertEquals(-32004, error.getError().getCode());
+        verify(requestHandler, never()).onOpenLiveExchange(any());
+        verify(requestHandler, never()).authorizeTaskAccess(any(), any(), any());
+    }
+
+    @Test
     void directDispatchRemainsDisabledWhenRequestHandlerHasNoLiveImplementation() {
         RequestHandler requestHandler = Mockito.mock(RequestHandler.class);
         when(requestHandler.onOpenLiveExchange(any())).thenThrow(new UnsupportedOperationError());
@@ -493,5 +652,52 @@ class Phase5JsonRpcLiveTransportTest {
                             @Override
                             public void cancel() {}
                         });
+    }
+
+    /** Emits events only when the test signals them, so the downlink stays under test control. */
+    private static final class ManualEventPublisher {
+        private final List<java.util.function.Consumer<Flow.Subscriber<? super StreamingEventKind>>> pending =
+                new java.util.ArrayList<>();
+        private Flow.@Nullable Subscriber<? super StreamingEventKind> subscriber;
+
+        Flow.Publisher<StreamingEventKind> publisher() {
+            return downstream ->
+                    downstream.onSubscribe(
+                            new Flow.Subscription() {
+                                @Override
+                                public void request(long count) {
+                                    // Demand is unlimited for this fixture; never drain
+                                    // reentrantly from inside request(), which would recurse
+                                    // through the tube's per-item request(1) loop.
+                                    subscriber = downstream;
+                                }
+
+                                @Override
+                                public void cancel() {}
+                            });
+        }
+
+        void emit(StreamingEventKind event) {
+            pending.add(s -> s.onNext(event));
+            drain();
+        }
+
+        void complete() {
+            pending.add(Flow.Subscriber::onComplete);
+            drain();
+        }
+
+        private void drain() {
+            Flow.Subscriber<? super StreamingEventKind> current = subscriber;
+            if (current == null) {
+                return;
+            }
+            synchronized (pending) {
+                for (java.util.function.Consumer<Flow.Subscriber<? super StreamingEventKind>> action : pending) {
+                    action.accept(current);
+                }
+                pending.clear();
+            }
+        }
     }
 }

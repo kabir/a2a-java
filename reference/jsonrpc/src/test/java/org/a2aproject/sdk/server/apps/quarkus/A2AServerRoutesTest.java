@@ -95,6 +95,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -454,6 +455,57 @@ public class A2AServerRoutesTest {
         routes.invokeJSONRPCHandler(jsonRpcRequest, mockRoutingContext);
 
         assertStreamingRefused("subscribe-refused");
+    }
+
+    @Test
+    public void rawSendLiveMessageBypassReachesNoLivePathAndEchoesTheCallerId() {
+        // A raw SendLiveMessage envelope posted to the production route is not live exposure:
+        // it must be refused with the caller's own JSON-RPC ID and reach no handler method.
+        String jsonRpcRequest = """
+                {"jsonrpc":"2.0","id":"live-bypass","method":"SendLiveMessage","params":{
+                  "tenant":"tenant-a","subscribe":{"id":"task-jsonrpc-live","tenant":"tenant-a"}}}
+                """;
+        when(mockRequestBody.asString()).thenReturn(jsonRpcRequest);
+        when(mockRequest.getHeader(A2AHeaders.A2A_VERSION)).thenReturn("1.1");
+
+        routes.invokeJSONRPCHandler(jsonRpcRequest, mockRoutingContext);
+
+        verifyNoInteractions(mockJsonRpcHandler);
+        StringBuilder written = captureSseWrites();
+        assertTrue(written.toString().contains("live-bypass"));
+        assertTrue(written.toString().contains(
+                String.valueOf(new org.a2aproject.sdk.spec.UnsupportedOperationError().getCode())));
+    }
+
+    @Test
+    public void selected10SendLiveMessageBypassIsRefusedWithItsOwnId() {
+        String jsonRpcRequest = """
+                {"jsonrpc":"2.0","id":"live-bypass-1.0","method":"SendLiveMessage","params":{
+                  "subscribe":{"id":"task-jsonrpc-live"}}}
+                """;
+        when(mockRequestBody.asString()).thenReturn(jsonRpcRequest);
+        when(mockRequest.getHeader(A2AHeaders.A2A_VERSION)).thenReturn("1.0");
+
+        routes.invokeJSONRPCHandler(jsonRpcRequest, mockRoutingContext);
+
+        verifyNoInteractions(mockJsonRpcHandler);
+        verify(mockHttpResponse).setStatusCode(200);
+        verify(mockHttpResponse).putHeader(CONTENT_TYPE, APPLICATION_JSON);
+        JsonObject response = captureResponse();
+        assertEquals("live-bypass-1.0", response.get("id").getAsString());
+        assertNotNull(response.getAsJsonObject("error"));
+    }
+
+    private StringBuilder captureSseWrites() {
+        ArgumentCaptor<io.vertx.core.buffer.Buffer> bufferCaptor =
+                ArgumentCaptor.forClass(io.vertx.core.buffer.Buffer.class);
+        verify(mockHttpResponse, Mockito.atLeastOnce())
+                .write(bufferCaptor.capture(), any());
+        StringBuilder written = new StringBuilder();
+        for (io.vertx.core.buffer.Buffer buffer : bufferCaptor.getAllValues()) {
+            written.append(buffer.toString());
+        }
+        return written;
     }
 
     private void assertStreamingRefused(String requestId) {
