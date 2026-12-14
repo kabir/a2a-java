@@ -171,6 +171,18 @@ public class JpaTaskMutationTransactions {
         return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null, claim, UnclaimedWriteGuard.NONE, false);
     }
 
+    /**
+     * Owner-aware joined mutation that also reserves the ordered publication slot inside the caller's
+     * transaction, before the caller commits. The reservation is handed to the caller unconfirmed: the
+     * caller marks it committed only after its transaction commits and cancels/discards it otherwise.
+     */
+    @Transactional(Transactional.TxType.MANDATORY)
+    public CommittedMutation joinedOwned(String taskId, ExecutionClaim claim, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback,
+            AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
+        return apply(taskId, mutation, slotCallback, reservation, claim, UnclaimedWriteGuard.NONE, false);
+    }
+
     @Transactional(Transactional.TxType.MANDATORY)
     public CommittedMutation joinedUnclaimed(String taskId, TaskMutation mutation) {
         return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null, null, UnclaimedWriteGuard.ANY_OWNER, false);

@@ -15,6 +15,7 @@ import jakarta.transaction.Transactional;
 import org.a2aproject.sdk.jsonrpc.common.json.JsonProcessingException;
 import org.a2aproject.sdk.server.config.A2AConfigProvider;
 import org.a2aproject.sdk.server.tasks.PushNotificationConfigStore;
+import org.a2aproject.sdk.server.tasks.SharedTransactionConfigStore;
 import org.a2aproject.sdk.server.tasks.WebhookDeliveryVersion;
 import org.a2aproject.sdk.spec.InvalidParamsError;
 import org.a2aproject.sdk.spec.ListTaskPushNotificationConfigsParams;
@@ -29,7 +30,7 @@ import org.slf4j.LoggerFactory;
 @ApplicationScoped
 @Alternative
 @Priority(50)
-public class JpaDatabasePushNotificationConfigStore implements PushNotificationConfigStore {
+public class JpaDatabasePushNotificationConfigStore implements SharedTransactionConfigStore {
     
     private static final Logger LOGGER = LoggerFactory.getLogger(JpaDatabasePushNotificationConfigStore.class);
 
@@ -50,6 +51,29 @@ public class JpaDatabasePushNotificationConfigStore implements PushNotificationC
     @Transactional
     @Override
     public TaskPushNotificationConfig setInfo(TaskPushNotificationConfig notificationConfig, @Nullable String protocolVersion) {
+        return doSetInfo(notificationConfig, protocolVersion);
+    }
+
+    /** The persistence unit this store shares with {@code JpaDatabaseTaskStore}. */
+    @Override
+    public String persistenceUnitName() {
+        return "a2a-java";
+    }
+
+    /**
+     * Stages the configuration write in the caller's transaction (mandatory participation): it becomes
+     * visible only when that transaction commits and rolls back with any of its failures. The write is
+     * not readable through an independent connection until then.
+     */
+    @Transactional(Transactional.TxType.MANDATORY)
+    @Override
+    public TaskPushNotificationConfig setInfoInTransaction(TaskPushNotificationConfig notificationConfig,
+            @Nullable String protocolVersion) {
+        return doSetInfo(notificationConfig, protocolVersion);
+    }
+
+    private TaskPushNotificationConfig doSetInfo(TaskPushNotificationConfig notificationConfig,
+            @Nullable String protocolVersion) {
         String taskId = Assert.checkNotNullParam("taskId", notificationConfig.taskId());
         // Default missing config IDs to the task ID, matching the in-memory store.
         boolean configIdIsMissing = notificationConfig.id() == null || notificationConfig.id().isEmpty();

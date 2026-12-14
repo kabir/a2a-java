@@ -304,6 +304,11 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider,
         return executionOwnerGuardsEnabled;
     }
 
+    /** Whether the optional execution-owner cohort guards this store's writes. */
+    public boolean executionOwnerGuardsEnabled() {
+        return executionOwnerGuardsEnabled;
+    }
+
     @Override
     public @Nullable TaskSnapshot readSnapshot(String taskId) {
         try {
@@ -425,6 +430,22 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider,
     public CommittedMutation mutateInTransaction(String taskId, ExecutionClaim claim, TaskMutation mutation) {
         return mutationTransactions.joinedOwned(Assert.checkNotNullParam("taskId", taskId),
                 Assert.checkNotNullParam("claim", claim), Assert.checkNotNullParam("mutation", mutation));
+    }
+
+    /**
+     * Returns proposed state inside the caller's transaction and reserves the ordered publication slot before
+     * the caller commits. The reservation is unconfirmed: the caller marks it committed only after its own
+     * transaction commits, and cancels it on any failure so local publication never treats proposed state as
+     * confirmed acceptance.
+     */
+    @Transactional(Transactional.TxType.MANDATORY)
+    public CommittedMutation mutateInTransaction(String taskId, ExecutionClaim claim, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback,
+            AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
+        return mutationTransactions.joinedOwned(Assert.checkNotNullParam("taskId", taskId),
+                Assert.checkNotNullParam("claim", claim), Assert.checkNotNullParam("mutation", mutation),
+                Assert.checkNotNullParam("slotCallback", slotCallback),
+                Assert.checkNotNullParam("reservation", reservation));
     }
 
     @Override

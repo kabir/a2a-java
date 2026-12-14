@@ -168,6 +168,24 @@ this process's registered publication target only, falling back to the scanner's
 With the write guards enabled, `expiredExecutionClaims` and the fence/recovery operations are available for
 recovery of claims left by previous processes, while durable live admission stays disabled.
 
+### Shared-transaction combined input
+
+Combined live input that carries an inline push notification configuration is supported only through the verified
+same-transaction profile: this store paired with the JPA push notification configuration store in the same
+`a2a-java` persistence unit, both joining one caller-owned transaction. The `JpaCombinedInputEnrollment` bean
+implements that profile: one REQUIRES_NEW transaction takes the owner fence (anchor lock) first, stages the
+configuration write through `SharedTransactionConfigStore.setInfoInTransaction`, verifies the staged write is
+readable through the shared persistence context, and then runs the owner-aware `mutateInTransaction` overload that
+reserves the ordered publication slot **before** the commit. The returned state is proposed until that transaction
+commits; only then is the slot confirmed, the mailbox handoff invoked with the exact confirmed batch, and the
+committed batch published in reserved order. A definite rejection (guard failure, ownership loss, or a typed
+configuration-store refusal) rolls both writes back together; an uncertain proxy exit is reported as an unknown
+outcome that never claims rollback and follows fenced recovery. Independent configuration stores (including the
+in-memory store, or any store not sharing this persistence unit and transaction) are refused before any
+configuration write, task write, executor start or publication. This profile is wired through the optional live
+cohort only: `a2a.execution.live-cohort.enabled=true` plus a matching activated writer epoch, with JPA live
+admission itself still disabled pending the managed lifecycle integration.
+
 `store_revision` is the storage revision of the row and is independent of the protocol generation inside `task_data`.
 Each task takes a never-used revision block from `a2a_task_revision_counter` when it is created, so deleting and recreating a
 task ID never reuses a revision. `store_revision`, `writer_epoch` and `migration_marker` are nullable: a row written by the

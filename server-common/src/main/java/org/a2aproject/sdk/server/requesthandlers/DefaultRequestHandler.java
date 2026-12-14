@@ -57,6 +57,7 @@ import org.a2aproject.sdk.server.multitenancy.AgentExecutorRouter;
 import org.a2aproject.sdk.server.tasks.AgentEmitter;
 import org.a2aproject.sdk.server.tasks.AtomicTaskStore;
 import org.a2aproject.sdk.server.tasks.CommittedMutation;
+import org.a2aproject.sdk.server.tasks.CombinedInputEnrollment;
 import org.a2aproject.sdk.server.tasks.ExecutionClaim;
 import org.a2aproject.sdk.server.tasks.ExecutionClaimAuthority;
 import org.a2aproject.sdk.server.tasks.ExecutionClaimConflictException;
@@ -365,6 +366,8 @@ public class DefaultRequestHandler implements RequestHandler {
     private TaskStore taskStore;
     private QueueManager queueManager;
     private PushNotificationConfigStore pushConfigStore;
+    /** Verified same-transaction enrollment for combined live input; absent stores are refused. */
+    private @Nullable CombinedInputEnrollment combinedInputEnrollment;
     private MainEventBusProcessor mainEventBusProcessor;
     private Supplier<RequestContext.Builder> requestContextBuilder;
     private volatile @Nullable TaskEnrollmentCoordinator enrollmentCoordinator;
@@ -506,7 +509,8 @@ public class DefaultRequestHandler implements RequestHandler {
                                  QueueManager queueManager, PushNotificationConfigStore pushConfigStore,
                                  MainEventBusProcessor mainEventBusProcessor,
                                  @Internal Executor executor,
-                                 @EventConsumerExecutor Executor eventConsumerExecutor) {
+                                 @EventConsumerExecutor Executor eventConsumerExecutor,
+                                 @Any Instance<CombinedInputEnrollment> combinedEnrollmentInstance) {
         this.agentExecutorInstance = agentExecutorInstance;
         this.agentExecutor = null;
         this.taskStore = taskStore;
@@ -514,6 +518,7 @@ public class DefaultRequestHandler implements RequestHandler {
         this.liveExecutorRegistry = newLiveExecutorRegistry(this.executionClaimAuthority, mainEventBusProcessor);
         this.queueManager = queueManager;
         this.pushConfigStore = pushConfigStore;
+        this.combinedInputEnrollment = CdiUtils.getIfResolvable(combinedEnrollmentInstance);
         this.mainEventBusProcessor = mainEventBusProcessor;
         this.executionRecovery = createExecutionRecovery(taskStore, this.executionClaimAuthority,
                 mainEventBusProcessor);
@@ -799,6 +804,7 @@ public class DefaultRequestHandler implements RequestHandler {
         private TaskStore taskStore;
         private QueueManager queueManager;
         private @Nullable PushNotificationConfigStore pushConfigStore;
+        private @Nullable CombinedInputEnrollment combinedInputEnrollment;
         private MainEventBusProcessor mainEventBusProcessor;
         private Executor executor;
         private Executor eventConsumerExecutor;
@@ -836,6 +842,12 @@ public class DefaultRequestHandler implements RequestHandler {
 
         public Builder pushConfigStore(@Nullable PushNotificationConfigStore pushConfigStore) {
             this.pushConfigStore = pushConfigStore;
+            return this;
+        }
+
+        /** Supplies the verified shared-transaction enrollment for combined live input, if any. */
+        public Builder combinedInputEnrollment(@Nullable CombinedInputEnrollment combinedInputEnrollment) {
+            this.combinedInputEnrollment = combinedInputEnrollment;
             return this;
         }
 
@@ -1021,6 +1033,7 @@ public class DefaultRequestHandler implements RequestHandler {
             handler.agentExecutorRouter = agentExecutorRouter;
             handler.authorizationRequired = authorizationRequired;
             handler.pushNotificationsEnabled = pushNotificationsEnabled;
+            handler.combinedInputEnrollment = combinedInputEnrollment;
             handler.publicationReconciler = publicationReconciler;
             handler.installReplayLog(committedEventLog);
             handler.installLongPoll(longPollConfigured ? longPoll : taskStore instanceof AtomicTaskStore
@@ -2863,9 +2876,13 @@ public class DefaultRequestHandler implements RequestHandler {
         if (!input.admission().authorized() || !lease.taskId().equals(input.admission().taskId())) {
             throw new UnsupportedOperationError();
         }
-        if (input.configuration() != null && input.configuration().taskPushNotificationConfig() != null) {
-            // The in-memory task and push-config stores have independent commit boundaries. Live input cannot
-            // expose either write as a partial effect; T03b supplies the joined JPA path.
+        boolean combinedEnrollment = input.configuration() != null
+                && input.configuration().taskPushNotificationConfig() != null;
+        if (combinedEnrollment && !combinedInputSupported()) {
+            // The task and push-config stores have independent commit boundaries. Live input cannot
+            // expose either write as a partial effect; only the verified shared-transaction profile
+            // (JpaDatabaseTaskStore + JpaDatabasePushNotificationConfigStore in one persistence unit)
+            // may combine them, and separate stores are rejected here before any write or reservation.
             throw new UnsupportedOperationError();
         }
         if (!(taskStore instanceof AtomicTaskStore)) {
@@ -2892,35 +2909,46 @@ public class DefaultRequestHandler implements RequestHandler {
             LiveExecutorRegistry.InputReservation reserved = reservation;
             java.util.concurrent.atomic.AtomicReference<ExecutionClaim> recoveryClaim =
                     new java.util.concurrent.atomic.AtomicReference<>();
-            committed = mainEventBusProcessor.commitAndPublishForLive(lease.taskId(),
-                    current -> TaskMutationPlanner.planInput(current, input, MutationOrigin.USER), liveClaim,
-                    mutation -> {
-                        if (!mutation.changed() || mutation.events().isEmpty()) {
-                            recoveryClaim.set(claimAuthority.fenceExecutionClaim(liveClaim,
-                                    "recovery-live-handoff-" + java.util.UUID.randomUUID(),
-                                    java.time.Duration.ofSeconds(30)).orElse(null));
-                            acceptanceLock.unlock();
-                            return () -> scheduleLiveHandoffRecovery(claimAuthority, recoveryClaim.get());
-                        }
-                        CommittedTaskBatch batch = new CommittedTaskBatch(mutation.snapshot(), mutation.events());
-                        List<Long> positions = batch.generationPositions();
-                        LiveExecutorRegistry.InputHandoff handoff = reserved.commitDeferred(
-                                committedLiveInput(input, batch),
-                                new LiveInput.BatchRange(positions.get(0), positions.get(positions.size() - 1)));
-                        if (!handoff.committed()) {
-                            recoveryClaim.set(claimAuthority.fenceExecutionClaim(liveClaim,
-                                    "recovery-live-handoff-" + java.util.UUID.randomUUID(),
-                                    java.time.Duration.ofSeconds(30)).orElse(null));
-                        }
-                        acceptanceLock.unlock();
-                        return () -> {
-                            handoff.dispatch().run();
-                            if (!handoff.committed()) {
-                                reserved.release();
-                                scheduleLiveHandoffRecovery(claimAuthority, recoveryClaim.get());
-                            }
-                        };
-                    });
+            java.util.function.Function<CommittedMutation, Runnable> handoff = mutation -> {
+                if (!mutation.changed() || mutation.events().isEmpty()) {
+                    recoveryClaim.set(claimAuthority.fenceExecutionClaim(liveClaim,
+                            "recovery-live-handoff-" + java.util.UUID.randomUUID(),
+                            java.time.Duration.ofSeconds(30)).orElse(null));
+                    acceptanceLock.unlock();
+                    return () -> scheduleLiveHandoffRecovery(claimAuthority, recoveryClaim.get());
+                }
+                CommittedTaskBatch batch = new CommittedTaskBatch(mutation.snapshot(), mutation.events());
+                List<Long> positions = batch.generationPositions();
+                LiveExecutorRegistry.InputHandoff inputHandoff = reserved.commitDeferred(
+                        committedLiveInput(input, batch),
+                        new LiveInput.BatchRange(positions.get(0), positions.get(positions.size() - 1)));
+                if (!inputHandoff.committed()) {
+                    recoveryClaim.set(claimAuthority.fenceExecutionClaim(liveClaim,
+                            "recovery-live-handoff-" + java.util.UUID.randomUUID(),
+                            java.time.Duration.ofSeconds(30)).orElse(null));
+                }
+                acceptanceLock.unlock();
+                return () -> {
+                    inputHandoff.dispatch().run();
+                    if (!inputHandoff.committed()) {
+                        reserved.release();
+                        scheduleLiveHandoffRecovery(claimAuthority, recoveryClaim.get());
+                    }
+                };
+            };
+            TaskPushNotificationConfig inlineConfig = combinedEnrollment
+                    ? Objects.requireNonNull(Objects.requireNonNull(input.configuration())
+                            .taskPushNotificationConfig())
+                    : null;
+            committed = combinedEnrollment
+                    ? mainEventBusProcessor.commitJoinedAndPublishForLive(lease.taskId(),
+                            Objects.requireNonNull(combinedInputEnrollment), pushConfigStore,
+                            Objects.requireNonNull(inlineConfig),
+                            deliveryRequestVersion(lease.openingContext().getCallContext()), liveClaim,
+                            current -> TaskMutationPlanner.planInput(current, input, MutationOrigin.USER), handoff)
+                    : mainEventBusProcessor.commitAndPublishForLive(lease.taskId(),
+                            current -> TaskMutationPlanner.planInput(current, input, MutationOrigin.USER), liveClaim,
+                            handoff);
         } catch (TaskMutationOutcomeUnknownException unknown) {
             if (reservation != null) {
                 reservation.release();
@@ -3531,6 +3559,12 @@ public class DefaultRequestHandler implements RequestHandler {
         } catch (TaskMutationNotCommittedException | TaskMutationOutcomeUnknownException failure) {
             throw toInternalError(failure);
         }
+    }
+
+    /** Whether the configured stores share one verified transaction for combined live input enrollment. */
+    private boolean combinedInputSupported() {
+        CombinedInputEnrollment enrollment = combinedInputEnrollment;
+        return enrollment != null && enrollment.supportsCombinedInput(pushConfigStore);
     }
 
     private static boolean userArtifactsEnabled(@Nullable ServerCallContext context) {

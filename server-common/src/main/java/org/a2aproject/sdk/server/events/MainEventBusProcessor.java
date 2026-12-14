@@ -1081,6 +1081,124 @@ public class MainEventBusProcessor implements Runnable {
                 Assert.checkNotNullParam("handoff", handoff));
     }
 
+    /**
+     * Commits a combined live input whose push notification enrollment and task mutation share one
+     * caller-owned transaction, then invokes its mailbox handoff with the exact confirmed mutation and
+     * publishes the committed batch in reserved order.
+     *
+     * <p>The enrollment reserves publication ordering before the outer commit and returns only after
+     * that commit, so the joined mutation's proposed state is never treated as confirmed acceptance and
+     * neither write is visible to other transactions before the commit. The handoff runs after the
+     * transaction (whose authority exclusion ended with the commit) and its returned action runs before
+     * publication can wait on an earlier batch. A handoff or publication failure leaves the committed
+     * input in place and is treated as a post-commit observation gap; the mailbox handoff rechecks the
+     * exact owner when it transfers. An unknown storage outcome keeps the committed input and follows
+     * fenced recovery.</p>
+     */
+    public CommittedMutation commitJoinedAndPublishForLive(String taskId,
+            org.a2aproject.sdk.server.tasks.CombinedInputEnrollment enrollment,
+            org.a2aproject.sdk.server.tasks.PushNotificationConfigStore configStore,
+            org.a2aproject.sdk.spec.TaskPushNotificationConfig config, @Nullable String protocolVersion,
+            ExecutionClaim liveClaim, TaskMutation mutation,
+            java.util.function.Function<CommittedMutation, Runnable> handoff) {
+        Assert.checkNotNullParam("enrollment", enrollment);
+        Assert.checkNotNullParam("handoff", handoff);
+        if (liveClaim.mode() != ExecutionClaim.Mode.LIVE || !taskId.equals(liveClaim.taskId())) {
+            throw new IllegalArgumentException("live input requires the exact LIVE execution claim");
+        }
+        if (!(taskStore instanceof AtomicTaskStore)
+                || !(taskStore instanceof ExecutionClaimAuthority claimAuthority)) {
+            throw new TaskMutationNotCommittedException(taskId,
+                    "combined live input requires a task store with fenced execution claims");
+        }
+        EventQueue queue = queueManager.get(taskId);
+        EventQueue.MainQueue mainQueue = queue instanceof EventQueue.MainQueue main ? main : null;
+        AtomicReference<TaskCommitSlot> reservedSlot = new AtomicReference<>();
+        // The hook is told while the joined transaction is still open (the reservation callback runs inside
+        // it), so a batch committed by another node afterwards cannot be fanned out ahead of this one.
+        EventEnqueueHook queueHook = mainQueue == null ? null : mainQueue.getEnqueueHook();
+        EventEnqueueHook holdingHook = queueHook != null && queueHook.handlesCommittedBatches() ? queueHook : null;
+        AtomicBoolean held = new AtomicBoolean();
+        AtomicBoolean settled = new AtomicBoolean();
+        boolean publicationOwnsSettlement = false;
+        boolean published = false;
+        try {
+            TaskCommitSlotCallback reserveSlot = (slot, planned) -> {
+                orderedTaskPublisher.reserve(slot);
+                reservedSlot.set(slot);
+                if (holdingHook != null) {
+                    held.set(true);
+                    holdingHook.onCommittedBatchReserved(taskId);
+                }
+            };
+            // Runs the fence, the staged configuration write and the joined mutation in one caller-owned
+            // transaction, reserves the slot before the commit, and returns only after that commit.
+            CommittedMutation committed = enrollment.enrollAndCommit(configStore, taskId, liveClaim, config,
+                    protocolVersion, mutation, reserveSlot);
+            try {
+                Runnable deferredHandoff = handoff.apply(committed);
+                if (deferredHandoff != null) {
+                    runLiveHandoffAfterAuthority(taskId, liveClaim, committed, claimAuthority, deferredHandoff);
+                }
+            } catch (RuntimeException | Error handoffFailure) {
+                recoverCommittedHandoff(taskId, liveClaim, committed, claimAuthority, handoffFailure);
+            }
+            TaskCommitSlot slot = reservedSlot.get();
+            if (slot != null && committed.changed() && !committed.events().isEmpty()) {
+                CommittedTaskBatch batch = new CommittedTaskBatch(committed.snapshot(), committed.events());
+                if (mainQueue != null) {
+                    try {
+                        CompletionStage<Void> publication = orderedTaskPublisher.publish(slot, batch,
+                                committedBatch -> deliverCommittedBatch(mainQueue, committedBatch, false, null, null,
+                                        false, committed.writerEpoch()));
+                        publicationOwnsSettlement = true;
+                        publication.whenComplete((ignored, failure) -> {
+                            if (failure != null) {
+                                reportPostCommitFailure(taskId, batch, failure);
+                            }
+                            settleRequestCommit(taskId, reservedSlot.get(), holdingHook, held, settled, false);
+                        });
+                    } catch (RuntimeException | Error publicationFailure) {
+                        reportPostCommitFailure(taskId, batch, publicationFailure);
+                    }
+                } else {
+                    try {
+                        tapCommittedBatch(batch);
+                        admitCommittedPushBatch(batch, false, committed.writerEpoch());
+                    } catch (RuntimeException | Error publicationFailure) {
+                        reportPostCommitFailure(taskId, batch, publicationFailure);
+                    }
+                }
+            }
+            return committed;
+        } finally {
+            if (!publicationOwnsSettlement) {
+                settleRequestCommit(taskId, reservedSlot.get(), holdingHook, held, settled, !published);
+            }
+        }
+    }
+
+    /** Fences a healthy owner whose committed input could not be handed off, preserving the durable batch. */
+    private void recoverCommittedHandoff(String taskId, ExecutionClaim liveClaim, CommittedMutation committed,
+            ExecutionClaimAuthority claimAuthority, Throwable handoffFailure) {
+        if (!committed.events().isEmpty()) {
+            reportPostCommitFailure(taskId, new CommittedTaskBatch(committed.snapshot(), committed.events()),
+                    handoffFailure);
+        } else {
+            LOGGER.error("Live input committed without an observable batch for task {}", taskId, handoffFailure);
+        }
+        ExecutionClaim recovery = liveClaim;
+        try {
+            recovery = claimAuthority.fenceExecutionClaim(liveClaim,
+                    "recovery-live-handoff-" + java.util.UUID.randomUUID(), java.time.Duration.ofSeconds(30))
+                    .orElse(liveClaim);
+        } catch (RuntimeException | Error fenceFailure) {
+            handoffFailure.addSuppressed(fenceFailure);
+        }
+        ExecutionClaim recoveryToRun = recovery;
+        CompletableFuture.runAsync(() -> ProcessLocalExecutionRecovery.recover(claimAuthority, recoveryToRun));
+    }
+
     private CommittedMutation commitAndPublish(String taskId, TaskMutation mutation,
             @Nullable ExecutionClaim executionClaim, boolean excludeLiveExecutionClaim,
             boolean notifyReservationHook, @Nullable ClaimedWriteLifecycle lifecycle,
