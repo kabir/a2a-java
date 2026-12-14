@@ -146,6 +146,21 @@ class Phase5LiveCommandTest {
                 LiveCommandRoute.DEFAULT_OWNER_REPLY_WAIT);
     }
 
+    static LiveCommandRoute startRoute(int port, int lane, int cacheCapacity, LiveCommandClocks routeClocks)
+            throws IOException {
+        return LiveCommandRoute.start(vertx, new LiveCommandRoute.Config("nodeA", "localhost", port, nodeAKeystore,
+                PASSWORD, sharedTruststore, PASSWORD, Map.of(fingerprintA, "nodeA", fingerprintB, "nodeB"), lane,
+                cacheCapacity, LiveCommandRoute.DEFAULT_MAX_BODY_BYTES, LiveCommandRoute.DEFAULT_OWNER_REPLY_WAIT),
+                routeClocks, command -> {
+                    executed.add(command.commandId());
+                    if (handlerGate != null) {
+                        handlerGate.await();
+                    }
+                    return LiveClusterCommandReply.committed(command.commandId(), command.ownerEpoch(),
+                            "{\"id\":\"task-1\"}", command.ownerEpoch() * 10, command.ownerEpoch() * 10 + 1);
+                });
+    }
+
     static LiveCommandRoute startRoute(int port, int lane, int cacheCapacity, int maxBodyBytes,
             Duration ownerReplyWait) throws IOException {
         return LiveCommandRoute.start(vertx, new LiveCommandRoute.Config("nodeA", "localhost", port, nodeAKeystore,
@@ -162,10 +177,15 @@ class Phase5LiveCommandTest {
 
     static LiveCommandSender sender(int outboundPermits, String localNodeId, Path keystore, LiveCommandRoute target)
             throws IOException {
+        return sender(outboundPermits, localNodeId, keystore, target, clocks);
+    }
+
+    static LiveCommandSender sender(int outboundPermits, String localNodeId, Path keystore, LiveCommandRoute target,
+            LiveCommandClocks senderClocks) throws IOException {
         return new LiveCommandSender(new LiveCommandSender.Config(localNodeId,
                 Map.of("nodeA", URI.create("https://localhost:" + target.actualPort()), "nodeB",
                         URI.create("https://localhost:" + target.actualPort())),
-                keystore, PASSWORD, sharedTruststore, PASSWORD, outboundPermits), clocks);
+                keystore, PASSWORD, sharedTruststore, PASSWORD, outboundPermits), senderClocks);
     }
 
     static LiveCommandSender.Outcome send(LiveCommandSender sender, String commandId, long epoch, String inputJson,
@@ -333,6 +353,43 @@ class Phase5LiveCommandTest {
     }
 
     // ---- clock health ----
+
+    @Test
+    void unattestedSystemDefaultClocksFailClosedForAdmissionAndSuspendEviction() throws Exception {
+        LiveCommandClocks systemDefaults = LiveCommandClocks.system(Duration.ofSeconds(1));
+        // The default never reports health: a system UTC reading is not evidence of synchronization.
+        assertFalse(systemDefaults.healthy());
+        // The time readings and the configured bound are retained for local budgets and bounded timeouts.
+        assertNotNull(systemDefaults.utcNow());
+        long mono = systemDefaults.monotonicNanos();
+        assertTrue(systemDefaults.monotonicNanos() - mono >= 0, "the monotonic reading is retained");
+        assertEquals(Duration.ofSeconds(1), systemDefaults.skewBound());
+        try (LiveCommandRoute closedRoute = startRoute(0, 4, 8, systemDefaults);
+                LiveCommandSender closedSender = sender(4, "nodeB", nodeBKeystore, closedRoute, systemDefaults)) {
+            // A sender built on the default fails closed for new commands before any dispatch.
+            LiveCommandSender.Outcome declined = closedSender.send("cmd-system-default",
+                    new LiveCommandSender.Dispatch("nodeA", 1, "tenant-1", "1.1", "task-1", "ctx-1",
+                            "authorized-subject", "{\"text\":\"sd\"}"), Duration.ofSeconds(10),
+                    Duration.ofSeconds(15));
+            assertFalse(declined.dispatched(), String.valueOf(declined.notDispatchedDetail()));
+            assertTrue(declined.notDispatchedDetail().contains("clock synchronization health is unavailable"));
+            // The route fails closed independently of the sender's local decision.
+            AtomicBoolean routeClosed = new AtomicBoolean();
+            closedRoute.handle(command("cmd-system-default-route", 1, "{\"text\":\"sd\"}",
+                    clocks.utcNow().plusSeconds(30).toEpochMilli()).toJson(), fingerprintB,
+                    reply -> routeClosed.set(reply.status() == LiveClusterCommandReply.Status.UNAVAILABLE));
+            assertTrue(routeClosed.get(), "the route fails closed on the unattested default clocks");
+            assertEquals(0, executionsOf("cmd-system-default-route"));
+        }
+        // Time-based eviction is suspended on the default clocks: the completed record is retained.
+        send(senderOnB, "cmd-system-default-evict", 1, "{\"text\":\"ev\"}", Duration.ofSeconds(10));
+        clocks.advanceUtc(Duration.ofDays(1));
+        assertEquals(0, route.cache().evictCompleted(systemDefaults));
+        assertNotNull(route.cache().record("nodeB", "cmd-system-default-evict"));
+        // The explicitly injected healthy clocks still evict at the safe horizon.
+        route.cache().evictCompleted(clocks);
+        assertNull(route.cache().record("nodeB", "cmd-system-default-evict"));
+    }
 
     @Test
     void unhealthyClocksFailClosedAndSuspendEviction() throws Exception {

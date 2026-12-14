@@ -341,6 +341,27 @@ class Phase5LiveCommandTest {
     }
 
     @Test
+    void unattestedDefaultClockFallbackFailsClosedForNewCommands() {
+        InMemoryTaskStore store = new InMemoryTaskStore(true);
+        Task task = active("default-clock");
+        store.save(task, false);
+        // No clock is injected: the handler falls back to LiveCommandClock.systemUtc(), which never
+        // reports synchronization health, so new remote-command admission fails closed.
+        try (NodeRig owner = NodeRig.ownerWithoutInjectedClock(store, "node-owner")) {
+            owner.readyLease(task.id(), task.contextId());
+            ExecutionClaim current = store.currentExecutionClaim(task.id());
+            assertNotNull(current);
+            LiveCommandReply reply = owner.handler.receiveLiveCommand("node-ingress",
+                    command(current.owner(), current.epoch(), task, "default-clock-message"));
+            assertEquals(LiveCommandReply.Status.REJECTED, reply.status());
+            assertEquals(LiveCommandReply.RejectionReason.CLOCK_UNSYNCHRONIZED, reply.rejection());
+            assertEquals(task, store.get(task.id()));
+            assertEquals(0, owner.handler.liveCommandCacheSizeForTest(),
+                    "no record is admitted on the unattested default clock");
+        }
+    }
+
+    @Test
     void unsynchronizedOwnerClockFailsClosedForNewCommands() {
         InMemoryTaskStore store = new InMemoryTaskStore(true);
         Task task = active("unsynchronized");
@@ -488,7 +509,7 @@ class Phase5LiveCommandTest {
         final @Nullable TestAdapter adapter;
         private final MainEventBusProcessor processor;
 
-        private NodeRig(InMemoryTaskStore store, MutableClock clock, @Nullable TestAdapter adapter,
+        private NodeRig(InMemoryTaskStore store, @Nullable MutableClock clock, @Nullable TestAdapter adapter,
                 @Nullable TaskAuthorizationProvider authorizationProvider,
                 @Nullable LiveCommandLimits limits) {
             MainEventBus bus = new MainEventBus();
@@ -535,6 +556,11 @@ class Phase5LiveCommandTest {
 
         static NodeRig ingressWithoutAdapter(InMemoryTaskStore store, MutableClock clock) {
             return new NodeRig(store, clock, null, null, null);
+        }
+
+        /** An owner rig whose handler falls back to the unattested default clock: no clock is injected. */
+        static NodeRig ownerWithoutInjectedClock(InMemoryTaskStore store, String nodeName) {
+            return new NodeRig(store, null, new TestAdapter(nodeName, null), null, null);
         }
 
         LiveExecutorRegistry.Lease readyLease(String taskId, String contextId) {

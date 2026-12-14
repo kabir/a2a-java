@@ -7,7 +7,14 @@ import java.time.Instant;
  * The clock used for cluster live-command expiry, with synchronization health and the validated
  * per-node uncertainty bound {@code S} (proposed initial bound 1 s). Admission fails closed when
  * synchronization health is unavailable, and time-based cache eviction is suspended during that
- * condition. Local transport timeouts use {@link #monotonicNanos()}.
+ * condition. Local transport timeouts use {@link #monotonicNanos()}, which is unaffected by UTC
+ * health.
+ *
+ * <p>A JVM system UTC reading alone does not prove that the node is synchronized with its cluster
+ * peers. The {@link #systemUtc()} convenience default therefore <em>never</em> reports
+ * synchronization health: it keeps reading UTC and the monotonic clock for local budgets, but it
+ * fails closed for new remote-command admission and suspends time-based eviction until a
+ * deployment injects a clock backed by an authoritative time-synchronization provider.
  */
 public interface LiveCommandClock {
 
@@ -23,7 +30,15 @@ public interface LiveCommandClock {
     /** The validated per-node uncertainty bound {@code S}; new admission requires it to be positive and finite. */
     Duration uncertaintyBound();
 
-    /** The default clock: the system UTC clock, healthy, with the proposed initial bound of 1 s. */
+    /**
+     * The unattested convenience default: the system UTC and monotonic clocks, with synchronization
+     * health permanently unavailable. It keeps {@link #utcNow()} and {@link #monotonicNanos()} for
+     * local time readings and bounded local timeouts, but it never reports
+     * {@link #isSynchronized()}: new remote-command admission fails closed and time-based eviction
+     * stays suspended, because a system UTC reading is not evidence of cluster synchronization. A
+     * deployment that needs live-command admission must inject a clock backed by an authoritative
+     * time-synchronization provider.
+     */
     static LiveCommandClock systemUtc() {
         return new LiveCommandClock() {
             @Override
@@ -38,7 +53,7 @@ public interface LiveCommandClock {
 
             @Override
             public boolean isSynchronized() {
-                return true;
+                return false;
             }
 
             @Override

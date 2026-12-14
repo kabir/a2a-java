@@ -7,6 +7,12 @@ import java.time.Instant;
  * The clocks of one command-route endpoint. UTC (the clock used for command expiry) and the monotonic clock (the
  * clock used for local transport timeouts) are deliberately separate: a UTC sample decides absolute expiry, while a
  * monotonic sample bounds local waits so a wall-clock jump can neither stretch nor shrink a bounded lane.
+ *
+ * <p>A JVM system UTC reading alone does not prove that the node is synchronized with its cluster peers. The
+ * {@link #system(Duration)} convenience default therefore <em>never</em> reports health: it keeps reading UTC and
+ * the monotonic clock for local time readings and bounded local timeouts, but new remote-command admission fails
+ * closed and time-based eviction stays suspended until a deployment supplies clocks backed by an authoritative
+ * time-synchronization provider.
  */
 public interface LiveCommandClocks {
 
@@ -26,7 +32,14 @@ public interface LiveCommandClocks {
      */
     boolean healthy();
 
-    /** Production clocks: system UTC, system monotonic, fixed configured bound, always healthy. */
+    /**
+     * The unattested convenience default: the system UTC and monotonic clocks with the configured bound, with
+     * synchronization health permanently unavailable. It keeps {@link #utcNow()} and {@link #monotonicNanos()} for
+     * local time readings and bounded local timeouts, but it never reports {@link #healthy()}: new command
+     * admission fails closed and time-based eviction stays suspended, because a system UTC reading is not evidence
+     * of cluster synchronization. A deployment that needs live-command admission must supply clocks backed by an
+     * authoritative time-synchronization provider.
+     */
     static LiveCommandClocks system(Duration skewBound) {
         Instant sampled = Instant.now();
         long mono = System.nanoTime();
@@ -48,12 +61,12 @@ public interface LiveCommandClocks {
 
             @Override
             public boolean healthy() {
-                return true;
+                return false;
             }
 
             @Override
             public String toString() {
-                return "LiveCommandClocks[system, sampledAt=" + sampled + ", mono=" + mono + "]";
+                return "LiveCommandClocks[system-unsynchronized, sampledAt=" + sampled + ", mono=" + mono + "]";
             }
         };
     }
