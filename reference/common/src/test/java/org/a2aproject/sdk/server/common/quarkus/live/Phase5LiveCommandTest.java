@@ -305,6 +305,11 @@ class Phase5LiveCommandTest {
                         "{\"text\":\"lane\"}", Duration.ofSeconds(60)), pool));
             }
             awaitExecutionStarted("cmd-lane-0");
+            // Every lane command must hold its permit before the waiting command is dispatched:
+            // otherwise it could slip straight through admission before the clock advances.
+            for (int i = 1; i < 16; i++) {
+                awaitExecutionStarted("cmd-lane-" + i);
+            }
             // This command is admitted by the cache but must wait for an inbound-lane permit.
             CompletableFuture<LiveCommandSender.Outcome> waiting = CompletableFuture.supplyAsync(
                     () -> send(senderOnB, "cmd-wait", 1, "{\"text\":\"wait\"}", Duration.ofSeconds(60)), pool);
