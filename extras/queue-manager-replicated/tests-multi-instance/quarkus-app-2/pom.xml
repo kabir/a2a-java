@@ -39,6 +39,12 @@
             <groupId>org.a2aproject.sdk</groupId>
             <artifactId>a2a-java-sdk-reference-jsonrpc</artifactId>
         </dependency>
+        <!-- Gated gRPC reference route: the T03a fixture probes its packaged-mode live gate -->
+        <dependency>
+            <groupId>org.a2aproject.sdk</groupId>
+            <artifactId>a2a-java-sdk-reference-grpc</artifactId>
+            <version>${project.version}</version>
+        </dependency>
 
         <!-- JPA TaskStore for shared database -->
         <dependency>
