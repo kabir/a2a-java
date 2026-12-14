@@ -150,6 +150,24 @@ that claim. A same-unit caller can lock and check its token before taking config
 `mutateInTransaction` overload. Its outer transaction owns commit and publication. The setting defaults to false
 and enables write guards only. JPA live admission stays disabled pending managed lifecycle integration.
 
+The store also implements the execution-claim recovery operations of `ExecutionClaimAuthority`. `renewExecutionClaim`
+renews only the exact unexpired token, retaining the owner epoch and returning the persisted deadline; the prior token
+then fails validation, release and the claimed lifecycle. `startExecutionClaim` persists the `started` transition
+under the anchor exactly once per incarnation. `fenceExecutionClaim` is the explicit exact revocation of a locally
+known failed owner (used after a confirmed handoff failure or an unknown storage outcome) and replaces the exact
+token with a higher RECOVERY epoch regardless of expiry; the scanner's expired-only candidate recheck remains a
+separate `fenceExpired` operation so a stale scan token can never revoke a renewed owner. `beginExecutionRecovery`
+and `finishExecutionRecovery` enforce the exact in-process attempt discipline; a failed attempt retains its durable
+RECOVERY lease, which bounds the next retry, so a dead process cannot strand a permanent attempt marker. A RECOVERY
+token permits only an in-flight recovery attempt's terminalization (appending FAILED through the normal planner);
+missing or already-terminal tasks receive no synthetic update and corrupted tasks stay occupied with the failure
+logged. `settleUnknownExecutionClaim` fences the exact failed token after the failed call's local completion
+boundary. `underExecutionClaim` and `transferLiveMailbox` hold a bounded process-local reentrant per-task gate
+(never a JDBC lock, which would self-block the nested REQUIRES_NEW calls), and `recoveryPublicationTarget` returns
+this process's registered publication target only, falling back to the scanner's own processor when none survived.
+With the write guards enabled, `expiredExecutionClaims` and the fence/recovery operations are available for
+recovery of claims left by previous processes, while durable live admission stays disabled.
+
 `store_revision` is the storage revision of the row and is independent of the protocol generation inside `task_data`.
 Each task takes a never-used revision block from `a2a_task_revision_counter` when it is created, so deleting and recreating a
 task ID never reuses a revision. `store_revision`, `writer_epoch` and `migration_marker` are nullable: a row written by the

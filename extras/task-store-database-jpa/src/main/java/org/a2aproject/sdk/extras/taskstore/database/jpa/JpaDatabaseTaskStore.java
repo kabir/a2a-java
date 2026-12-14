@@ -4,8 +4,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.Priority;
@@ -25,6 +31,7 @@ import jakarta.transaction.Transactional;
 import org.a2aproject.sdk.extras.common.events.TaskFinalizedEvent;
 import org.a2aproject.sdk.jsonrpc.common.json.JsonProcessingException;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
+import org.a2aproject.sdk.server.events.MainEventBusProcessor;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
 import org.a2aproject.sdk.server.auth.TaskOperation;
@@ -132,6 +139,51 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider,
     private int authorizationScanBatchSize = DEFAULT_AUTHORIZATION_SCAN_BATCH_SIZE;
 
     private boolean executionOwnerGuardsEnabled;
+
+    /**
+     * Process-local claim-handle state, mirroring {@code InMemoryTaskStore.ClaimRecord}: publication target,
+     * revocation callbacks, worker-started and recovery-attempt markers. The durable anchor row carries the
+     * authoritative token, epoch and deadline; this registry only holds process-local coordination state and
+     * is empty for claims this process did not fence or start.
+     */
+    private static final class ClaimHandle {
+        private volatile @Nullable ExecutionClaim claim;
+        private volatile @Nullable MainEventBusProcessor publicationTarget;
+        private volatile @Nullable Object liveRevocationIdentity;
+        private volatile @Nullable Supplier<Runnable> liveRevoker;
+        private volatile boolean workerStarted;
+        private volatile boolean recoveryInFlight;
+    }
+
+    private final ConcurrentMap<String, ClaimHandle> claimHandles = new ConcurrentHashMap<>();
+
+    /**
+     * Bounded process-local reentrant per-task gate for the generic {@code underExecutionClaim} lifecycle.
+     * A JDBC lock there would self-block the nested REQUIRES_NEW calls (renewal, claimed mutation) issued from
+     * inside the supplier; reentrancy lets a joined outer transaction renew without self-blocking.
+     */
+    private final ConcurrentMap<String, ReentrantLock> taskGates = new ConcurrentHashMap<>();
+
+    private static final Duration GATE_WAIT_LIMIT = Duration.ofSeconds(30);
+    private static final Duration UNKNOWN_SETTLEMENT_RECOVERY_LEASE = Duration.ofSeconds(30);
+
+    private ReentrantLock taskGate(String taskId) {
+        return taskGates.computeIfAbsent(taskId, ignored -> new ReentrantLock());
+    }
+
+    private boolean enterTaskGate(String taskId) {
+        ReentrantLock gate = taskGate(taskId);
+        try {
+            return gate.tryLock(GATE_WAIT_LIMIT.toSeconds(), TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private ClaimHandle handleFor(String taskId) {
+        return claimHandles.computeIfAbsent(taskId, ignored -> new ClaimHandle());
+    }
 
     @PostConstruct
     void initConfig() {
@@ -302,12 +354,20 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider,
         Assert.checkNotNullParam("taskId", taskId);
         Assert.checkNotNullParam("mutation", mutation);
         Assert.checkNotNullParam("slotCallback", slotCallback);
+        if (path == MutationPath.CLAIMED && claim.mode() == ExecutionClaim.Mode.RECOVERY
+                && !recoveryAttemptInFlight(taskId, claim)) {
+            // A recovery token permits only an in-flight recovery attempt's terminalization.
+            throw new TaskMutationNotCommittedException(taskId,
+                    "recovery claim has no in-flight recovery attempt");
+        }
         AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation = new AtomicReference<>();
         try {
             CommittedMutation committed = switch (path) {
                 case LEGACY -> mutationTransactions.commit(taskId, mutation, slotCallback, reservation);
-                case CLAIMED -> mutationTransactions.commitOwned(taskId,
-                        Assert.checkNotNullParam("claim", claim), mutation, slotCallback, reservation);
+                case CLAIMED -> claim.mode() == ExecutionClaim.Mode.RECOVERY
+                        ? mutationTransactions.commitRecovery(taskId, claim, mutation, slotCallback, reservation)
+                        : mutationTransactions.commitOwned(taskId,
+                                Assert.checkNotNullParam("claim", claim), mutation, slotCallback, reservation);
                 case EXCLUDE_LIVE -> mutationTransactions.commitExcludingLive(taskId, mutation, slotCallback,
                         reservation);
                 case UNCLAIMED_GUARDED -> mutationTransactions.commitUnclaimed(taskId, mutation, slotCallback,
@@ -373,26 +433,106 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider,
         if (!liveCohortEnabled()) {
             return Optional.empty();
         }
-        return executionOwners.acquire(taskId, owner, mode, leaseDuration);
+        Optional<ExecutionClaim> acquired = executionOwners.acquire(taskId, owner, mode, leaseDuration);
+        acquired.ifPresent(claim -> {
+            ClaimHandle handle = handleFor(taskId);
+            handle.claim = claim;
+            handle.publicationTarget = null;
+            handle.liveRevocationIdentity = null;
+            handle.liveRevoker = null;
+            handle.workerStarted = false;
+            handle.recoveryInFlight = false;
+        });
+        return acquired;
+    }
+
+    @Override
+    public Optional<ExecutionClaim> acquireExecutionClaim(String taskId, String owner, ExecutionClaim.Mode mode,
+            Duration leaseDuration, @Nullable MainEventBusProcessor publicationTarget,
+            @Nullable Object liveRevocationIdentity, @Nullable Supplier<Runnable> liveRevoker) {
+        if (!liveCohortEnabled()) {
+            return Optional.empty();
+        }
+        Optional<ExecutionClaim> acquired = executionOwners.acquire(taskId, owner, mode, leaseDuration);
+        acquired.ifPresent(claim -> {
+            ClaimHandle handle = handleFor(taskId);
+            handle.claim = claim;
+            handle.publicationTarget = publicationTarget;
+            handle.liveRevocationIdentity = liveRevocationIdentity;
+            handle.liveRevoker = liveRevoker;
+            handle.workerStarted = false;
+            handle.recoveryInFlight = false;
+        });
+        return acquired;
     }
 
     @Override
     public Optional<ExecutionClaim> renewExecutionClaim(ExecutionClaim claim, Duration leaseDuration) {
-        return executionOwners.renew(claim, leaseDuration);
+        if (!enterTaskGate(claim.taskId())) {
+            return Optional.empty();
+        }
+        try {
+            ClaimHandle handle = claimHandles.get(claim.taskId());
+            if (handle != null && handle.recoveryInFlight) {
+                return Optional.empty();
+            }
+            Optional<ExecutionClaim> renewed = executionOwners.renew(claim, leaseDuration);
+            // The renewed deadline is resolved only from this exact token's own renewal; a replacement owner is
+            // never adopted from an authority lookup.
+            renewed.ifPresent(current -> {
+                if (handle != null) {
+                    handle.claim = current;
+                }
+            });
+            return renewed;
+        } finally {
+            taskGate(claim.taskId()).unlock();
+        }
     }
 
     @Override
     public boolean compareAndReleaseExecutionClaim(ExecutionClaim claim) {
-        return executionOwners.release(claim);
+        boolean released = executionOwners.release(claim);
+        if (released) {
+            claimHandles.remove(claim.taskId());
+        }
+        return released;
     }
 
     @Override
     public Optional<ExecutionClaim> fenceExecutionClaim(ExecutionClaim claim, String recoveryOwner,
             Duration recoveryDuration) {
-        if (!liveCohortEnabled()) {
+        if (!executionOwnerGuardsEnabled) {
             return Optional.empty();
         }
-        return executionOwners.fenceExpired(claim, recoveryOwner, recoveryDuration);
+        // Explicit exact revocation of a locally known failed owner; expired-only scan fencing stays in
+        // JpaTaskExecutionOwnerTransactions.fenceExpired so a stale scan cannot revoke a renewed owner.
+        Optional<ExecutionClaim> recovery = executionOwners.fenceExact(claim, recoveryOwner, recoveryDuration);
+        recovery.ifPresent(current -> {
+            ClaimHandle handle = handleFor(claim.taskId());
+            handle.claim = current;
+            handle.workerStarted = false;
+            handle.recoveryInFlight = false;
+        });
+        runRegisteredRevoker(claim);
+        return recovery;
+    }
+
+    /** Runs a registered LIVE revocation only after the fence has committed, outside the task gate. */
+    private void runRegisteredRevoker(ExecutionClaim fenced) {
+        ClaimHandle handle = claimHandles.get(fenced.taskId());
+        Supplier<Runnable> revoker = handle == null ? null : handle.liveRevoker;
+        if (revoker == null) {
+            return;
+        }
+        try {
+            Runnable revocation = revoker.get();
+            if (revocation != null) {
+                revocation.run();
+            }
+        } catch (RuntimeException ignored) {
+            // The replacement authority token is already durable; a failed local revoker cannot restore it.
+        }
     }
 
     @Override
@@ -407,7 +547,9 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider,
 
     @Override
     public List<ExecutionClaim> expiredExecutionClaims(int limit) {
-        return liveCohortEnabled() ? executionOwners.expiredCandidates(limit) : List.of();
+        // Recovery scanning is available whenever the execution-owner cohort property is on; durable live
+        // admission stays disabled independently.
+        return executionOwnerGuardsEnabled ? executionOwners.expiredCandidates(limit) : List.of();
     }
 
     @Override
@@ -418,6 +560,131 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider,
     @Override
     public @Nullable TaskSnapshot readWithExecutionClaim(String taskId, ExecutionClaim claim) {
         return mutationTransactions.readWithExecutionClaim(taskId, claim);
+    }
+
+    @Override
+    public <T> Optional<T> underExecutionClaim(ExecutionClaim claim, Supplier<T> action) {
+        if (!enterTaskGate(claim.taskId())) {
+            return Optional.empty();
+        }
+        try {
+            if (!executionOwners.validate(claim)) {
+                return Optional.empty();
+            }
+            return Optional.ofNullable(action.get());
+        } finally {
+            taskGate(claim.taskId()).unlock();
+        }
+    }
+
+    @Override
+    public boolean startExecutionClaim(ExecutionClaim claim) {
+        return startExecutionClaim(claim, () -> true);
+    }
+
+    @Override
+    public boolean startExecutionClaim(ExecutionClaim claim, Supplier<Boolean> transition) {
+        if (!enterTaskGate(claim.taskId())) {
+            return false;
+        }
+        try {
+            if (!executionOwners.validate(claim)) {
+                return false;
+            }
+            ClaimHandle handle = claimHandles.get(claim.taskId());
+            if (handle != null && handle.claim != null && handle.claim.equals(claim) && handle.workerStarted) {
+                return false;
+            }
+            if (!transition.get()) {
+                return false;
+            }
+            // Persist started=true under the anchor in its own short transaction: no nested database write,
+            // executor invocation or user completion happens inside the transition.
+            if (!executionOwners.start(claim)) {
+                return false;
+            }
+            ClaimHandle bound = handleFor(claim.taskId());
+            bound.claim = claim;
+            bound.workerStarted = true;
+            return true;
+        } finally {
+            taskGate(claim.taskId()).unlock();
+        }
+    }
+
+    @Override
+    public boolean beginExecutionRecovery(ExecutionClaim claim) {
+        if (claim.mode() != ExecutionClaim.Mode.RECOVERY) {
+            return false;
+        }
+        if (!enterTaskGate(claim.taskId())) {
+            return false;
+        }
+        try {
+            if (!executionOwners.validate(claim)) {
+                return false;
+            }
+            ClaimHandle handle = handleFor(claim.taskId());
+            if (handle.recoveryInFlight) {
+                return false;
+            }
+            handle.claim = claim;
+            handle.recoveryInFlight = true;
+            return true;
+        } finally {
+            taskGate(claim.taskId()).unlock();
+        }
+    }
+
+    @Override
+    public void finishExecutionRecovery(ExecutionClaim claim, boolean failedClosed) {
+        if (!enterTaskGate(claim.taskId())) {
+            return;
+        }
+        try {
+            ClaimHandle handle = claimHandles.get(claim.taskId());
+            if (handle == null || handle.claim == null || !handle.claim.equals(claim)
+                    || claim.mode() != ExecutionClaim.Mode.RECOVERY || !handle.recoveryInFlight) {
+                return;
+            }
+            handle.recoveryInFlight = false;
+            // The persisted RECOVERY token and deadline stay in the anchor: a failed attempt retains its claim
+            // for a bounded retry and the durable lease bounds the next attempt.
+        } finally {
+            taskGate(claim.taskId()).unlock();
+        }
+    }
+
+    @Override
+    public @Nullable ExecutionClaim settleUnknownExecutionClaim(ExecutionClaim failedClaim) {
+        if (!executionOwnerGuardsEnabled) {
+            return null;
+        }
+        // Runs after the failed call's local completion boundary: replace the exact failed token with a higher
+        // RECOVERY epoch. Never treat a failed fence as proof of rollback: a mismatch leaves the claim untouched.
+        Optional<ExecutionClaim> recovery = executionOwners.fenceExact(failedClaim,
+                "recovery-unknown-" + failedClaim.owner(), UNKNOWN_SETTLEMENT_RECOVERY_LEASE);
+        recovery.ifPresent(current -> {
+            ClaimHandle handle = handleFor(failedClaim.taskId());
+            handle.claim = current;
+            handle.workerStarted = false;
+            handle.recoveryInFlight = false;
+        });
+        runRegisteredRevoker(failedClaim);
+        return recovery.orElse(null);
+    }
+
+    @Override
+    public @Nullable MainEventBusProcessor recoveryPublicationTarget(ExecutionClaim claim) {
+        ClaimHandle handle = claimHandles.get(claim.taskId());
+        return handle != null && handle.claim != null && handle.claim.equals(claim)
+                ? handle.publicationTarget : null;
+    }
+
+    /** Whether an in-process recovery attempt is currently running for the exact claim token. */
+    private boolean recoveryAttemptInFlight(String taskId, ExecutionClaim claim) {
+        ClaimHandle handle = claimHandles.get(taskId);
+        return handle != null && handle.recoveryInFlight && handle.claim != null && handle.claim.equals(claim);
     }
 
     private static void cancel(AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {

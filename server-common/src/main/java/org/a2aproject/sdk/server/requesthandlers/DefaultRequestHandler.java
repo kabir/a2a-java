@@ -372,8 +372,11 @@ public class DefaultRequestHandler implements RequestHandler {
 
     private static LiveExecutorRegistry newLiveExecutorRegistry(@Nullable ExecutionClaimAuthority authority,
             MainEventBusProcessor processor) {
-        return authority == null || !authority.liveCohortEnabled() ? new LiveExecutorRegistry()
-                : new LiveExecutorRegistry(LiveExecutorRegistry.authorityFor(authority, processor));
+        return authority == null || !authority.liveCohortEnabled()
+                ? new LiveExecutorRegistry()
+                : new LiveExecutorRegistry(LiveExecutorRegistry.authorityFor(authority, processor,
+                        LiveExecutorRegistry.MANAGED_LEASE_DURATION), new LiveExecutorRegistry.Limits(64, 1_048_576),
+                        Runnable::run, LiveExecutorRegistry.RenewalScheduler.MANAGED);
     }
 
     private static @Nullable ProcessLocalExecutionRecovery createExecutionRecovery(TaskStore taskStore,
@@ -399,6 +402,12 @@ public class DefaultRequestHandler implements RequestHandler {
             executionRecovery = createExecutionRecovery(taskStore, executionClaimAuthority, mainEventBusProcessor);
         }
         return executionRecovery;
+    }
+
+    /** Test-visible scanner lifecycle state: the enabled-cohort scanner boots with the handler and stops on close. */
+    boolean isExecutionRecoveryActive() {
+        ProcessLocalExecutionRecovery recovery = executionRecovery;
+        return recovery != null && !recovery.isStopped();
     }
 
     private @Nullable ExecutionClaim acquireOrdinaryClaim(@Nullable ExecutionClaimAuthority authority, String taskId) {

@@ -60,6 +60,16 @@ public interface ExecutionClaimAuthority {
         return validateExecutionClaim(claim) ? Optional.ofNullable(action.get()) : Optional.empty();
     }
 
+    /**
+     * Dedicated locked authority operation for the short mailbox state transfer after a confirmed input commit.
+     * It reacquires the authority and rechecks the exact owner before the transfer; the transition must perform no
+     * nested database write, executor invocation or user completion. Any resulting recovery fence happens outside
+     * this operation.
+     */
+    default <T> Optional<T> transferLiveMailbox(ExecutionClaim claim, Supplier<T> transition) {
+        return underExecutionClaim(claim, transition);
+    }
+
     default boolean startExecutionClaim(ExecutionClaim claim) {
         return false;
     }

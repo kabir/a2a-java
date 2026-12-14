@@ -160,6 +160,50 @@ public class JpaTaskExecutionOwnerTransactions {
         if (!matches(anchor, candidate) || expiresAt == null || expiresAt.isAfter(dbNow)) {
             return Optional.empty();
         }
+        return Optional.of(installRecovery(anchor, recoveryOwner, recoveryDuration, dbNow));
+    }
+
+    /**
+     * Explicit exact revocation of a locally known failed owner: the exact token is replaced with a higher
+     * RECOVERY epoch regardless of expiry. This is deliberately separate from {@link #fenceExpired} so a stale
+     * scan token can never revoke a renewed owner, while a confirmed failure can be fenced before expiry.
+     */
+    @Transactional(Transactional.TxType.REQUIRES_NEW)
+    public Optional<ExecutionClaim> fenceExact(ExecutionClaim claim, String recoveryOwner,
+            Duration recoveryDuration) {
+        validateRequest(claim.taskId(), recoveryOwner, ExecutionClaim.Mode.RECOVERY, recoveryDuration);
+        setWaitBounds();
+        JpaTaskExecutionOwner anchor = lockAnchor(claim.taskId());
+        Instant dbNow = databaseNow();
+        requireWellFormed(anchor);
+        if (!matches(anchor, claim)) {
+            return Optional.empty();
+        }
+        return Optional.of(installRecovery(anchor, recoveryOwner, recoveryDuration, dbNow));
+    }
+
+    /**
+     * Persists the execution-start transition under the anchor: {@code started = true} only for the exact,
+     * unexpired token, exactly once. The anchor row itself carries the recovery token and deadline, so a dead
+     * process can never strand a permanent attempt marker.
+     */
+    @Transactional(Transactional.TxType.REQUIRES_NEW)
+    public boolean start(ExecutionClaim claim) {
+        setWaitBounds();
+        JpaTaskExecutionOwner anchor = lockAnchor(claim.taskId());
+        Instant dbNow = databaseNow();
+        requireWellFormed(anchor);
+        Instant expiresAt = anchor.getExpiresAt();
+        if (!matches(anchor, claim) || expiresAt == null || !expiresAt.isAfter(dbNow) || anchor.isStarted()) {
+            return false;
+        }
+        anchor.setStarted(true);
+        em.flush();
+        return true;
+    }
+
+    private ExecutionClaim installRecovery(JpaTaskExecutionOwner anchor, String recoveryOwner,
+            Duration recoveryDuration, Instant dbNow) {
         anchor.setOwnerEpoch(incrementEpoch(anchor.getOwnerEpoch()));
         anchor.setOwnerId(recoveryOwner);
         anchor.setMode(ExecutionClaim.Mode.RECOVERY.name());
@@ -167,7 +211,7 @@ public class JpaTaskExecutionOwnerTransactions {
         anchor.setStarted(false);
         em.flush();
         em.refresh(anchor, LockModeType.PESSIMISTIC_WRITE);
-        return Optional.of(toClaim(anchor));
+        return toClaim(anchor);
     }
 
     @Transactional(Transactional.TxType.REQUIRES_NEW)

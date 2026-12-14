@@ -126,43 +126,54 @@ public class JpaTaskMutationTransactions {
     @Transactional(Transactional.TxType.REQUIRES_NEW)
     public CommittedMutation commit(String taskId, TaskMutation mutation, TaskCommitSlotCallback slotCallback,
             AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
-        return apply(taskId, mutation, slotCallback, reservation, null, UnclaimedWriteGuard.NONE);
+        return apply(taskId, mutation, slotCallback, reservation, null, UnclaimedWriteGuard.NONE, false);
     }
 
     @Transactional(Transactional.TxType.REQUIRES_NEW)
     public CommittedMutation commitOwned(String taskId, ExecutionClaim claim, TaskMutation mutation,
             TaskCommitSlotCallback slotCallback,
             AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
-        return apply(taskId, mutation, slotCallback, reservation, claim, UnclaimedWriteGuard.NONE);
+        return apply(taskId, mutation, slotCallback, reservation, claim, UnclaimedWriteGuard.NONE, false);
+    }
+
+    /**
+     * Recovery terminalization only: the exact RECOVERY token may mutate the task through the normal planner and
+     * publication machinery, but never launches an executor or replays input. ORDINARY/LIVE tokens are refused here.
+     */
+    @Transactional(Transactional.TxType.REQUIRES_NEW)
+    public CommittedMutation commitRecovery(String taskId, ExecutionClaim recoveryClaim, TaskMutation mutation,
+            TaskCommitSlotCallback slotCallback,
+            AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
+        return apply(taskId, mutation, slotCallback, reservation, recoveryClaim, UnclaimedWriteGuard.NONE, true);
     }
 
     @Transactional(Transactional.TxType.REQUIRES_NEW)
     public CommittedMutation commitUnclaimed(String taskId, TaskMutation mutation,
             TaskCommitSlotCallback slotCallback,
             AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
-        return apply(taskId, mutation, slotCallback, reservation, null, UnclaimedWriteGuard.ANY_OWNER);
+        return apply(taskId, mutation, slotCallback, reservation, null, UnclaimedWriteGuard.ANY_OWNER, false);
     }
 
     @Transactional(Transactional.TxType.REQUIRES_NEW)
     public CommittedMutation commitExcludingLive(String taskId, TaskMutation mutation,
             TaskCommitSlotCallback slotCallback,
             AtomicReference<TaskCommitSlot.@Nullable Reservation> reservation) {
-        return apply(taskId, mutation, slotCallback, reservation, null, UnclaimedWriteGuard.LIVE_OWNER);
+        return apply(taskId, mutation, slotCallback, reservation, null, UnclaimedWriteGuard.LIVE_OWNER, false);
     }
 
     @Transactional(Transactional.TxType.MANDATORY)
     public CommittedMutation joined(String taskId, TaskMutation mutation) {
-        return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null, null, UnclaimedWriteGuard.NONE);
+        return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null, null, UnclaimedWriteGuard.NONE, false);
     }
 
     @Transactional(Transactional.TxType.MANDATORY)
     public CommittedMutation joinedOwned(String taskId, ExecutionClaim claim, TaskMutation mutation) {
-        return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null, claim, UnclaimedWriteGuard.NONE);
+        return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null, claim, UnclaimedWriteGuard.NONE, false);
     }
 
     @Transactional(Transactional.TxType.MANDATORY)
     public CommittedMutation joinedUnclaimed(String taskId, TaskMutation mutation) {
-        return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null, null, UnclaimedWriteGuard.ANY_OWNER);
+        return apply(taskId, mutation, TaskCommitSlotCallback.NONE, null, null, UnclaimedWriteGuard.ANY_OWNER, false);
     }
 
     /** Locks and checks execution authority before a same-unit caller takes a Task/configuration lock. */
@@ -170,7 +181,7 @@ public class JpaTaskMutationTransactions {
     public void lockExecutionClaim(String taskId, ExecutionClaim claim) {
         try {
             migration.checkWritable();
-            validateClaimForMutation(taskId, claim);
+            validateClaimForMutation(taskId, claim, false);
             if (!executionOwners.lockAndValidateInCurrentTransaction(claim)) {
                 throw new TaskMutationNotCommittedException(taskId, "execution claim is stale or expired");
             }
@@ -184,11 +195,11 @@ public class JpaTaskMutationTransactions {
 
     private CommittedMutation apply(String taskId, TaskMutation mutation, TaskCommitSlotCallback slotCallback,
             @Nullable AtomicReference<TaskCommitSlot.@Nullable Reservation> reservationHolder,
-            @Nullable ExecutionClaim claim, UnclaimedWriteGuard guard) {
+            @Nullable ExecutionClaim claim, UnclaimedWriteGuard guard, boolean recoveryTerminalization) {
         try {
             Long epoch = migration.checkWritable();
             if (claim != null) {
-                validateClaimForMutation(taskId, claim);
+                validateClaimForMutation(taskId, claim, recoveryTerminalization);
                 if (!executionOwners.lockAndValidateInCurrentTransaction(claim)) {
                     throw new TaskMutationNotCommittedException(taskId, "execution claim is stale or expired");
                 }
@@ -278,10 +289,17 @@ public class JpaTaskMutationTransactions {
         }
     }
 
-    private static void validateClaimForMutation(String taskId, ExecutionClaim claim) {
+    private static void validateClaimForMutation(String taskId, ExecutionClaim claim, boolean recoveryTerminalization) {
         if (!taskId.equals(claim.taskId())) {
             throw new TaskMutationNotCommittedException(taskId,
                     "execution claim task ID does not match the requested task ID");
+        }
+        if (recoveryTerminalization) {
+            if (claim.mode() != ExecutionClaim.Mode.RECOVERY) {
+                throw new TaskMutationNotCommittedException(taskId,
+                        "recovery terminalization requires a RECOVERY execution claim");
+            }
+            return;
         }
         if (claim.mode() != ExecutionClaim.Mode.ORDINARY && claim.mode() != ExecutionClaim.Mode.LIVE) {
             throw new TaskMutationNotCommittedException(taskId,

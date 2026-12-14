@@ -31,11 +31,47 @@ import org.jspecify.annotations.Nullable;
 /** Process-local, task-bound executor leases and bounded committed-input mailboxes. */
 final class LiveExecutorRegistry implements AutoCloseable {
     private static final Gson GSON = new Gson();
+    /** Managed live leases: 30-second lease renewed on a 10-second cadence, stopped on drain/fence/close. */
+    static final java.time.Duration MANAGED_LEASE_DURATION = java.time.Duration.ofSeconds(30);
+    private static final long RENEWAL_PERIOD_MILLIS = 10_000L;
+    private static final java.time.Duration UNMANAGED_LEASE_DURATION = java.time.Duration.ofMinutes(10);
+
+    /** Scheduling seam for the managed renewal cadence; the default keeps registry-only construction unmanaged. */
+    @FunctionalInterface
+    interface RenewalScheduler {
+        Cancellable scheduleAtFixedRate(Runnable task, long periodMillis);
+
+        interface Cancellable {
+            void cancel();
+        }
+
+        RenewalScheduler NONE = (task, periodMillis) -> () -> { };
+
+        /** Shared single-thread daemon scheduler used by handler-managed registries. */
+        RenewalScheduler MANAGED = new RenewalScheduler() {
+            private final java.util.concurrent.ScheduledExecutorService executor =
+                    java.util.concurrent.Executors.newSingleThreadScheduledExecutor(runnable -> {
+                        Thread thread = new Thread(runnable, "a2a-live-lease-renewal");
+                        thread.setDaemon(true);
+                        return thread;
+                    });
+
+            @Override
+            public Cancellable scheduleAtFixedRate(Runnable task, long periodMillis) {
+                java.util.concurrent.ScheduledFuture<?> scheduled = executor.scheduleAtFixedRate(
+                        task, periodMillis, periodMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+                return () -> scheduled.cancel(false);
+            }
+        };
+    }
+
     private final Object lifecycleLock = new Object();
     private final Map<String, Entry> entries = new java.util.HashMap<>();
     private final Authority authority;
     private final Limits limits;
     private final Consumer<Runnable> completionDispatcher;
+    private final RenewalScheduler renewalScheduler;
+    private final java.time.Duration leaseDuration;
     private boolean closed;
 
     private static final Authority UNSUPPORTED_AUTHORITY = new Authority() {
@@ -54,11 +90,16 @@ final class LiveExecutorRegistry implements AutoCloseable {
     }
 
     static Authority authorityFor(ExecutionClaimAuthority authority, MainEventBusProcessor processor) {
-        return new StoreAuthority(authority, processor);
+        return new StoreAuthority(authority, processor, UNMANAGED_LEASE_DURATION);
+    }
+
+    static Authority authorityFor(ExecutionClaimAuthority authority, MainEventBusProcessor processor,
+            java.time.Duration leaseDuration) {
+        return new StoreAuthority(authority, processor, leaseDuration);
     }
 
     static Authority authorityFor(ExecutionClaimAuthority authority) {
-        return new StoreAuthority(authority, null);
+        return new StoreAuthority(authority, null, UNMANAGED_LEASE_DURATION);
     }
 
     LiveExecutorRegistry(Authority authority) {
@@ -70,9 +111,17 @@ final class LiveExecutorRegistry implements AutoCloseable {
     }
 
     LiveExecutorRegistry(Authority authority, Limits limits, Consumer<Runnable> completionDispatcher) {
+        this(authority, limits, completionDispatcher, RenewalScheduler.NONE);
+    }
+
+    LiveExecutorRegistry(Authority authority, Limits limits, Consumer<Runnable> completionDispatcher,
+            RenewalScheduler renewalScheduler) {
         this.authority = Objects.requireNonNull(authority);
         this.limits = Objects.requireNonNull(limits);
         this.completionDispatcher = Objects.requireNonNull(completionDispatcher);
+        this.renewalScheduler = Objects.requireNonNull(renewalScheduler);
+        this.leaseDuration = renewalScheduler == RenewalScheduler.NONE
+                ? UNMANAGED_LEASE_DURATION : MANAGED_LEASE_DURATION;
     }
 
     Lease reserve(String taskId, LiveAgentExecutor executor, RequestContext context) {
@@ -109,7 +158,9 @@ final class LiveExecutorRegistry implements AutoCloseable {
                 entry.state = State.CLOSING;
             }
         }
-        if (!usable) {
+        if (usable) {
+            startManagedRenewal(entry);
+        } else {
             dispatch(entry.mailbox.forceClose());
             if (reserved) {
                 try {
@@ -124,6 +175,39 @@ final class LiveExecutorRegistry implements AutoCloseable {
         }
 
         return entry.lease;
+    }
+
+    /** Managed renewal tick: extends the exact lease from the local handle of the same incarnation only. */
+    private void renewManaged(Lease lease) {
+        if (!authority.renew(lease.taskId, lease, leaseDuration).isPresent()) {
+            // Keep the old token on the failed renewal and stop this incarnation's admission.
+            authorityLost(lease);
+        }
+    }
+
+    private void startManagedRenewal(Entry entry) {
+        if (renewalScheduler == RenewalScheduler.NONE) {
+            return;
+        }
+        synchronized (lifecycleLock) {
+            if (entry.state != State.ACTIVE || entry.renewalHandle != null) {
+                return;
+            }
+            entry.renewalHandle = renewalScheduler.scheduleAtFixedRate(
+                    () -> renewManaged(entry.lease), RENEWAL_PERIOD_MILLIS);
+        }
+    }
+
+    /** Stops local renewal; called on drain, fence, close and before a clean release. */
+    private void stopManagedRenewal(Entry entry) {
+        RenewalScheduler.Cancellable handle;
+        synchronized (lifecycleLock) {
+            handle = entry.renewalHandle;
+            entry.renewalHandle = null;
+        }
+        if (handle != null) {
+            handle.cancel();
+        }
     }
 
     @Nullable InputReservation tryReserveInput(Lease lease, PendingTaskInput input, String commandId) {
@@ -173,6 +257,7 @@ final class LiveExecutorRegistry implements AutoCloseable {
                 entry.state = State.EXPIRED;
                 entry.expired = true;
                 completions = entry.mailbox.pauseDelivery();
+                stopManagedRenewal(entry);
             }
         }
         dispatch(completions);
@@ -229,7 +314,10 @@ final class LiveExecutorRegistry implements AutoCloseable {
     private InputHandoff commitDeferred(InputReservation reservation, @Nullable PendingTaskInput committedInput,
             LiveInput.BatchRange range) {
         List<Runnable> completions = new ArrayList<>();
-        Optional<Boolean> result = authority.withLease(reservation.entry.lease.taskId, reservation.entry.lease, () -> {
+        // Dedicated locked authority operation for the short mailbox state transfer: the exact owner is rechecked
+        // after the confirmed commit and the transition performs no nested database write, executor invocation or
+        // user completion.
+        Optional<Boolean> result = authority.transfer(reservation.entry.lease.taskId, reservation.entry.lease, () -> {
             synchronized (lifecycleLock) {
                 Entry entry = reservation.entry;
                 boolean accepted = entries.get(entry.lease.taskId) == entry && entry.state == State.ACTIVE
@@ -356,6 +444,7 @@ final class LiveExecutorRegistry implements AutoCloseable {
             if (entry == null || entry.lease != lease || (entry.state == State.CLOSING && !workerExited)) {
                 return;
             }
+            stopManagedRenewal(entry);
             boolean alreadyFenced = entry.state == State.CLOSING && !entry.authorityOwned;
             if (alreadyFenced && workerExited) {
                 // Recovery already revoked this exact lease and closed its mailbox. Its started
@@ -407,6 +496,7 @@ final class LiveExecutorRegistry implements AutoCloseable {
             if (entry == null || entry.lease != lease) {
                 return () -> { };
             }
+            stopManagedRenewal(entry);
             entry.state = State.CLOSING;
             entry.authorityOwned = false;
             completions = entry.mailbox.forceClose();
@@ -431,6 +521,7 @@ final class LiveExecutorRegistry implements AutoCloseable {
             }
             closed = true;
             for (Entry entry : entries.values()) {
+                stopManagedRenewal(entry);
                 if (entry.state == State.CLOSING) {
                     continue;
                 }
@@ -571,27 +662,38 @@ final class LiveExecutorRegistry implements AutoCloseable {
             return validate(taskId, leaseIdentity) ? Optional.ofNullable(action.get()) : Optional.empty();
         }
 
+        /** Dedicated locked mailbox state transfer after a confirmed commit. */
+        default <T> Optional<T> transfer(String taskId, Object leaseIdentity, Supplier<T> action) {
+            return withLease(taskId, leaseIdentity, action);
+        }
+
+        /** Managed renewal of the exact local claim handle; empty when the incarnation lost its authority. */
+        default Optional<ExecutionClaim> renew(String taskId, Object leaseIdentity, java.time.Duration leaseDuration) {
+            return Optional.empty();
+        }
+
         default boolean start(String taskId, Object leaseIdentity, Supplier<Boolean> transition) {
             return withLease(taskId, leaseIdentity, transition).orElse(false);
         }
     }
 
     private static final class StoreAuthority implements Authority {
-        private static final java.time.Duration CLAIM_DURATION = java.time.Duration.ofMinutes(10);
         private final ExecutionClaimAuthority authority;
         private final @Nullable MainEventBusProcessor processor;
+        private final java.time.Duration leaseDuration;
         private final Map<Object, ExecutionClaim> claims = new java.util.IdentityHashMap<>();
 
-        private StoreAuthority(ExecutionClaimAuthority authority,
-                @Nullable MainEventBusProcessor processor) {
+        private StoreAuthority(ExecutionClaimAuthority authority, @Nullable MainEventBusProcessor processor,
+                java.time.Duration leaseDuration) {
             this.authority = Objects.requireNonNull(authority);
             this.processor = processor;
+            this.leaseDuration = Objects.requireNonNull(leaseDuration);
         }
 
         @Override
         public boolean reserve(String taskId, Object leaseIdentity) {
             ExecutionClaim claim = authority.acquireExecutionClaim(taskId, java.util.UUID.randomUUID().toString(),
-                    ExecutionClaim.Mode.LIVE, CLAIM_DURATION, processor, leaseIdentity, null).orElse(null);
+                    ExecutionClaim.Mode.LIVE, leaseDuration, processor, leaseIdentity, null).orElse(null);
             if (claim == null) {
                 return false;
             }
@@ -604,7 +706,7 @@ final class LiveExecutorRegistry implements AutoCloseable {
         @Override
         public boolean reserve(String taskId, Object leaseIdentity, Supplier<Runnable> revoker) {
             ExecutionClaim claim = authority.acquireExecutionClaim(taskId, java.util.UUID.randomUUID().toString(),
-                    ExecutionClaim.Mode.LIVE, CLAIM_DURATION, processor, leaseIdentity, revoker).orElse(null);
+                    ExecutionClaim.Mode.LIVE, leaseDuration, processor, leaseIdentity, revoker).orElse(null);
             if (claim == null) {
                 return false;
             }
@@ -650,6 +752,29 @@ final class LiveExecutorRegistry implements AutoCloseable {
         public <T> Optional<T> withLease(String taskId, Object leaseIdentity, Supplier<T> action) {
             ExecutionClaim claim = claimFor(taskId, leaseIdentity);
             return claim == null ? Optional.empty() : authority.underExecutionClaim(claim, action);
+        }
+
+        @Override
+        public <T> Optional<T> transfer(String taskId, Object leaseIdentity, Supplier<T> action) {
+            ExecutionClaim claim = claimFor(taskId, leaseIdentity);
+            return claim == null ? Optional.empty() : authority.transferLiveMailbox(claim, action);
+        }
+
+        @Override
+        public Optional<ExecutionClaim> renew(String taskId, Object leaseIdentity, java.time.Duration leaseDuration) {
+            // Renewal resolves the renewed deadline only from the local handle of this exact incarnation; it never
+            // adopts a replacement owner from an authority lookup.
+            ExecutionClaim claim = claimFor(taskId, leaseIdentity);
+            if (claim == null) {
+                return Optional.empty();
+            }
+            Optional<ExecutionClaim> renewed = authority.renewExecutionClaim(claim, leaseDuration);
+            if (renewed.isPresent()) {
+                synchronized (claims) {
+                    claims.put(leaseIdentity, renewed.get());
+                }
+            }
+            return renewed;
         }
 
         @Override
@@ -775,6 +900,7 @@ final class LiveExecutorRegistry implements AutoCloseable {
         private boolean submitted;
         private boolean started;
         private boolean workerExited;
+        private RenewalScheduler.@Nullable Cancellable renewalHandle;
 
         private Entry(Lease lease) {
             this.lease = lease;

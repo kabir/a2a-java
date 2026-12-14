@@ -128,6 +128,11 @@ public final class ProcessLocalExecutionRecovery implements AutoCloseable {
                 || task.status().state() == TaskState.TASK_STATE_UNSPECIFIED);
     }
 
+    /** Whether the scanner has been stopped by {@link #close()}; test-visible scanner lifecycle state. */
+    public boolean isStopped() {
+        return scanner.isShutdown();
+    }
+
     @Override
     public void close() {
         scanner.shutdownNow();

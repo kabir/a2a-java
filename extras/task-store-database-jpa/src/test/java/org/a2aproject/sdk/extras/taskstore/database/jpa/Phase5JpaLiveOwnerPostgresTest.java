@@ -57,6 +57,7 @@ import org.a2aproject.sdk.server.tasks.CommittedMutation;
 import org.a2aproject.sdk.server.tasks.ExecutionClaim;
 import org.a2aproject.sdk.server.tasks.ExecutionClaimConflictException;
 import org.a2aproject.sdk.server.tasks.MutationPlan;
+import org.a2aproject.sdk.server.tasks.ProcessLocalExecutionRecovery;
 import org.a2aproject.sdk.server.tasks.TaskCommitSlot;
 import org.a2aproject.sdk.server.tasks.TaskCommitSlotCallback;
 import org.a2aproject.sdk.server.tasks.TaskMutation;
@@ -292,6 +293,178 @@ public class Phase5JpaLiveOwnerPostgresTest {
         ExecutionClaim recovery = owners.fenceExpired(expiredExact, "recovery-unstarted", LEASE).orElseThrow();
         assertEquals(ExecutionClaim.Mode.RECOVERY, recovery.mode());
         assertEquals(expiredExact.epoch() + 1, recovery.epoch());
+    }
+
+    @Test
+    void startExecutionClaimPersistsTheExecutionStartTransitionExactlyOnce() throws Exception {
+        migration.activate(2);
+        String taskId = JpaAtomicTaskMutationTest.id();
+        store.save(JpaAtomicTaskMutationTest.task(taskId, 3, TaskState.TASK_STATE_WORKING), false);
+        store.readSnapshot(taskId);
+        ExecutionClaim live = owners.acquire(taskId, "start-owner", ExecutionClaim.Mode.LIVE, LEASE)
+                .orElseThrow();
+
+        assertTrue(store.startExecutionClaim(live));
+        assertOwnerRow(taskId, live.epoch(), live.owner(), live.mode().name(),
+                Timestamp.from(live.expiresAt()), true);
+        assertFalse(store.startExecutionClaim(live), "the started transition happens exactly once per incarnation");
+
+        ExecutionClaim renewed = store.renewExecutionClaim(live, LEASE).orElseThrow();
+        assertEquals(live.epoch(), renewed.epoch(), "renewal retains the owner epoch");
+        assertTrue(renewed.expiresAt().isAfter(live.expiresAt()));
+        assertFalse(store.validateExecutionClaim(live), "the pre-renewal exact token is stale");
+        assertFalse(store.startExecutionClaim(live), "a stale token cannot start execution");
+        assertFalse(store.startExecutionClaim(renewed),
+                "the persisted started marker survives renewal of the same incarnation");
+
+        transactions.expireUnstarted(taskId);
+        ExecutionClaim expired = owners.current(taskId).orElseThrow();
+        assertFalse(store.startExecutionClaim(expired), "an expired token cannot start execution");
+        assertOwnerRow(taskId, expired.epoch(), expired.owner(), expired.mode().name(),
+                Timestamp.from(expired.expiresAt()), false);
+    }
+
+    @Test
+    void underExecutionClaimGateLetsNestedRenewalProceedWithoutSelfBlocking() {
+        migration.activate(2);
+        String taskId = JpaAtomicTaskMutationTest.id();
+        ExecutionClaim claim = owners.acquire(taskId, "gate-owner", ExecutionClaim.Mode.ORDINARY, LEASE)
+                .orElseThrow();
+
+        // A JDBC lock across the generic underExecutionClaim supplier would self-block the nested REQUIRES_NEW
+        // renewal; the process-local reentrant per-task gate lets it proceed on the same thread.
+        Optional<ExecutionClaim> nested = store.underExecutionClaim(claim,
+                () -> store.renewExecutionClaim(claim, LEASE).orElseThrow());
+        assertTrue(nested.isPresent(), "the gate must not self-block a nested renewal");
+        assertEquals(claim.epoch(), nested.get().epoch());
+        assertTrue(nested.get().expiresAt().isAfter(claim.expiresAt()));
+        assertFalse(store.validateExecutionClaim(claim));
+        assertTrue(store.validateExecutionClaim(nested.get()));
+        assertTrue(store.compareAndReleaseExecutionClaim(nested.get()));
+    }
+
+    @Test
+    void explicitExactRevocationFencesAnUnexpiredOwnerAndSettlesUnknownOutcomes() throws Exception {
+        migration.activate(2);
+        String taskId = JpaAtomicTaskMutationTest.id();
+        ExecutionClaim healthy = owners.acquire(taskId, "healthy-owner", ExecutionClaim.Mode.LIVE, LEASE)
+                .orElseThrow();
+        assertTrue(owners.validate(healthy));
+        assertTrue(store.expiredExecutionClaims(32).stream().noneMatch(candidate -> candidate.taskId().equals(taskId)),
+                "an unexpired owner is not an expired-scan candidate");
+
+        // Explicit exact revocation (handoff failure with a healthy owner) fences before expiry.
+        ExecutionClaim recovery = store.fenceExecutionClaim(healthy, "recovery-explicit", LEASE).orElseThrow();
+        assertEquals(ExecutionClaim.Mode.RECOVERY, recovery.mode());
+        assertEquals(healthy.epoch() + 1, recovery.epoch());
+        assertEquals(recovery, owners.current(taskId).orElseThrow());
+        assertFalse(owners.validate(healthy), "the fenced token loses admission");
+
+        assertTrue(store.beginExecutionRecovery(recovery), "the exact recovery claim can begin an attempt");
+        assertFalse(store.beginExecutionRecovery(recovery), "only one in-process attempt at a time");
+        store.finishExecutionRecovery(recovery, true);
+        assertTrue(store.beginExecutionRecovery(recovery), "finishing clears the attempt marker");
+        store.finishExecutionRecovery(recovery, false);
+        assertTrue(store.compareAndReleaseExecutionClaim(recovery));
+
+        // Unknown-outcome settlement replaces the exact failed token with a higher RECOVERY epoch.
+        ExecutionClaim unknown = owners.acquire(taskId, "unknown-owner", ExecutionClaim.Mode.ORDINARY, LEASE)
+                .orElseThrow();
+        ExecutionClaim settled = store.settleUnknownExecutionClaim(unknown);
+        assertNotNull(settled, "the exact failed token is settled into recovery");
+        assertEquals(ExecutionClaim.Mode.RECOVERY, settled.mode());
+        assertEquals(unknown.epoch() + 1, settled.epoch());
+        assertNull(store.settleUnknownExecutionClaim(unknown),
+                "a second settlement cannot fence the replacement claim");
+        assertTrue(store.compareAndReleaseExecutionClaim(settled));
+
+        // A stale pre-renewal token can neither fence nor settle a renewed owner.
+        String renewedTaskId = JpaAtomicTaskMutationTest.id();
+        ExecutionClaim original = owners.acquire(renewedTaskId, "renew-owner", ExecutionClaim.Mode.ORDINARY,
+                LEASE).orElseThrow();
+        ExecutionClaim renewed = owners.renew(original, LEASE).orElseThrow();
+        assertTrue(store.fenceExecutionClaim(original, "recovery-stale", LEASE).isEmpty());
+        assertNull(store.settleUnknownExecutionClaim(original));
+        assertEquals(renewed, owners.current(renewedTaskId).orElseThrow());
+        assertTrue(store.compareAndReleaseExecutionClaim(renewed));
+    }
+
+    @Test
+    void expiredOwnerRecoveryTerminalizesThroughTheScannerWithProcessorFallback() throws Exception {
+        migration.activate(2);
+        cleanExecutionOwnerTable();
+        String taskId = JpaAtomicTaskMutationTest.id();
+        Task active = JpaAtomicTaskMutationTest.task(taskId, 4, TaskState.TASK_STATE_WORKING);
+        store.save(active, false);
+        store.readSnapshot(taskId);
+        owners.acquire(taskId, "dying-owner", ExecutionClaim.Mode.ORDINARY, LEASE).orElseThrow();
+        transactions.expireAndStart(taskId);
+        queues.createOrTap(taskId);
+
+        ProcessLocalExecutionRecovery recovery = new ProcessLocalExecutionRecovery(store, processor);
+        try {
+            ExecutionClaim candidate = store.expiredExecutionClaims(32).stream()
+                    .filter(expired -> expired.taskId().equals(taskId)).findFirst().orElseThrow();
+            assertNull(store.recoveryPublicationTarget(candidate),
+                    "no local publication target survived for this claim; the scanner must use its processor");
+            recovery.scanExpiredClaims();
+
+            Task terminal = store.get(taskId);
+            assertEquals(TaskState.TASK_STATE_FAILED, terminal.status().state(),
+                    "recovery appends FAILED for an active task");
+            assertEquals(active.generation() + 1, terminal.generation(),
+                    "recovery appends one status without rewriting preserved history");
+            assertNull(store.currentExecutionClaim(taskId),
+                    "the scanner releases only its exact recovery claim");
+
+            // A missing task receives no synthetic update.
+            String absentId = JpaAtomicTaskMutationTest.id();
+            owners.acquire(absentId, "ghost-owner", ExecutionClaim.Mode.ORDINARY, LEASE).orElseThrow();
+            transactions.expireUnstarted(absentId);
+            recovery.scanExpiredClaims();
+            assertNull(store.get(absentId));
+            assertNull(store.currentExecutionClaim(absentId));
+
+            // An already-terminal task receives no synthetic update either.
+            String doneId = JpaAtomicTaskMutationTest.id();
+            Task completed = JpaAtomicTaskMutationTest.task(doneId, 2, TaskState.TASK_STATE_COMPLETED);
+            store.save(completed, false);
+            store.readSnapshot(doneId);
+            owners.acquire(doneId, "done-owner", ExecutionClaim.Mode.ORDINARY, LEASE).orElseThrow();
+            transactions.expireUnstarted(doneId);
+            recovery.scanExpiredClaims();
+            assertEquals(completed, store.get(doneId));
+            assertNull(store.currentExecutionClaim(doneId));
+
+            // A corrupted task stays occupied with the failure retained for a bounded retry.
+            String corruptId = JpaAtomicTaskMutationTest.id();
+            store.save(JpaAtomicTaskMutationTest.task(corruptId, 3, TaskState.TASK_STATE_WORKING), false);
+            store.readSnapshot(corruptId);
+            owners.acquire(corruptId, "corrupt-owner", ExecutionClaim.Mode.ORDINARY, LEASE).orElseThrow();
+            transactions.expireAndStart(corruptId);
+            corruptTaskRow(corruptId);
+            recovery.scanExpiredClaims();
+            ExecutionClaim retained = store.currentExecutionClaim(corruptId);
+            assertNotNull(retained, "an unreadable task stays occupied for a bounded retry");
+            assertEquals(ExecutionClaim.Mode.RECOVERY, retained.mode());
+        } finally {
+            recovery.close();
+        }
+    }
+
+    private void cleanExecutionOwnerTable() throws SQLException {
+        try (Connection connection = dataSource.getConnection(); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DELETE FROM a2a_task_execution_owners");
+        }
+    }
+
+    private void corruptTaskRow(String taskId) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        "UPDATE a2a_tasks SET task_data = '{not json' WHERE task_id = ?")) {
+            statement.setString(1, taskId);
+            assertEquals(1, statement.executeUpdate());
+        }
     }
 
     @Test
