@@ -168,6 +168,15 @@ this process's registered publication target only, falling back to the scanner's
 With the write guards enabled, `expiredExecutionClaims` and the fence/recovery operations are available for
 recovery of claims left by previous processes, while durable live admission stays disabled.
 
+With the write guards enabled, the store also reports `expiredOwnerRecoveryEnabled`: a `DefaultRequestHandler`
+booted over this store runs the process-local expired-owner scanner for already-recorded eligible expired
+owners even while JPA live admission stays disabled. The scanner's own recovery boot is bounded by the same
+startup validation as the write-guard cohort (owner schema installed, matching fully migrated writer epoch);
+expiry and fencing are always evaluated against PostgreSQL `clock_timestamp()` under the anchor lock, so the
+cohort requires no synchronized-clock health signal and never fabricates one from system time. The scanner
+fences scan candidates only through the expired-only `fenceExpiredExecutionClaim` recheck; exact revocation
+(`fenceExecutionClaim`) remains reserved for locally known failed owners and unknown-outcome settlement.
+
 ### Shared-transaction combined input
 
 Combined live input that carries an inline push notification configuration is supported only through the verified

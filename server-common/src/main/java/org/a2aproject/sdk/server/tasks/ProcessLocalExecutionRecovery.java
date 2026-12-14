@@ -37,29 +37,32 @@ public final class ProcessLocalExecutionRecovery implements AutoCloseable {
 
     /** Stable recovery dispatch for the existing unknown-outcome trigger. */
     public static void recover(ExecutionClaimAuthority authority, ExecutionClaim obsoleteClaim) {
-        recoverClaim(authority, null, obsoleteClaim);
+        recoverExactClaim(authority, null, obsoleteClaim);
     }
 
     /** Hands an uncertain claimed write to the exact recovery claim installed by the store fence. */
     public static void recoverAfterUnknownOutcome(ExecutionClaimAuthority authority, ExecutionClaim claim) {
         ExecutionClaim settled = authority.settleUnknownExecutionClaim(claim);
         if (settled != null) {
-            recoverClaim(authority, null, settled);
+            recoverExactClaim(authority, null, settled);
         }
     }
 
     public void recover(ExecutionClaim obsoleteClaim) {
-        recoverClaim(authority, processor, obsoleteClaim);
+        recoverExactClaim(authority, processor, obsoleteClaim);
     }
 
     private static void recoverClaim(ExecutionClaimAuthority authority,
-            @Nullable MainEventBusProcessor fallbackProcessor, ExecutionClaim obsoleteClaim) {
+            @Nullable MainEventBusProcessor fallbackProcessor, ExecutionClaim obsoleteClaim, boolean expiredOnly) {
         try {
             ExecutionClaim recovery = obsoleteClaim.mode() == ExecutionClaim.Mode.RECOVERY
                     && authority.validateExecutionClaim(obsoleteClaim)
                             ? obsoleteClaim
-                            : authority.fenceExecutionClaim(obsoleteClaim, "recovery-" + UUID.randomUUID(),
-                                    RECOVERY_LEASE).orElse(null);
+                            : expiredOnly
+                                    ? authority.fenceExpiredExecutionClaim(obsoleteClaim,
+                                            "recovery-" + UUID.randomUUID(), RECOVERY_LEASE).orElse(null)
+                                    : authority.fenceExecutionClaim(obsoleteClaim, "recovery-" + UUID.randomUUID(),
+                                            RECOVERY_LEASE).orElse(null);
             if (recovery != null && authority.beginExecutionRecovery(recovery)) {
                 recoverUnderClaim(authority, fallbackProcessor, recovery);
             }
@@ -69,10 +72,22 @@ public final class ProcessLocalExecutionRecovery implements AutoCloseable {
         }
     }
 
+    /** Exact revocation of a locally known failed owner; used by the unknown-outcome and failure triggers. */
+    private static void recoverExactClaim(ExecutionClaimAuthority authority,
+            @Nullable MainEventBusProcessor fallbackProcessor, ExecutionClaim obsoleteClaim) {
+        recoverClaim(authority, fallbackProcessor, obsoleteClaim, false);
+    }
+
+    /** Expired-only fencing of a scan candidate: a renewed or replaced owner is never revoked by a stale scan. */
+    private static void recoverExpiredClaim(ExecutionClaimAuthority authority,
+            @Nullable MainEventBusProcessor fallbackProcessor, ExecutionClaim candidate) {
+        recoverClaim(authority, fallbackProcessor, candidate, true);
+    }
+
     public void scanExpiredClaims() {
         try {
             for (ExecutionClaim expired : authority.expiredExecutionClaims(CLAIM_SCAN_LIMIT)) {
-                recoverClaim(authority, processor, expired);
+                recoverExpiredClaim(authority, processor, expired);
             }
         } catch (RuntimeException unavailable) {
             // A transient authority read failure must not suppress subsequent scan executions.

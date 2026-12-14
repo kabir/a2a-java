@@ -35,6 +35,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import io.agroal.api.AgroalDataSource;
 import io.quarkus.agroal.DataSource;
@@ -452,6 +453,110 @@ public class Phase5JpaLiveOwnerPostgresTest {
         }
     }
 
+    @Test
+    void handlerBootsTheExpiredOwnerScannerWhileLiveAdmissionStaysDisabled() throws Exception {
+        migration.activate(2);
+        cleanExecutionOwnerTable();
+        assertFalse(store.liveCohortEnabled(), "durable live admission stays disabled");
+        assertTrue(store.expiredOwnerRecoveryEnabled(),
+                "the guarded cohort recovers already-recorded eligible expired owners");
+        DefaultRequestHandler handler = handlerBuilder(mock(LiveAgentExecutor.class)).build();
+        try {
+            assertTrue(handler.isExecutionRecoveryActive(),
+                    "the handler boots the expired-owner scanner while live admission stays disabled");
+
+            String taskId = JpaAtomicTaskMutationTest.id();
+            Task active = JpaAtomicTaskMutationTest.task(taskId, 4, TaskState.TASK_STATE_WORKING);
+            store.save(active, false);
+            store.readSnapshot(taskId);
+            queues.createOrTap(taskId);
+            ExecutionClaim previousOwner = owners.acquire(taskId, "dying-process-owner",
+                    ExecutionClaim.Mode.ORDINARY, LEASE).orElseThrow();
+            transactions.expireAndStart(taskId);
+
+            assertTrue(awaitBounded(() -> store.get(taskId) != null
+                    && TaskState.TASK_STATE_FAILED == store.get(taskId).status().state()
+                    && store.currentExecutionClaim(taskId) == null),
+                    "the booted scanner terminalizes an already-recorded eligible expired owner with no request");
+            Task terminal = store.get(taskId);
+            assertEquals(active.generation() + 1, terminal.generation(),
+                    "recovery appends one FAILED status without rewriting committed history");
+            assertEquals(active.contextId(), terminal.contextId(), "committed task identity is preserved");
+            assertNull(store.currentExecutionClaim(taskId), "the scanner releases only its exact recovery claim");
+
+            // No repeated consumption: further periodic scans leave the terminal task and released claim untouched.
+            TaskSnapshot stable = store.readSnapshot(taskId);
+            Thread.sleep(2_500);
+            assertEquals(stable, store.readSnapshot(taskId),
+                    "repeated scans append nothing to the recovered terminal task");
+            assertNull(store.currentExecutionClaim(taskId));
+            assertTrue(store.expiredExecutionClaims(32).stream().noneMatch(c -> c.taskId().equals(taskId)),
+                    "the released claim is not returned to any later scan");
+
+            // Stale output/refusal: the expired owner token cannot submit any mutation after recovery.
+            AtomicInteger plans = new AtomicInteger();
+            assertThrows(TaskMutationNotCommittedException.class, () -> store.mutateWithExecutionClaim(taskId,
+                    previousOwner, current -> {
+                        plans.incrementAndGet();
+                        return JpaAtomicTaskMutationTest.plan(taskId, 5);
+                    }, (slot, mutation) -> {
+                    }));
+            assertEquals(0, plans.get(), "a stale expired owner token is refused before planning");
+            assertEquals(stable, store.readSnapshot(taskId));
+
+            // The scanner cohort never enables durable LIVE admission.
+            assertTrue(store.acquireExecutionClaim(JpaAtomicTaskMutationTest.id(), "live-owner",
+                    ExecutionClaim.Mode.LIVE, LEASE).isEmpty(),
+                    "durable LIVE admission stays refused while the scanner is active");
+        } finally {
+            handler.closePublicationReconciler();
+        }
+        assertFalse(handler.isExecutionRecoveryActive(), "the scanner stops with the handler lifecycle");
+    }
+
+    @Test
+    void expiredOnlyScanFencingRefusesRenewedAndUnexpiredOwners() throws Exception {
+        migration.activate(2);
+        cleanExecutionOwnerTable();
+        assertFalse(store.liveCohortEnabled());
+        assertTrue(store.expiredOwnerRecoveryEnabled());
+        String taskId = JpaAtomicTaskMutationTest.id();
+        ExecutionClaim original = owners.acquire(taskId, "scan-owner", ExecutionClaim.Mode.ORDINARY, LEASE)
+                .orElseThrow();
+
+        assertTrue(store.fenceExpiredExecutionClaim(original, "recovery", LEASE).isEmpty(),
+                "expired-only scan fencing never revokes the current unexpired owner");
+        assertEquals(original, owners.current(taskId).orElseThrow());
+
+        ExecutionClaim renewed = owners.renew(original, LEASE).orElseThrow();
+        assertTrue(store.fenceExpiredExecutionClaim(original, "recovery", LEASE).isEmpty(),
+                "a stale pre-renewal scan token cannot fence the renewed owner");
+        assertEquals(renewed, owners.current(taskId).orElseThrow());
+
+        transactions.expireUnstarted(taskId);
+        ExecutionClaim expiredRenewed = owners.current(taskId).orElseThrow();
+        ExecutionClaim recovery = store.fenceExpiredExecutionClaim(expiredRenewed, "recovery", LEASE).orElseThrow();
+        assertEquals(ExecutionClaim.Mode.RECOVERY, recovery.mode());
+        assertEquals(renewed.epoch() + 1, recovery.epoch());
+
+        assertTrue(store.fenceExpiredExecutionClaim(expiredRenewed, "recovery-again", LEASE).isEmpty(),
+                "a repeated fence of the consumed candidate is refused: no repeated consumption");
+        assertEquals(recovery, owners.current(taskId).orElseThrow());
+        assertTrue(store.compareAndReleaseExecutionClaim(recovery));
+        assertTrue(owners.current(taskId).isEmpty());
+    }
+
+    private static boolean awaitBounded(BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) {
+                return true;
+            }
+            Thread.sleep(50);
+        }
+        return condition.getAsBoolean();
+    }
+
     private void cleanExecutionOwnerTable() throws SQLException {
         try (Connection connection = dataSource.getConnection(); Statement statement = connection.createStatement()) {
             statement.executeUpdate("DELETE FROM a2a_task_execution_owners");
@@ -544,23 +649,29 @@ public class Phase5JpaLiveOwnerPostgresTest {
             executorLookups.incrementAndGet();
             return executor;
         }).build();
-        SendInputParams input = SendInputParams.builder().message(Message.builder()
-                .messageId("guarded-jpa-opener").role(Message.Role.ROLE_USER)
-                .parts(new TextPart("open")).build()).build();
+        try {
+            SendInputParams input = SendInputParams.builder().message(Message.builder()
+                    .messageId("guarded-jpa-opener").role(Message.Role.ROLE_USER)
+                    .parts(new TextPart("open")).build()).build();
 
-        long before = ownerAnchorCount();
-        try (LiveRequestExchange exchange = handler.onOpenLiveExchange(
-                new ServerCallContext(null, Map.of(), Set.of(), "1.1"))) {
-            assertThrows(UnsupportedOperationError.class, () -> exchange.open(LiveOpenParams.input(input)));
-            assertFalse(exchange.isBound());
+            long before = ownerAnchorCount();
+            try (LiveRequestExchange exchange = handler.onOpenLiveExchange(
+                    new ServerCallContext(null, Map.of(), Set.of(), "1.1"))) {
+                assertThrows(UnsupportedOperationError.class, () -> exchange.open(LiveOpenParams.input(input)));
+                assertFalse(exchange.isBound());
+            }
+            assertEquals(1, executorLookups.get(), "the opener reached live executor selection");
+            assertEquals(before, ownerAnchorCount(), "even an acquired and released claim would leave an anchor");
+            verifyNoInteractions(executor);
+            assertFalse(store.liveCohortEnabled());
+            String direct = JpaAtomicTaskMutationTest.id();
+            assertTrue(store.acquireExecutionClaim(direct, "live-owner", ExecutionClaim.Mode.LIVE, LEASE)
+                    .isEmpty());
+            assertOwnerRowNotVisible(direct, "the store admission API must also leave no durable anchor");
+        } finally {
+            // The booted expired-owner scanner must not leak into later tests of this shared store.
+            handler.closePublicationReconciler();
         }
-        assertEquals(1, executorLookups.get(), "the opener reached live executor selection");
-        assertEquals(before, ownerAnchorCount(), "even an acquired and released claim would leave an anchor");
-        verifyNoInteractions(executor);
-        assertFalse(store.liveCohortEnabled());
-        String direct = JpaAtomicTaskMutationTest.id();
-        assertTrue(store.acquireExecutionClaim(direct, "live-owner", ExecutionClaim.Mode.LIVE, LEASE).isEmpty());
-        assertOwnerRowNotVisible(direct, "the store admission API must also leave no durable anchor");
     }
 
     @Test
@@ -597,31 +708,36 @@ public class Phase5JpaLiveOwnerPostgresTest {
 
         LiveAgentExecutor executor = mock(LiveAgentExecutor.class);
         DefaultRequestHandler handler = handlerBuilder(executor).build();
-        ServerCallContext context = new ServerCallContext(null, Map.of(), Set.of(), "1.1");
-        context.attachEffectiveAgentCard(null, AgentCard.builder()
-                .name("test").description("Test agent").version("1.0")
-                .supportedInterfaces(List.of()).skills(List.of())
-                .defaultInputModes(List.of("text")).defaultOutputModes(List.of("text"))
-                .capabilities(AgentCapabilities.builder().userArtifacts(true).build()).build());
-        Artifact artifact = Artifact.builder().artifactId("artifact")
-                .parts(List.of(new TextPart("payload", Map.of()))).build();
-        SendInputParams input = SendInputParams.builder().artifactUpdates(List.of(TaskArtifactUpdateEvent.builder()
-                .taskId(taskId).contextId(task.contextId()).artifact(artifact).build())).build();
-        if (mode == ExecutionClaim.Mode.ORDINARY) {
-            Task updated = assertInstanceOf(Task.class, handler.onSendInput(input, context));
-            assertEquals(5, updated.generation());
-            assertEquals(artifact.artifactId(), updated.artifacts().get(0).artifactId());
-            assertEquals(updated, store.readSnapshot(taskId).task());
-            assertEquals(claim, owners.current(taskId).orElseThrow());
-        } else {
-            assertThrows(UnsupportedOperationError.class, () -> handler.onSendInput(input, context));
-            transactions.expireUnstarted(taskId);
-            assertFalse(owners.hasActiveClaim(taskId));
-            assertEquals(claim.epoch(), expiredCandidate(taskId).epoch());
-            assertThrows(UnsupportedOperationError.class, () -> handler.onSendInput(input, context));
-            assertEquals(before, store.readSnapshot(taskId));
+        try {
+            ServerCallContext context = new ServerCallContext(null, Map.of(), Set.of(), "1.1");
+            context.attachEffectiveAgentCard(null, AgentCard.builder()
+                    .name("test").description("Test agent").version("1.0")
+                    .supportedInterfaces(List.of()).skills(List.of())
+                    .defaultInputModes(List.of("text")).defaultOutputModes(List.of("text"))
+                    .capabilities(AgentCapabilities.builder().userArtifacts(true).build()).build());
+            Artifact artifact = Artifact.builder().artifactId("artifact")
+                    .parts(List.of(new TextPart("payload", Map.of()))).build();
+            SendInputParams input = SendInputParams.builder().artifactUpdates(List.of(TaskArtifactUpdateEvent.builder()
+                    .taskId(taskId).contextId(task.contextId()).artifact(artifact).build())).build();
+            if (mode == ExecutionClaim.Mode.ORDINARY) {
+                Task updated = assertInstanceOf(Task.class, handler.onSendInput(input, context));
+                assertEquals(5, updated.generation());
+                assertEquals(artifact.artifactId(), updated.artifacts().get(0).artifactId());
+                assertEquals(updated, store.readSnapshot(taskId).task());
+                assertEquals(claim, owners.current(taskId).orElseThrow());
+            } else {
+                assertThrows(UnsupportedOperationError.class, () -> handler.onSendInput(input, context));
+                transactions.expireUnstarted(taskId);
+                assertFalse(owners.hasActiveClaim(taskId));
+                assertEquals(claim.epoch(), expiredCandidate(taskId).epoch());
+                assertThrows(UnsupportedOperationError.class, () -> handler.onSendInput(input, context));
+                assertEquals(before, store.readSnapshot(taskId));
+            }
+            verifyNoInteractions(executor);
+        } finally {
+            // The booted expired-owner scanner must not leak into later tests of this shared store.
+            handler.closePublicationReconciler();
         }
-        verifyNoInteractions(executor);
     }
 
     @Test

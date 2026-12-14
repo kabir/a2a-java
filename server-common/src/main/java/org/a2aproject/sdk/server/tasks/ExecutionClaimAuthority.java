@@ -23,6 +23,17 @@ public interface ExecutionClaimAuthority {
         return liveCohortEnabled();
     }
 
+    /**
+     * Whether the process-local expired-owner scanner manages this authority's already-recorded eligible
+     * expired owners. This is deliberately independent of {@link #liveCohortEnabled()}: a store can enable
+     * recovery of already-recorded expired owners while durable live admission stays disabled. Expiry is
+     * evaluated by the authority itself against its own time source under its own anchor, so this cohort
+     * requires no separate synchronized-clock health signal and must not fabricate one from system time.
+     */
+    default boolean expiredOwnerRecoveryEnabled() {
+        return liveCohortEnabled();
+    }
+
     Optional<ExecutionClaim> acquireExecutionClaim(String taskId, String owner, ExecutionClaim.Mode mode,
             Duration leaseDuration);
 
@@ -39,6 +50,18 @@ public interface ExecutionClaimAuthority {
 
     Optional<ExecutionClaim> fenceExecutionClaim(ExecutionClaim claim, String recoveryOwner,
             Duration recoveryDuration);
+
+    /**
+     * Fences only the exact expired candidate: the deadline is rechecked under the authority's anchor, so a
+     * candidate that was renewed or replaced while the scan waited is never revoked. This is the only fence
+     * the expired-owner scanner uses; {@link #fenceExecutionClaim} remains explicit exact revocation of a
+     * locally known failed owner. The default delegates to {@link #fenceExecutionClaim} for authorities whose
+     * exact fence already rechecks the current incarnation.
+     */
+    default Optional<ExecutionClaim> fenceExpiredExecutionClaim(ExecutionClaim candidate, String recoveryOwner,
+            Duration recoveryDuration) {
+        return fenceExecutionClaim(candidate, recoveryOwner, recoveryDuration);
+    }
 
     boolean validateExecutionClaim(ExecutionClaim claim);
 

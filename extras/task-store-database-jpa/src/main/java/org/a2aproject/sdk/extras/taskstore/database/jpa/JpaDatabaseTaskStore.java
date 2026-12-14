@@ -300,6 +300,15 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider,
     }
 
     @Override
+    public boolean expiredOwnerRecoveryEnabled() {
+        // Already-recorded eligible expired owners are recovered whenever the guarded cohort is active; the
+        // startup validation (owner schema installed, matching fully migrated writer epoch) is enforced by
+        // initConfig. Expiry is evaluated against PostgreSQL clock_timestamp() under the anchor lock, so this
+        // cohort needs no synchronized-clock health signal and durable live admission stays disabled.
+        return executionOwnerGuardsEnabled;
+    }
+
+    @Override
     public boolean artifactOnlyClaimArbitrationEnabled() {
         return executionOwnerGuardsEnabled;
     }
@@ -526,8 +535,8 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider,
         if (!executionOwnerGuardsEnabled) {
             return Optional.empty();
         }
-        // Explicit exact revocation of a locally known failed owner; expired-only scan fencing stays in
-        // JpaTaskExecutionOwnerTransactions.fenceExpired so a stale scan cannot revoke a renewed owner.
+        // Explicit exact revocation of a locally known failed owner, regardless of expiry; expired-only scan
+        // fencing is kept in fenceExpiredExecutionClaim below so a stale scan cannot revoke a renewed owner.
         Optional<ExecutionClaim> recovery = executionOwners.fenceExact(claim, recoveryOwner, recoveryDuration);
         recovery.ifPresent(current -> {
             ClaimHandle handle = handleFor(claim.taskId());
@@ -536,6 +545,26 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider,
             handle.recoveryInFlight = false;
         });
         runRegisteredRevoker(claim);
+        return recovery;
+    }
+
+    @Override
+    public Optional<ExecutionClaim> fenceExpiredExecutionClaim(ExecutionClaim candidate, String recoveryOwner,
+            Duration recoveryDuration) {
+        if (!executionOwnerGuardsEnabled) {
+            return Optional.empty();
+        }
+        // Expired-only scan fencing: the deadline is rechecked against database clock_timestamp() under the
+        // anchor lock, so a candidate that was renewed or replaced while the scan waited is never revoked.
+        Optional<ExecutionClaim> recovery = executionOwners.fenceExpired(candidate, recoveryOwner,
+                recoveryDuration);
+        recovery.ifPresent(current -> {
+            ClaimHandle handle = handleFor(candidate.taskId());
+            handle.claim = current;
+            handle.workerStarted = false;
+            handle.recoveryInFlight = false;
+        });
+        runRegisteredRevoker(candidate);
         return recovery;
     }
 
@@ -569,7 +598,7 @@ public class JpaDatabaseTaskStore implements AtomicTaskStore, TaskStateProvider,
     @Override
     public List<ExecutionClaim> expiredExecutionClaims(int limit) {
         // Recovery scanning is available whenever the execution-owner cohort property is on; durable live
-        // admission stays disabled independently.
+        // admission stays disabled independently. Candidates are evaluated against database time.
         return executionOwnerGuardsEnabled ? executionOwners.expiredCandidates(limit) : List.of();
     }
 

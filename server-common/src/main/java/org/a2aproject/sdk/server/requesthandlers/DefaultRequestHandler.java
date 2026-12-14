@@ -414,11 +414,13 @@ public class DefaultRequestHandler implements RequestHandler {
 
     private static @Nullable ProcessLocalExecutionRecovery createExecutionRecovery(TaskStore taskStore,
             @Nullable ExecutionClaimAuthority authority, MainEventBusProcessor processor) {
-        if (authority == null || !authority.liveCohortEnabled() || !(taskStore instanceof AtomicTaskStore)) {
+        // Expired-owner recovery is independent of live admission: a store can manage already-recorded
+        // eligible expired owners while durable LIVE admission stays disabled.
+        if (authority == null || !authority.expiredOwnerRecoveryEnabled()
+                || !(taskStore instanceof AtomicTaskStore)) {
             return null;
         }
-        ProcessLocalExecutionRecovery recovery = new ProcessLocalExecutionRecovery(authority, processor);
-        return recovery;
+        return new ProcessLocalExecutionRecovery(authority, processor);
     }
 
     private @Nullable ExecutionClaimAuthority enabledExecutionClaimAuthority() {
@@ -437,8 +439,8 @@ public class DefaultRequestHandler implements RequestHandler {
         return executionRecovery;
     }
 
-    /** Test-visible scanner lifecycle state: the enabled-cohort scanner boots with the handler and stops on close. */
-    boolean isExecutionRecoveryActive() {
+    /** Test-visible scanner lifecycle state: the expired-owner scanner boots with the handler and stops on close. */
+    public boolean isExecutionRecoveryActive() {
         ProcessLocalExecutionRecovery recovery = executionRecovery;
         return recovery != null && !recovery.isStopped();
     }
@@ -704,8 +706,12 @@ public class DefaultRequestHandler implements RequestHandler {
         return value != null && value.isPresent() ? java.time.Duration.ofMillis(Long.parseLong(value.get())) : fallback;
     }
 
+    /**
+     * Shuts down this handler's process-local lifecycle (managed renewal, expired-owner scanner, publication
+     * reconcilers and replay log). Also the CDI {@code @PreDestroy} hook; plain-Java wiring must call it.
+     */
     @PreDestroy
-    void closePublicationReconciler() {
+    public void closePublicationReconciler() {
         liveExecutorRegistry.close();
         if (executionRecovery != null) {
             executionRecovery.close();

@@ -217,7 +217,8 @@ class Phase5LiveOwnerTest {
                 ExecutionClaim.Mode.ORDINARY, Duration.ofSeconds(30)).orElseThrow();
         clock.advance(Duration.ofMinutes(1));
         assertTrue(awaitBounded(() -> store.get(firstTaskId) != null
-                && TaskState.TASK_STATE_FAILED == store.get(firstTaskId).status().state()),
+                && TaskState.TASK_STATE_FAILED == store.get(firstTaskId).status().state()
+                && store.currentExecutionClaim(firstTaskId) == null),
                 "the booted scanner terminalizes an expired owner without any incoming request");
         assertNull(store.currentExecutionClaim(firstTaskId), "the scanner releases only its exact recovery claim");
         assertFalse(store.validateExecutionClaim(previousOwner), "the expired token stays fenced");
@@ -239,13 +240,58 @@ class Phase5LiveOwnerTest {
             assertTrue(restarted.isExecutionRecoveryActive(),
                     "a restarted handler boots its scanner with no incoming request");
             assertTrue(awaitBounded(() -> store.get(secondTaskId) != null
-                    && TaskState.TASK_STATE_FAILED == store.get(secondTaskId).status().state()),
+                    && TaskState.TASK_STATE_FAILED == store.get(secondTaskId).status().state()
+                    && store.currentExecutionClaim(secondTaskId) == null),
                     "the restarted scanner recovers another expired owner without any request");
             assertNull(store.currentExecutionClaim(secondTaskId));
         } finally {
             restarted.closePublicationReconciler();
         }
         assertFalse(restarted.isExecutionRecoveryActive());
+    }
+
+    @Test
+    void scannerBootsForExpiredOwnerRecoveryOnlyEligibilityWhileLiveAdmissionStaysDisabled() {
+        // A store that opts into expired-owner recovery without live admission still boots the scanner.
+        InMemoryTaskStore recoveryOnly = new InMemoryTaskStore(false) {
+            @Override
+            public boolean expiredOwnerRecoveryEnabled() {
+                return true;
+            }
+        };
+        MainEventBus bus = new MainEventBus();
+        InMemoryQueueManager queues = new InMemoryQueueManager(recoveryOnly, bus);
+        MainEventBusProcessor processor = new MainEventBusProcessor(bus, recoveryOnly, PushNotificationSender.NOOP,
+                queues);
+        assertFalse(recoveryOnly.liveCohortEnabled(), "live admission stays disabled");
+        assertTrue(recoveryOnly.expiredOwnerRecoveryEnabled(),
+                "the store opts into expired-owner recovery only");
+        DefaultRequestHandler handler = DefaultRequestHandler.builder().agentExecutor(liveExecutor())
+                .taskStore(recoveryOnly).queueManager(queues).mainEventBusProcessor(processor).executor(Runnable::run)
+                .eventConsumerExecutor(Runnable::run).build();
+        try {
+            assertTrue(handler.isExecutionRecoveryActive(),
+                    "expired-owner recovery alone boots the handler scanner");
+        } finally {
+            handler.closePublicationReconciler();
+        }
+        assertFalse(handler.isExecutionRecoveryActive());
+
+        // The production default stays unchanged: a fully disabled store boots no scanner.
+        InMemoryTaskStore disabled = new InMemoryTaskStore(false);
+        MainEventBus disabledBus = new MainEventBus();
+        InMemoryQueueManager disabledQueues = new InMemoryQueueManager(disabled, disabledBus);
+        DefaultRequestHandler plain = DefaultRequestHandler.builder().agentExecutor(liveExecutor())
+                .taskStore(disabled).queueManager(disabledQueues)
+                .mainEventBusProcessor(new MainEventBusProcessor(disabledBus, disabled,
+                        PushNotificationSender.NOOP, disabledQueues))
+                .executor(Runnable::run).eventConsumerExecutor(Runnable::run).build();
+        try {
+            assertFalse(plain.isExecutionRecoveryActive(),
+                    "a store without the expired-owner recovery cohort boots no scanner");
+        } finally {
+            plain.closePublicationReconciler();
+        }
     }
 
     private static boolean awaitBounded(BooleanSupplier condition) {
