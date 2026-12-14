@@ -1,17 +1,16 @@
 package org.a2aproject.sdk.server.common.quarkus.live;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,9 +31,13 @@ import org.slf4j.LoggerFactory;
  *
  * <p>The listener is a dedicated Vert.x HTTPS server with mutual TLS: a peer is admitted only when its client
  * certificate is trusted and its SHA-256 fingerprint is allowlisted to exactly one node identity, and that identity
- * must match the command's claimed sender. The intended owner must match the local node identity. A command is
- * refused before cache admission, mailbox reservation or mutation once {@code ownerUtcNow + S >= expiresAt}; the
- * check is repeated immediately before execution when the request waited for its inbound-lane permit. Duplicate
+ * must match the command's claimed sender. The intended owner must match the local node identity. A received body
+ * is refused against an explicit finite byte admission bound before parsing, cache admission, mailbox reservation
+ * or mutation. A command is also refused before cache admission, mailbox reservation or mutation once
+ * {@code ownerUtcNow + S >= expiresAt}; the check is repeated immediately before execution when the request
+ * waited for its inbound-lane permit. The completion callback retains the definitive result on the duplicate
+ * record even when the owner's bounded reply wait ends early, and inbound-lane capacity is released at the
+ * actual end of work. Duplicate
  * command IDs are suppressed through the bounded {@link LiveCommandCache}. Inbound owner work runs on a bounded
  * dedicated lane whose permits and threads are completely independent of any outbound {@link LiveCommandSender}
  * budget, so an ingress swarm cannot consume the receiving lane of the peer and vice versa.</p>
@@ -53,12 +56,18 @@ public final class LiveCommandRoute implements AutoCloseable {
     /** Default retained-command evidence budget of one node. */
     public static final int DEFAULT_CACHE_CAPACITY = 64;
 
+    /** Default finite admission bound of one received command body in bytes (1 MiB). */
+    public static final int DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
+
+    /** Default bounded wait for the owner's reply after a command was admitted and submitted. */
+    public static final Duration DEFAULT_OWNER_REPLY_WAIT = Duration.ofSeconds(60);
+
     private static final long EXECUTION_WAIT_NANOS = TimeUnit.SECONDS.toNanos(60);
 
     /** Configuration of one private command listener. */
     public record Config(String localNodeId, String host, int port, Path keystorePath, String keystorePassword,
             Path truststorePath, String truststorePassword, Map<String, String> allowlistedFingerprints,
-            int inboundLanePermits, int cacheCapacity) {
+            int inboundLanePermits, int cacheCapacity, int maxBodyBytes, Duration ownerReplyWait) {
         public Config {
             Assert.checkNotNullParam("localNodeId", localNodeId);
             Assert.checkNotNullParam("host", host);
@@ -67,6 +76,7 @@ public final class LiveCommandRoute implements AutoCloseable {
             Assert.checkNotNullParam("truststorePath", truststorePath);
             Assert.checkNotNullParam("truststorePassword", truststorePassword);
             Assert.checkNotNullParam("allowlistedFingerprints", allowlistedFingerprints);
+            Assert.checkNotNullParam("ownerReplyWait", ownerReplyWait);
             if (port < 0) {
                 throw new IllegalArgumentException("port must not be negative");
             }
@@ -75,6 +85,12 @@ public final class LiveCommandRoute implements AutoCloseable {
             }
             if (cacheCapacity <= 0) {
                 throw new IllegalArgumentException("cacheCapacity must be positive");
+            }
+            if (maxBodyBytes <= 0) {
+                throw new IllegalArgumentException("maxBodyBytes must be positive");
+            }
+            if (ownerReplyWait.isZero() || ownerReplyWait.isNegative()) {
+                throw new IllegalArgumentException("ownerReplyWait must be positive");
             }
             allowlistedFingerprints = Map.copyOf(allowlistedFingerprints);
         }
@@ -102,6 +118,11 @@ public final class LiveCommandRoute implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         });
+    }
+
+    /** The bounded inbound lane (test-visible). */
+    Semaphore inboundLane() {
+        return inboundLane;
     }
 
     /** The bounded duplicate cache retained by this route (test-visible). */
@@ -143,7 +164,10 @@ public final class LiveCommandRoute implements AutoCloseable {
                 .setTrustOptions(new PfxOptions().setPath(config.truststorePath().toString())
                         .setPassword(config.truststorePassword()));
         Router router = Router.router(vertx);
-        router.route().handler(io.vertx.ext.web.handler.BodyHandler.create(false));
+        // The finite body admission bound also applies while the body is received, so an oversized body is
+        // never buffered at all; the handler-level check repeats it for direct admission calls.
+        router.route().handler(io.vertx.ext.web.handler.BodyHandler.create(false)
+                .setBodyLimit(config.maxBodyBytes()));
         // Unordered: concurrent commands execute in parallel; the bounded inbound lane, not the Vert/x worker
         // queue, defines the concurrency limit.
         router.post("/a2a-live/command").blockingHandler(ctx -> {
@@ -214,6 +238,13 @@ public final class LiveCommandRoute implements AutoCloseable {
      */
     void handle(String body, @Nullable String peerFingerprint, Consumer<LiveClusterCommandReply> reply)
             throws InterruptedException {
+        Assert.checkNotNullParam("body", body);
+        // Finite body admission bound: refused before parsing, cache admission, mailbox reservation or mutation.
+        if (body.getBytes(StandardCharsets.UTF_8).length > config.maxBodyBytes()) {
+            reply.accept(LiveClusterCommandReply.of("", LiveClusterCommandReply.Status.INVALID,
+                    "command body exceeds the admission bound"));
+            return;
+        }
         LiveClusterCommand command = LiveClusterCommand.fromJson(body);
         if (command == null) {
             reply.accept(LiveClusterCommandReply.of("", LiveClusterCommandReply.Status.INVALID,
@@ -287,6 +318,7 @@ public final class LiveCommandRoute implements AutoCloseable {
                     "inbound command lane is saturated"));
             return;
         }
+        boolean laneReleasedByWork = false;
         try {
             // Recheck immediately before starting the fenced input mutation in case the request waited.
             if (!clocks.healthy() || LiveCommandCache.expiredForAdmission(clocks, command.expiresAtEpochMs())) {
@@ -295,32 +327,57 @@ public final class LiveCommandRoute implements AutoCloseable {
                         LiveClusterCommandReply.Status.EXPIRED, "command expired before mutation"));
                 return;
             }
-            Future<LiveClusterCommandReply> execution = laneExecutor.submit(() -> {
-                try {
-                    return Objects.requireNonNull(handler.handle(command), "handler returned null");
-                } catch (Exception failure) {
-                    LOGGER.error("Live command {} failed on owner {}", command.commandId(), config.localNodeId(),
-                            failure);
-                    // An unexpected failure is bounded uncertainty, never proof of noncommit.
-                    return LiveClusterCommandReply.of(command.commandId(), LiveClusterCommandReply.Status.UNKNOWN,
-                            "owner-side failure: " + failure.getClass().getSimpleName());
-                }
-            });
-            LiveClusterCommandReply result;
+            java.util.concurrent.CompletableFuture<LiveClusterCommandReply> execution =
+                    new java.util.concurrent.CompletableFuture<>();
             try {
-                result = execution.get(EXECUTION_WAIT_NANOS, TimeUnit.NANOSECONDS);
-            } catch (java.util.concurrent.ExecutionException rejected) {
-                result = LiveClusterCommandReply.of(command.commandId(),
-                        LiveClusterCommandReply.Status.UNKNOWN, "owner execution failed to start");
-            } catch (java.util.concurrent.TimeoutException timedOut) {
-                // The command stays in flight: its outcome is unknown and a duplicate still observes nothing new.
+                laneExecutor.submit(() -> {
+                    try {
+                        LiveClusterCommandReply result;
+                        try {
+                            result = Objects.requireNonNull(handler.handle(command), "handler returned null");
+                        } catch (Exception failure) {
+                            LOGGER.error("Live command {} failed on owner {}", command.commandId(),
+                                    config.localNodeId(), failure);
+                            // An unexpected failure is bounded uncertainty, never proof of noncommit.
+                            result = LiveClusterCommandReply.of(command.commandId(),
+                                    LiveClusterCommandReply.Status.UNKNOWN,
+                                    "owner-side failure: " + failure.getClass().getSimpleName());
+                        }
+                        // The completion callback retains the definitive result on the record even when the
+                        // owner's bounded reply wait already ended early, so a later duplicate observes it.
+                        record.result().complete(result);
+                        execution.complete(result);
+                    } finally {
+                        // Capacity is released at the actual end of work, not when the owner reply wait ends.
+                        inboundLane.release();
+                    }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                cache.discard(command.senderNodeId(), command.commandId(), record);
                 reply.accept(LiveClusterCommandReply.of(command.commandId(),
-                        LiveClusterCommandReply.Status.UNKNOWN, "owner execution exceeded the bounded wait"));
+                        LiveClusterCommandReply.Status.UNKNOWN, "owner execution failed to start"));
                 return;
             }
-            record.result().complete(result);
-            reply.accept(result);        } finally {
-            inboundLane.release();
+            laneReleasedByWork = true;
+            try {
+                // The owner's reply wait is a bounded observer of the execution, not its owner.
+                reply.accept(execution.get(config.ownerReplyWait().toNanos(), TimeUnit.NANOSECONDS));
+            } catch (java.util.concurrent.ExecutionException rejected) {
+                // Unreachable by construction (the worker never fails the future); bounded uncertainty if it ever
+                // happens, and the completion callback still owns the record and the lane release.
+                reply.accept(LiveClusterCommandReply.of(command.commandId(),
+                        LiveClusterCommandReply.Status.UNKNOWN, "owner execution failed to start"));
+            } catch (java.util.concurrent.TimeoutException timedOut) {
+                // The command stays in flight on the record: its outcome is unknown to this requester, a
+                // duplicate still observes nothing new here, and the completion callback retains the
+                // definitive result once the actual work ends.
+                reply.accept(LiveClusterCommandReply.of(command.commandId(),
+                        LiveClusterCommandReply.Status.UNKNOWN, "owner execution exceeded the bounded wait"));
+            }
+        } finally {
+            if (!laneReleasedByWork) {
+                inboundLane.release();
+            }
         }
     }
 

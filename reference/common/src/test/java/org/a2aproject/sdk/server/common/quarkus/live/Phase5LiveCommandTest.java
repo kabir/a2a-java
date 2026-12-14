@@ -2,8 +2,10 @@ package org.a2aproject.sdk.server.common.quarkus.live;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -12,6 +14,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
@@ -139,9 +142,15 @@ class Phase5LiveCommandTest {
     }
 
     static LiveCommandRoute startRoute(int port, int lane, int cacheCapacity) throws IOException {
+        return startRoute(port, lane, cacheCapacity, LiveCommandRoute.DEFAULT_MAX_BODY_BYTES,
+                LiveCommandRoute.DEFAULT_OWNER_REPLY_WAIT);
+    }
+
+    static LiveCommandRoute startRoute(int port, int lane, int cacheCapacity, int maxBodyBytes,
+            Duration ownerReplyWait) throws IOException {
         return LiveCommandRoute.start(vertx, new LiveCommandRoute.Config("nodeA", "localhost", port, nodeAKeystore,
                 PASSWORD, sharedTruststore, PASSWORD, Map.of(fingerprintA, "nodeA", fingerprintB, "nodeB"), lane,
-                cacheCapacity), clocks, command -> {
+                cacheCapacity, maxBodyBytes, ownerReplyWait), clocks, command -> {
             executed.add(command.commandId());
             if (handlerGate != null) {
                 handlerGate.await();
@@ -450,6 +459,130 @@ class Phase5LiveCommandTest {
         }
     }
 
+    // ---- unambiguous canonical encoding ----
+
+    @Test
+    void digestEncodingIsInjectiveAcrossFieldBoundaries() {
+        long expiresAt = clocks.utcNow().plusSeconds(60).toEpochMilli();
+        // Under the former \u0001 delimiter framing these two payloads shared one canonical string.
+        LiveClusterCommand first = LiveClusterCommand.mint("cmd-frame", "nodeB", "nodeA", 1, "tenant-1", "1.1",
+                "task\u0001ctx", "", "authorized-subject", "{\"text\":\"a\"}", expiresAt);
+        LiveClusterCommand second = LiveClusterCommand.mint("cmd-frame", "nodeB", "nodeA", 1, "tenant-1", "1.1",
+                "task", "ctx\u0001", "authorized-subject", "{\"text\":\"a\"}", expiresAt);
+        assertNotEquals(first.digest(), second.digest());
+        assertTrue(first.digestMatches());
+        assertTrue(second.digestMatches());
+    }
+
+    @Test
+    void cacheKeySeparatesSenderCommandPairsContainingTheFramingCharacters() {
+        LiveCommandCache cache = new LiveCommandCache(4);
+        long expiresAt = clocks.utcNow().plusSeconds(60).toEpochMilli();
+        String digestOne = LiveClusterCommand.sha256Hex("one");
+        String digestTwo = LiveClusterCommand.sha256Hex("two");
+        assertEquals(LiveCommandCache.Decision.ADMIT_NEW,
+                cache.admit("node\u0000B", "cmd-key", digestOne, expiresAt).decision());
+        // Under the former \u0000 join these two pairs shared one cache key.
+        assertEquals(LiveCommandCache.Decision.ADMIT_NEW,
+                cache.admit("node", "B\u0000cmd-key", digestTwo, expiresAt).decision());
+        // The exact original pair is still recognized against its own record.
+        assertEquals(LiveCommandCache.Decision.DUPLICATE_IN_FLIGHT,
+                cache.admit("node\u0000B", "cmd-key", digestOne, expiresAt).decision());
+        assertEquals(2, cache.retainedCount());
+    }
+
+    // ---- finite body admission bound ----
+
+    @Test
+    void oversizedBodyIsRefusedBeforeAdmissionReservationOrMutation() throws Exception {
+        assertEquals(1024 * 1024, LiveCommandRoute.DEFAULT_MAX_BODY_BYTES);
+        assertThrows(IllegalArgumentException.class, () -> new LiveCommandRoute.Config("nodeA", "localhost", 0,
+                nodeAKeystore, PASSWORD, sharedTruststore, PASSWORD, Map.of(fingerprintA, "nodeA"), 1, 4, 0,
+                LiveCommandRoute.DEFAULT_OWNER_REPLY_WAIT));
+        assertThrows(IllegalArgumentException.class, () -> new LiveCommandRoute.Config("nodeA", "localhost", 0,
+                nodeAKeystore, PASSWORD, sharedTruststore, PASSWORD, Map.of(fingerprintA, "nodeA"), 1, 4,
+                LiveCommandRoute.DEFAULT_MAX_BODY_BYTES, Duration.ZERO));
+        try (LiveCommandRoute bounded = startRoute(0, 4, 4, 600, LiveCommandRoute.DEFAULT_OWNER_REPLY_WAIT);
+                LiveCommandSender boundedSender = sender(4, "nodeB", nodeBKeystore, bounded)) {
+            // Multibyte body: fewer than 600 chars but more than 600 UTF-8 bytes, proving the bound counts bytes.
+            LiveClusterCommand big = command("cmd-body-big", 1,
+                    "{\"text\":\"" + "\u20ac".repeat(200) + "\"}", clocks.utcNow().plusSeconds(60).toEpochMilli());
+            String body = big.toJson();
+            assertTrue(body.length() < 600, "precondition: " + body.length() + " chars");
+            assertTrue(body.getBytes(StandardCharsets.UTF_8).length > 600, "precondition: byte length");
+            LiveClusterCommandReply refused = directHandle(bounded, big, fingerprintB);
+            assertEquals(LiveClusterCommandReply.Status.INVALID, refused.status());
+            assertTrue(refused.detail().contains("exceeds"));
+            assertNull(bounded.cache().record("nodeB", "cmd-body-big"), "oversized body never reached admission");
+            assertEquals(0, executionsOf("cmd-body-big"));
+
+            // A valid body inside the bound is still admitted and committed.
+            LiveClusterCommandReply small = directHandle(bounded, command("cmd-body-small", 1, "{\"text\":\"s\"}",
+                    clocks.utcNow().plusSeconds(60).toEpochMilli()), fingerprintB);
+            assertEquals(LiveClusterCommandReply.Status.COMMITTED, small.status());
+
+            // Over HTTP the transport-level bound refuses to buffer the oversized body: the exchange stays
+            // bounded uncertainty for the sender and nothing is admitted or executed on the owner.
+            LiveCommandSender.Outcome oversized = boundedSender.send("cmd-body-http",
+                    new LiveCommandSender.Dispatch("nodeA", 1, "tenant-1", "1.1", "task-1", "ctx-1",
+                            "authorized-subject", "{\"text\":\"" + "x".repeat(2000) + "\"}"),
+                    Duration.ofSeconds(30), Duration.ofSeconds(10));
+            assertTrue(oversized.dispatched());
+            assertEquals(LiveClusterCommandReply.Status.UNKNOWN, oversized.reply().status());
+            assertEquals(0, executionsOf("cmd-body-http"));
+            assertNull(bounded.cache().record("nodeB", "cmd-body-http"));
+        }
+    }
+
+    // ---- completion retains the definitive result after an early reply-wait end ----
+
+    @Test
+    void earlyEndedReplyWaitRetainsDefinitiveResultAndReleasesLaneAtTheActualEndOfWork() throws Exception {
+        try (LiveCommandRoute shortWait = startRoute(0, 2, 4, LiveCommandRoute.DEFAULT_MAX_BODY_BYTES,
+                Duration.ofMillis(300))) {
+            handlerGate = new CountDownLatch(1);
+            ExecutorService pool = Executors.newFixedThreadPool(1);
+            try {
+                LiveClusterCommand command = command("cmd-early-wait", 6, "{\"text\":\"w\"}",
+                        clocks.utcNow().plusSeconds(60).toEpochMilli());
+                CompletableFuture<LiveClusterCommandReply> early = CompletableFuture.supplyAsync(() -> {
+                    CompletableFuture<LiveClusterCommandReply> slot = new CompletableFuture<>();
+                    try {
+                        shortWait.handle(command.toJson(), fingerprintB, slot::complete);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return slot.join();
+                }, pool);
+                // The owner's bounded reply wait ends before the gated handler finishes.
+                LiveClusterCommandReply earlyReply = early.get(20, TimeUnit.SECONDS);
+                assertEquals(LiveClusterCommandReply.Status.UNKNOWN, earlyReply.status());
+                awaitExecutionStarted("cmd-early-wait");
+                // The still-running work holds the inbound-lane capacity and the record has no definitive result.
+                assertEquals(1, shortWait.inboundLane().availablePermits());
+                LiveCommandCache.Record inFlight = shortWait.cache().record("nodeB", "cmd-early-wait");
+                assertNotNull(inFlight);
+                assertFalse(inFlight.completed());
+                handlerGate.countDown();
+                // The completion callback retains the definitive result on the record.
+                assertEquals(LiveClusterCommandReply.Status.COMMITTED,
+                        inFlight.result().get(20, TimeUnit.SECONDS).status());
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                while (shortWait.inboundLane().availablePermits() < 2 && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                // Capacity is released at the actual end of work, not when the reply wait ended.
+                assertEquals(2, shortWait.inboundLane().availablePermits());
+                // A later duplicate observes the retained definitive result without a new execution.
+                assertEquals(LiveClusterCommandReply.Status.COMMITTED,
+                        directHandle(shortWait, command, fingerprintB).status());
+                assertEquals(1, executionsOf("cmd-early-wait"));
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+    }
+
     // ---- helpers ----
 
     static LiveClusterCommand command(String commandId, long epoch, String inputJson, long expiresAtEpochMs) {
@@ -495,8 +628,13 @@ class Phase5LiveCommandTest {
 
     static LiveClusterCommandReply directHandle(LiveClusterCommand command, String fingerprint)
             throws Exception {
+        return directHandle(route, command, fingerprint);
+    }
+
+    static LiveClusterCommandReply directHandle(LiveCommandRoute target, LiveClusterCommand command,
+            String fingerprint) throws Exception {
         CompletableFuture<LiveClusterCommandReply> reply = new CompletableFuture<>();
-        route.handle(command.toJson(), fingerprint, reply::complete);
+        target.handle(command.toJson(), fingerprint, reply::complete);
         return reply.get(20, TimeUnit.SECONDS);
     }
 

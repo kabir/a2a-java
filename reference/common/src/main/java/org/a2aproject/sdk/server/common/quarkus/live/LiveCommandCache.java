@@ -1,5 +1,6 @@
 package org.a2aproject.sdk.server.common.quarkus.live;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -177,6 +178,11 @@ final class LiveCommandCache {
     }
 
     private static String key(String senderNodeId, String commandId) {
-        return Objects.requireNonNull(senderNodeId) + "\u0000" + Objects.requireNonNull(commandId);
+        // Length-prefixed framing: the (sender, command ID) pair maps injectively to one cache key, so no value
+        // containing the framing characters of another pair can collide with it.
+        String sender = Objects.requireNonNull(senderNodeId);
+        String id = Objects.requireNonNull(commandId);
+        return sender.getBytes(StandardCharsets.UTF_8).length + ":" + sender
+                + id.getBytes(StandardCharsets.UTF_8).length + ":" + id;
     }
 }

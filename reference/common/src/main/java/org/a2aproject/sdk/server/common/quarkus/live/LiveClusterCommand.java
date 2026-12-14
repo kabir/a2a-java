@@ -60,8 +60,29 @@ public record LiveClusterCommand(String commandId, String senderNodeId, String i
     private static String canonical(String commandId, String senderNodeId, String intendedOwnerNodeId,
             long ownerEpoch, String tenant, String version, String taskId, String contextId, String subject,
             String inputJson, long expiresAtEpochMs) {
-        return String.join("\u0001", commandId, senderNodeId, intendedOwnerNodeId, Long.toString(ownerEpoch), tenant,
-                version, taskId, contextId, subject, inputJson, Long.toString(expiresAtEpochMs));
+        // Unambiguous length-prefixed canonical encoding: every field is framed by its UTF-8 byte length, so no
+        // field value can impersonate a field boundary and distinct field tuples never share a canonical form.
+        StringBuilder canonical = new StringBuilder(
+                commandId.length() + senderNodeId.length() + intendedOwnerNodeId.length() + taskId.length()
+                        + subject.length() + inputJson.length() + 96);
+        appendField(canonical, commandId);
+        appendField(canonical, senderNodeId);
+        appendField(canonical, intendedOwnerNodeId);
+        appendField(canonical, ownerEpoch);
+        appendField(canonical, tenant);
+        appendField(canonical, version);
+        appendField(canonical, taskId);
+        appendField(canonical, contextId);
+        appendField(canonical, subject);
+        appendField(canonical, inputJson);
+        appendField(canonical, expiresAtEpochMs);
+        return canonical.toString();
+    }
+
+    /** Appends one field as {@code utf8ByteLength ':' value}, the injective netstring-style framing. */
+    private static void appendField(StringBuilder canonical, Object field) {
+        String value = field.toString();
+        canonical.append(value.getBytes(StandardCharsets.UTF_8).length).append(':').append(value);
     }
 
     static String sha256Hex(byte[] value) {
