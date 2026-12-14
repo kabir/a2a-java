@@ -90,16 +90,22 @@ final class LiveExecutorRegistry implements AutoCloseable {
     }
 
     static Authority authorityFor(ExecutionClaimAuthority authority, MainEventBusProcessor processor) {
-        return new StoreAuthority(authority, processor, UNMANAGED_LEASE_DURATION);
+        return new StoreAuthority(authority, processor, UNMANAGED_LEASE_DURATION, null);
     }
 
     static Authority authorityFor(ExecutionClaimAuthority authority, MainEventBusProcessor processor,
             java.time.Duration leaseDuration) {
-        return new StoreAuthority(authority, processor, leaseDuration);
+        return new StoreAuthority(authority, processor, leaseDuration, null);
+    }
+
+    /** Claims mint their owner identity through the given supplier when a command adapter is configured. */
+    static Authority authorityFor(ExecutionClaimAuthority authority, MainEventBusProcessor processor,
+            java.time.Duration leaseDuration, java.util.function.@Nullable Supplier<String> claimOwnerMinter) {
+        return new StoreAuthority(authority, processor, leaseDuration, claimOwnerMinter);
     }
 
     static Authority authorityFor(ExecutionClaimAuthority authority) {
-        return new StoreAuthority(authority, null, UNMANAGED_LEASE_DURATION);
+        return new StoreAuthority(authority, null, UNMANAGED_LEASE_DURATION, null);
     }
 
     LiveExecutorRegistry(Authority authority) {
@@ -681,18 +687,22 @@ final class LiveExecutorRegistry implements AutoCloseable {
         private final ExecutionClaimAuthority authority;
         private final @Nullable MainEventBusProcessor processor;
         private final java.time.Duration leaseDuration;
+        private final java.util.function.Supplier<String> claimOwnerMinter;
         private final Map<Object, ExecutionClaim> claims = new java.util.IdentityHashMap<>();
 
         private StoreAuthority(ExecutionClaimAuthority authority, @Nullable MainEventBusProcessor processor,
-                java.time.Duration leaseDuration) {
+                java.time.Duration leaseDuration,
+                java.util.function.@Nullable Supplier<String> claimOwnerMinter) {
             this.authority = Objects.requireNonNull(authority);
             this.processor = processor;
             this.leaseDuration = Objects.requireNonNull(leaseDuration);
+            this.claimOwnerMinter = claimOwnerMinter != null ? claimOwnerMinter
+                    : () -> java.util.UUID.randomUUID().toString();
         }
 
         @Override
         public boolean reserve(String taskId, Object leaseIdentity) {
-            ExecutionClaim claim = authority.acquireExecutionClaim(taskId, java.util.UUID.randomUUID().toString(),
+            ExecutionClaim claim = authority.acquireExecutionClaim(taskId, claimOwnerMinter.get(),
                     ExecutionClaim.Mode.LIVE, leaseDuration, processor, leaseIdentity, null).orElse(null);
             if (claim == null) {
                 return false;
@@ -705,7 +715,7 @@ final class LiveExecutorRegistry implements AutoCloseable {
 
         @Override
         public boolean reserve(String taskId, Object leaseIdentity, Supplier<Runnable> revoker) {
-            ExecutionClaim claim = authority.acquireExecutionClaim(taskId, java.util.UUID.randomUUID().toString(),
+            ExecutionClaim claim = authority.acquireExecutionClaim(taskId, claimOwnerMinter.get(),
                     ExecutionClaim.Mode.LIVE, leaseDuration, processor, leaseIdentity, revoker).orElse(null);
             if (claim == null) {
                 return false;

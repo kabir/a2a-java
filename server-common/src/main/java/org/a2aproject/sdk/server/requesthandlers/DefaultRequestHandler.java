@@ -42,6 +42,12 @@ import org.a2aproject.sdk.server.agentexecution.RequestContext;
 import org.a2aproject.sdk.server.agentexecution.SimpleRequestContextBuilder;
 import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
 import org.a2aproject.sdk.server.auth.TaskOperation;
+import org.a2aproject.sdk.server.command.LiveCommand;
+import org.a2aproject.sdk.server.command.LiveCommandAdapter;
+import org.a2aproject.sdk.server.command.LiveCommandClock;
+import org.a2aproject.sdk.server.command.LiveCommandLimits;
+import org.a2aproject.sdk.server.command.LiveCommandReply;
+import org.a2aproject.sdk.server.command.TransferableSubject;
 import org.a2aproject.sdk.server.config.A2AConfigProvider;
 import org.a2aproject.sdk.server.events.CommittedEventLog;
 import org.a2aproject.sdk.server.events.CommittedTaskBatch;
@@ -285,6 +291,13 @@ public class DefaultRequestHandler implements RequestHandler {
     @SuppressWarnings("NullAway")
     @Nullable Instance<AgentExecutorRouter> agentExecutorRouterInstance;
 
+    // Only used inside initConfig() (CDI lifecycle). In static create() paths this field
+    // remains null and is never accessed, hence the NullAway suppression.
+    @Inject
+    @Any
+    @SuppressWarnings("NullAway")
+    @Nullable Instance<LiveCommandAdapter> liveCommandAdapterInstance;
+
     private @Nullable TaskAuthorizationProvider authorizationProvider;
 
     private @Nullable AgentExecutorRouter agentExecutorRouter;
@@ -373,12 +386,29 @@ public class DefaultRequestHandler implements RequestHandler {
     private volatile @Nullable TaskEnrollmentCoordinator enrollmentCoordinator;
     private @Nullable ProcessLocalExecutionRecovery executionRecovery;
 
+    /**
+     * Optional cluster live-command seam. Absent adapter keeps every live input request-local and preserves the
+     * existing behavior unchanged; an adapter enables existing-task remote forwarding and owner-side receipt.
+     */
+    private volatile @Nullable LiveCommandAdapter liveCommandAdapter;
+    private volatile @Nullable LiveCommandClock liveCommandClock;
+    private volatile @Nullable LiveCommandLimits liveCommandLimits;
+    private final Object liveCommandLock = new Object();
+    private volatile @Nullable LiveCommandEndpoint liveCommandEndpoint;
+
     private static LiveExecutorRegistry newLiveExecutorRegistry(@Nullable ExecutionClaimAuthority authority,
             MainEventBusProcessor processor) {
+        return newLiveExecutorRegistry(authority, processor, null);
+    }
+
+    private static LiveExecutorRegistry newLiveExecutorRegistry(@Nullable ExecutionClaimAuthority authority,
+            MainEventBusProcessor processor, @Nullable LiveCommandAdapter commandAdapter) {
         return authority == null || !authority.liveCohortEnabled()
                 ? new LiveExecutorRegistry()
                 : new LiveExecutorRegistry(LiveExecutorRegistry.authorityFor(authority, processor,
-                        LiveExecutorRegistry.MANAGED_LEASE_DURATION), new LiveExecutorRegistry.Limits(64, 1_048_576),
+                        LiveExecutorRegistry.MANAGED_LEASE_DURATION,
+                        commandAdapter == null ? null : commandAdapter::mintClaimOwner),
+                        new LiveExecutorRegistry.Limits(64, 1_048_576),
                         Runnable::run, LiveExecutorRegistry.RenewalScheduler.MANAGED);
     }
 
@@ -580,6 +610,7 @@ public class DefaultRequestHandler implements RequestHandler {
         requirePositiveProposalTimeout(proposalResultObservationTimeoutMillis, A2A_TASK_PROPOSAL_RESULT_TIMEOUT_MILLIS);
         authorizationProvider = CdiUtils.getIfResolvable(authorizationProviderInstance);
         agentExecutorRouter = CdiUtils.getIfResolvable(agentExecutorRouterInstance);
+        installLiveCommandSupport(CdiUtils.getIfResolvable(liveCommandAdapterInstance), null, null);
         if (agentExecutor == null && agentExecutorInstance != null) {
             agentExecutor = CdiUtils.resolveDefault(agentExecutorInstance);
         }
@@ -814,6 +845,9 @@ public class DefaultRequestHandler implements RequestHandler {
         private boolean populateReferredTasks;
         private boolean pushNotificationsEnabled = true;
         private @Nullable PublicationReconciler publicationReconciler;
+        private @Nullable LiveCommandAdapter liveCommandAdapter;
+        private @Nullable LiveCommandClock liveCommandClock;
+        private @Nullable LiveCommandLimits liveCommandLimits;
         private @Nullable CommittedEventLog committedEventLog = new CommittedEventLog();
         private boolean longPollConfigured;
         private @Nullable LongPollWaiters longPoll;
@@ -985,6 +1019,40 @@ public class DefaultRequestHandler implements RequestHandler {
         }
 
         /**
+         * Sets the optional cluster live-command adapter for existing-task remote forwarding and owner-side
+         * receipt. Absent (the default) keeps every live input request-local and preserves the existing
+         * behavior unchanged.
+         *
+         * @param liveCommandAdapter the adapter, may be {@code null}
+         */
+        public Builder liveCommandAdapter(@Nullable LiveCommandAdapter liveCommandAdapter) {
+            this.liveCommandAdapter = liveCommandAdapter;
+            return this;
+        }
+
+        /**
+         * Sets the clock used for live-command expiry and synchronization health; the default is the
+         * system UTC clock with the proposed initial uncertainty bound of 1 s.
+         *
+         * @param liveCommandClock the clock, may be {@code null} for the default
+         */
+        public Builder liveCommandClock(@Nullable LiveCommandClock liveCommandClock) {
+            this.liveCommandClock = liveCommandClock;
+            return this;
+        }
+
+        /**
+         * Sets the finite, validated limits of the live-command lane; the default is
+         * {@link LiveCommandLimits#DEFAULTS}.
+         *
+         * @param liveCommandLimits the limits, may be {@code null} for the default
+         */
+        public Builder liveCommandLimits(@Nullable LiveCommandLimits liveCommandLimits) {
+            this.liveCommandLimits = liveCommandLimits;
+            return this;
+        }
+
+        /**
          * Sets the node-local log that lets a cursor observation replay the events after its cursor. The handler
          * registers it with the processor's committed-batch tap and removes it when it is destroyed. The default log
          * has the {@linkplain CommittedEventLog.Limits#DEFAULTS default bounds}; {@code null} disables replay, so a
@@ -1035,6 +1103,7 @@ public class DefaultRequestHandler implements RequestHandler {
             handler.pushNotificationsEnabled = pushNotificationsEnabled;
             handler.combinedInputEnrollment = combinedInputEnrollment;
             handler.publicationReconciler = publicationReconciler;
+            handler.installLiveCommandSupport(liveCommandAdapter, liveCommandClock, liveCommandLimits);
             handler.installReplayLog(committedEventLog);
             handler.installLongPoll(longPollConfigured ? longPoll : taskStore instanceof AtomicTaskStore
                     ? LongPollWaiters.forTaskStore(taskStore, LongPollWaiters.Limits.DEFAULTS) : null);
@@ -2307,7 +2376,20 @@ public class DefaultRequestHandler implements RequestHandler {
     }
 
     private record LiveInputPlan(String taskId, String contextId, PendingTaskInput pending,
-            LiveExecutorRegistry.Lease lease, boolean newTask) {
+            LiveExecutorRegistry.@Nullable Lease lease, boolean newTask, @Nullable RemoteLiveInputPlan remote) {
+        LiveInputPlan(String taskId, String contextId, PendingTaskInput pending,
+                LiveExecutorRegistry.Lease lease, boolean newTask) {
+            this(taskId, contextId, pending, lease, newTask, null);
+        }
+
+        LiveExecutorRegistry.Lease requireLease() {
+            return Objects.requireNonNull(lease);
+        }
+    }
+
+    /** An existing-task live input whose current execution owner is another node of the cluster. */
+    private record RemoteLiveInputPlan(String taskId, String contextId, TransferableSubject subject,
+            String ownerNode, String claimOwner, long claimEpoch, long forwardStartNanos) {
     }
 
     private final class DefaultLiveExchange implements LiveRequestExchange {
@@ -2359,6 +2441,9 @@ public class DefaultRequestHandler implements RequestHandler {
 
         private LiveOpenResult openInput(SendInputParams rawInput) throws A2AError {
             LiveInputPlan plan = planLiveInput(rawInput, context, null);
+            if (plan.remote() != null) {
+                return openRemoteInput(plan, rawInput);
+            }
             PreparedObservation prepared;
             try {
                 prepared = prepareInputObservation(plan.taskId(), plan.contextId(), context,
@@ -2370,8 +2455,8 @@ public class DefaultRequestHandler implements RequestHandler {
 
             CommittedMutation committed;
             try {
-                committed = acceptLiveInput(plan.lease(), plan.pending(), java.util.UUID.randomUUID().toString(),
-                        plan.newTask());
+                committed = acceptLiveInput(plan.requireLease(), plan.pending(),
+                        java.util.UUID.randomUUID().toString(), plan.newTask());
             } catch (TaskMutationOutcomeUnknownException unknown) {
                 prepared.close();
                 synchronized (this) {
@@ -2406,7 +2491,7 @@ public class DefaultRequestHandler implements RequestHandler {
                 }
                 if (ownershipFailure == null) {
                     try {
-                        startLiveExecutor(plan.lease());
+                        startLiveExecutor(plan.requireLease());
                     } catch (RuntimeException | Error failure) {
                         LOGGER.error("Live executor could not start after its opening input committed for task {}",
                                 plan.taskId(), failure);
@@ -2415,7 +2500,7 @@ public class DefaultRequestHandler implements RequestHandler {
                     LOGGER.error("Ownership could not be recorded for confirmed live opening task {}; recovering it "
                             + "fail-closed", plan.taskId(), ownershipFailure);
                     ExecutionClaimAuthority claimAuthority = executionClaimAuthority;
-                    ExecutionClaim claim = liveExecutorRegistry.executionClaim(plan.lease());
+                    ExecutionClaim claim = liveExecutorRegistry.executionClaim(plan.requireLease());
                     if (claimAuthority != null && claim != null) {
                         ProcessLocalExecutionRecovery.recover(claimAuthority, claim);
                     } else {
@@ -2424,6 +2509,45 @@ public class DefaultRequestHandler implements RequestHandler {
                     }
                 }
             }
+            return result;
+        }
+
+        /** Opens an existing-task input by forwarding it to its remote live owner through the command seam. */
+        private LiveOpenResult openRemoteInput(LiveInputPlan plan, SendInputParams rawInput) throws A2AError {
+            RemoteLiveInputPlan remote = Objects.requireNonNull(plan.remote());
+            LiveCommand command = mintLiveCommand(remote, rawInput, context);
+            if (command == null) {
+                // Fail closed at ingress: no clock health or an exhausted budget means no dispatch.
+                throw new UnsupportedOperationError();
+            }
+            // The ingress observation barrier attaches before forwarding.
+            PreparedObservation prepared = prepareInputObservation(plan.taskId(), plan.contextId(), context,
+                    rawInput.configuration());
+            LiveAcceptanceResult acceptance;
+            try {
+                acceptance = forwardLiveInput(command, remote.ownerNode());
+            } catch (TaskMutationOutcomeUnknownException unknown) {
+                prepared.close();
+                synchronized (this) {
+                    closed = true;
+                }
+                throw unknown;
+            } catch (RuntimeException | Error failure) {
+                prepared.close();
+                throw failure;
+            }
+            LiveInput.BatchRange range = acceptance.batchRange();
+            Task confirmedTask = acceptance.snapshot();
+            Task baseline = projectLiveBaseline(confirmedTask, rawInput.configuration(), context);
+            prepared.publisherWithBaseline(confirmedTask);
+            LiveOpenResult result = new LiveOpenResult(plan.taskId(), baseline, confirmedTask.generation(),
+                    range.firstGeneration(), range.lastGeneration());
+            synchronized (this) {
+                observation = prepared;
+                taskId = plan.taskId();
+                bound = true;
+            }
+            prepared.complete(confirmedTask.generation());
             return result;
         }
 
@@ -2443,7 +2567,15 @@ public class DefaultRequestHandler implements RequestHandler {
                 releaseUnstartedLease(plan, null);
                 throw new UnsupportedOperationError();
             }
-            CommittedMutation committed = acceptLiveInput(plan.lease(), plan.pending(),
+            if (plan.remote() != null) {
+                LiveCommand command = mintLiveCommand(Objects.requireNonNull(plan.remote()), input,
+                        shortCallContext);
+                if (command == null) {
+                    throw new UnsupportedOperationError();
+                }
+                return forwardLiveInput(command, plan.remote().ownerNode());
+            }
+            CommittedMutation committed = acceptLiveInput(plan.requireLease(), plan.pending(),
                     java.util.UUID.randomUUID().toString(), false);
             LiveInput.BatchRange range = liveBatchRange(committed);
             return new LiveAcceptanceResult(committed.snapshot().task(), range);
@@ -2552,12 +2684,213 @@ public class DefaultRequestHandler implements RequestHandler {
             }
         } else {
             lease = liveExecutorRegistry.readyOwner(resolvedTaskId);
+            if (lease == null) {
+                // No local live owner: the input may belong to the task's current owner on another node.
+                RemoteLiveInputPlan remote = planRemoteLiveInput(rawInput, context, resolvedTaskId,
+                        resolvedContextId);
+                if (remote != null) {
+                    return new LiveInputPlan(resolvedTaskId, resolvedContextId, pending, lease, false, remote);
+                }
+            }
             if (lease == null || !resolvedContextId.equals(lease.openingContext().getContextId())
                     || !Objects.equals(rawInput.tenant(), lease.openingContext().getTenant())) {
                 throw new UnsupportedOperationError();
             }
         }
         return new LiveInputPlan(resolvedTaskId, resolvedContextId, pending, lease, newTask);
+    }
+
+    /**
+     * Resolves the remote live owner for an existing-task input, or {@code null} to keep the existing
+     * request-local behavior. Requires a configured command adapter, a live cohort authority, a
+     * faithfully transferable authorized subject (profiles without one fail closed), and a current
+     * LIVE claim resolvable to another node. Local or unknown owners never forward.
+     */
+    private @Nullable RemoteLiveInputPlan planRemoteLiveInput(SendInputParams rawInput, ServerCallContext context,
+            String resolvedTaskId, String resolvedContextId) {
+        LiveCommandAdapter adapter = liveCommandAdapter;
+        LiveCommandEndpoint endpoint = liveCommandEndpoint();
+        ExecutionClaimAuthority claimAuthority = enabledExecutionClaimAuthority();
+        if (adapter == null || endpoint == null || claimAuthority == null) {
+            return null;
+        }
+        TransferableSubject subject = TransferableSubject.fromUser(context.getUser());
+        if (subject == null) {
+            // Profiles without a faithfully transferable subject fail closed (no forwarding).
+            return null;
+        }
+        ExecutionClaim claim = claimAuthority.currentExecutionClaim(resolvedTaskId);
+        if (claim == null || claim.mode() != ExecutionClaim.Mode.LIVE) {
+            return null;
+        }
+        String ownerNode = adapter.ownerNode(claim.owner());
+        if (ownerNode == null || ownerNode.equals(adapter.localNodeIdentity())) {
+            return null;
+        }
+        return new RemoteLiveInputPlan(resolvedTaskId, resolvedContextId, subject, ownerNode, claim.owner(),
+                claim.epoch(), endpoint.monotonicNanos());
+    }
+
+    /**
+     * Mints the immutable command expiry once at dispatch: {@code ingressUtcNow + remainingBudget - S},
+     * measured on the monotonic clock. Returns {@code null} (fail closed, no dispatch) when clock
+     * synchronization health is unavailable or the budget is exhausted after the adjustment.
+     */
+    private @Nullable LiveCommand mintLiveCommand(RemoteLiveInputPlan remote, SendInputParams input,
+            ServerCallContext context) {
+        LiveCommandEndpoint endpoint = liveCommandEndpoint();
+        if (endpoint == null) {
+            return null;
+        }
+        LiveCommandClock clock = endpoint.clock();
+        if (!clock.isSynchronized()) {
+            return null;
+        }
+        long elapsedNanos = Math.max(0L, endpoint.monotonicNanos() - remote.forwardStartNanos());
+        java.time.Duration remaining = endpoint.commandBudget().minusNanos(elapsedNanos);
+        java.time.Duration skewBound = clock.uncertaintyBound();
+        if (remaining.isNegative() || remaining.compareTo(skewBound) <= 0) {
+            return null;
+        }
+        java.time.Instant expiresAt = clock.utcNow().plus(remaining.minus(skewBound));
+        return new LiveCommand(java.util.UUID.randomUUID().toString(), remote.claimOwner(), remote.claimEpoch(),
+                remote.taskId(), remote.contextId(), input.tenant(), context.getRequestedProtocolVersion(),
+                remote.subject(), input, expiresAt);
+    }
+
+    /**
+     * Forwards one command to the remote owner under the bounded outbound lane and maps the reply.
+     * The owner's committed reply is tied to the exact command and epoch; a reply that does not
+     * match proves nothing and preserves uncertainty. Definitive rejections map to their existing
+     * typed errors; anything unresolved is an unknown outcome, never a rollback.
+     */
+    private LiveAcceptanceResult forwardLiveInput(LiveCommand command, String ownerNode) throws A2AError {
+        LiveCommandEndpoint endpoint = liveCommandEndpoint();
+        LiveCommandAdapter adapter = liveCommandAdapter;
+        if (endpoint == null || adapter == null) {
+            throw new UnsupportedOperationError();
+        }
+        if (!endpoint.tryAcquireOutbound()) {
+            throw new UnsupportedOperationError();
+        }
+        LiveCommandReply reply;
+        try {
+            reply = adapter.send(ownerNode, command);
+        } finally {
+            endpoint.releaseOutbound();
+        }
+        if (reply == null || !reply.matchesCommand(command)) {
+            throw new TaskMutationOutcomeUnknownException(command.taskId(),
+                    "the live owner reply did not match the dispatched command");
+        }
+        switch (reply.status()) {
+            case COMMITTED:
+                return new LiveAcceptanceResult(Objects.requireNonNull(reply.committedTask()),
+                        Objects.requireNonNull(reply.batchRange()));
+            case REJECTED:
+                switch (reply.rejection()) {
+                    case TASK_NOT_FOUND:
+                        throw new TaskNotFoundError();
+                    case INVALID_PARAMS:
+                        throw new InvalidParamsError(reply.message());
+                    default:
+                        throw new UnsupportedOperationError();
+                }
+            default:
+                throw new TaskMutationOutcomeUnknownException(command.taskId(),
+                        "the live owner could not confirm the command outcome"
+                                + (reply.message() == null ? "" : ": " + reply.message()));
+        }
+    }
+
+    /** Installs the optional cluster live-command seam; {@code null} keeps the existing behavior. */
+    private void installLiveCommandSupport(@Nullable LiveCommandAdapter adapter,
+            @Nullable LiveCommandClock clock, @Nullable LiveCommandLimits limits) {
+        this.liveCommandAdapter = adapter;
+        this.liveCommandClock = clock;
+        this.liveCommandLimits = limits;
+        this.liveCommandEndpoint = null;
+        if (adapter != null && executionClaimAuthority != null && executionClaimAuthority.liveCohortEnabled()) {
+            // Claims minted from here on are resolvable to this node so other nodes can route to it.
+            liveExecutorRegistry = newLiveExecutorRegistry(executionClaimAuthority, mainEventBusProcessor, adapter);
+        }
+    }
+
+    private @Nullable LiveCommandEndpoint liveCommandEndpoint() {
+        LiveCommandAdapter adapter = liveCommandAdapter;
+        if (adapter == null) {
+            return null;
+        }
+        synchronized (liveCommandLock) {
+            LiveCommandEndpoint endpoint = liveCommandEndpoint;
+            if (endpoint == null) {
+                endpoint = new LiveCommandEndpoint(
+                        liveCommandClock != null ? liveCommandClock : LiveCommandClock.systemUtc(),
+                        liveCommandLimits != null ? liveCommandLimits : LiveCommandLimits.DEFAULTS);
+                liveCommandEndpoint = endpoint;
+            }
+            return endpoint;
+        }
+    }
+
+    /** Test-only probe of the bounded live-command duplicate cache; not part of the public API. */
+    int liveCommandCacheSizeForTest() {
+        LiveCommandEndpoint endpoint = liveCommandEndpoint();
+        return endpoint == null ? 0 : endpoint.cacheSize();
+    }
+
+    /**
+     * Owner-side entry for one internal cluster live command from an authenticated sender node. The transport
+     * adapter authenticates the actual caller out of band; this seam reauthorizes the forwarded subject with
+     * the same deployment policy, checks the exact owner/epoch, enforces the immutable expiry before cache
+     * admission, mailbox reservation and mutation (rechecked immediately before fenced acceptance), and
+     * returns the committed result tied to the exact command and epoch. Failures that cannot prove noncommit
+     * return an unknown reply.
+     */
+    public LiveCommandReply receiveLiveCommand(String authenticatedSenderNode, LiveCommand command) {
+        Objects.requireNonNull(authenticatedSenderNode);
+        Objects.requireNonNull(command);
+        LiveCommandEndpoint endpoint = liveCommandEndpoint();
+        if (endpoint == null) {
+            return LiveCommandReply.rejected(command, LiveCommandReply.RejectionReason.UNSUPPORTED,
+                    "no live-command adapter is configured on this handler");
+        }
+        return endpoint.receive(authenticatedSenderNode, command, this::acceptForwardedLiveCommand);
+    }
+
+    /** Owner-side acceptance: reauthorize with the same policy, check the exact owner/epoch, then fenced acceptance. */
+    private LiveCommandReply acceptForwardedLiveCommand(LiveCommand command) throws A2AError {
+        LiveCommandEndpoint endpoint = liveCommandEndpoint();
+        if (endpoint == null) {
+            throw new UnsupportedOperationError();
+        }
+        // Reauthorization and task/tenant/version normalization run through the same live planning path as a
+        // local input, using the reconstructed subject; a denial or mismatch fails closed.
+        ServerCallContext ownerContext = new ServerCallContext(command.subject().toUser(), Map.of(),
+                java.util.Set.of(), command.requestedProtocolVersion());
+        LiveInputPlan plan = planLiveInput(command.input(), ownerContext, command.taskId());
+        if (plan.newTask() || plan.remote() != null || plan.lease() == null) {
+            // A forwarded command only lands on this node's ready live owner; it never starts a task or re-forwards.
+            throw new UnsupportedOperationError();
+        }
+        ExecutionClaim localClaim = liveExecutorRegistry.executionClaim(plan.lease());
+        if (localClaim == null || localClaim.mode() != ExecutionClaim.Mode.LIVE
+                || !command.claimOwner().equals(localClaim.owner())
+                || command.claimEpoch() != localClaim.epoch()) {
+            throw new StaleLiveOwnerRejectedException("the intended live owner or epoch is stale for task "
+                    + command.taskId());
+        }
+        // Immutable expiry recheck immediately before fenced acceptance (the request may have waited).
+        if (!endpoint.admits(command)) {
+            return LiveCommandReply.rejected(command, LiveCommandReply.RejectionReason.EXPIRED,
+                    "the command expired before its fenced acceptance");
+        }
+        try {
+            CommittedMutation committed = acceptLiveInput(plan.lease(), plan.pending(), command.commandId(), false);
+            return LiveCommandReply.committed(command, committed.snapshot().task(), liveBatchRange(committed));
+        } catch (TaskMutationOutcomeUnknownException unknown) {
+            throw unknown;
+        }
     }
 
     private static @Nullable Message normalizeLiveInputMessage(@Nullable Message message) {
@@ -2619,7 +2952,7 @@ public class DefaultRequestHandler implements RequestHandler {
             return;
         }
         try {
-            liveExecutorRegistry.release(plan.lease());
+            liveExecutorRegistry.release(plan.requireLease());
         } catch (RuntimeException | Error cleanupFailure) {
             if (failure != null && cleanupFailure != failure) {
                 failure.addSuppressed(cleanupFailure);
