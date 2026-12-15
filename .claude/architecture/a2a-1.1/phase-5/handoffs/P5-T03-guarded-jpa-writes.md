@@ -169,6 +169,41 @@ from the signed base is `/tmp/P5-T03-artifact-routing-complete-20261211.patch`.
 The SHA-256 sidecars accompany the patches, and the replay evidence is in
 `/tmp/p5-t03-artifact-routing-20261211/replays.txt`.
 
-The uncommitted candidate awaits independent Sol re-review of artifact routing.
-Managed renewal, mailbox handoff, and automatic recovery remain outside this
-slice.
+At this checkpoint the candidate awaited independent Sol re-review of artifact
+routing. Managed renewal, mailbox handoff, and automatic recovery were outside
+the guarded-write slice.
+
+## Accepted checkpoint and remaining work
+
+Both T03 slices were independently accepted and imported onto
+`support/a2a-1.1.0`. The durable owner-record and claim transactions are at
+`833eedb2102ef3190f9d69b2c9b1516055ccdcc3`. The guarded JPA task writes and
+default-off artifact routing fix are at `e13ad482e677246f957a7a7e5ebbd3c902055d71`,
+which also includes the accepted T07a import in its history. The final guarded
+write review in Sol session `01a26625-ec7e-76b3-bd99-99910bdf5e8b` passed 53 JPA
+tests, including 21 PostgreSQL owner cases, and 34 T02 ordinary-input and
+live-exchange tests. The sandbox review record is
+`/tmp/p5-t03-artifact-sol-review.Q6z9eF/review.md` in `P5-T03`.
+
+The developer initially deferred the rest of T03 on 2026-12-14. The subsequent
+Phase 5 RC draft resumed step 3 of the
+[T03 design](P5-T03-design.md#implementation-order-and-verification). The signed
+import at `22052c343827ce20f9bdd47f378b0862379e17a9` includes managed lease
+renewal, exact-claim mailbox handoff after confirmed commit, and expired-owner
+recovery (`03ab06443`). It also starts the recovery scanner in the guarded JPA
+cohort (`1d738156b`). The scanner handles already-recorded expired owners using
+PostgreSQL authority time. Production JPA live admission remains disabled.
+
+T03a includes the private command route and its default-off adapter. T03b
+includes the shared-transaction JPA enrollment seam. The opt-in two-node
+fixture proved authenticated remote delivery of a message-only input and
+durable combined enrollment at the opener through the first eligible webhook.
+All five default authority tests and four opt-in public tests passed on the
+reviewed tree `37084372b2a137f50223fbed2a9e3a8395314a44`, which the signed
+import preserves.
+
+Subsequent remote combined enrollment, public stale-owner recovery,
+ingress-side observation of the remote executor's reply, deployment clock
+attestation, and production failover still need evidence. A11, A13, and formal
+Phase 5 acceptance remain open within the limits of the
+[Phase 5 plan](../implementation-plan.md).
