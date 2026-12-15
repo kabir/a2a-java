@@ -71,6 +71,7 @@ import org.a2aproject.sdk.spec.TextPart;
 import org.a2aproject.sdk.spec.TimelineEntry;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.util.MapTypeUtils;
 import org.jspecify.annotations.Nullable;
 
@@ -377,15 +378,15 @@ public class JsonUtil {
     /** Serializes a projected streaming event using the selected 1.x wire contract. */
     public static String toJsonStreamingEvent(StreamingEventKind data, String protocolVersion)
             throws JsonProcessingException {
-        if (!"1.0".equals(protocolVersion) && !"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_0.equals(protocolVersion) && !ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new JsonProcessingException("Unsupported streaming event protocol version: " + protocolVersion);
         }
-        if ("1.0".equals(protocolVersion) && data instanceof TaskMessageUpdateEvent) {
+        if (ProtocolVersions.V1_0.equals(protocolVersion) && data instanceof TaskMessageUpdateEvent) {
             throw new JsonProcessingException("Task message updates are not supported by protocol version 1.0");
         }
         try {
             JsonElement encoded = JsonParser.parseString(OBJECT_MAPPER.toJson(data, StreamingEventKind.class));
-            if ("1.0".equals(protocolVersion) && encoded.isJsonObject()) {
+            if (ProtocolVersions.V1_0.equals(protocolVersion) && encoded.isJsonObject()) {
                 removeLegacyEventFields(encoded.getAsJsonObject(), data);
             }
             return OBJECT_MAPPER.toJson(encoded);

@@ -23,6 +23,7 @@ import org.a2aproject.sdk.grpc.utils.StreamDecodeResult;
 import org.a2aproject.sdk.jsonrpc.common.json.JsonProcessingException;
 import org.a2aproject.sdk.spec.A2AError;
 import org.a2aproject.sdk.spec.StreamingEventKind;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -60,7 +61,7 @@ public class SSEEventListener extends AbstractSSEEventListener {
     public SSEEventListener(String protocolVersion, String expectedRequestId, TransportObservation observation) {
         super(observation);
         this.protocolVersion = ClientProtocolVersion.validate(protocolVersion);
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new IllegalArgumentException("Raw JSON-RPC SSE observations require protocol version 1.1");
         }
         this.expectedRequestId = checkNotNullParam("expectedRequestId", expectedRequestId);

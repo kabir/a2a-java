@@ -109,7 +109,7 @@
                          profile the suite is not attempted at all, and with the profile against a default
                          (non-auth) image it fails loudly at the authenticated-caller assertion. -->
                     <excludes>
-                        <exclude>**/Phase5LivePublicMultiInstanceTest.java</exclude>
+                        <exclude>**/LivePublicMultiInstanceTest.java</exclude>
                     </excludes>
                     <!-- Ensure tests run with proper module path for Testcontainers -->
                     <systemPropertyVariables>
@@ -126,7 +126,7 @@
                1. mvn -pl extras/queue-manager-replicated/tests-multi-instance/quarkus-app-1,\
 extras/queue-manager-replicated/tests-multi-instance/quarkus-app-2 -am -DskipTests clean package -Pphase5-live-fixture
                2. mvn -pl extras/queue-manager-replicated/tests-multi-instance/tests -am \
-                    -Dtest=Phase5LivePublicMultiInstanceTest -Pphase5-live-fixture verify
+                    -Dtest=LivePublicMultiInstanceTest -Pphase5-live-fixture verify
              The default package/verify path above keeps every stock suite and never attempts this one. -->
         <profile>
             <id>phase5-live-fixture</id>

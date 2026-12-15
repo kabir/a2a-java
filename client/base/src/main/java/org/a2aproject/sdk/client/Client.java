@@ -53,6 +53,7 @@ import org.a2aproject.sdk.spec.TaskMessageUpdateEvent;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskQueryParams;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
@@ -425,7 +426,7 @@ public class Client extends AbstractClient {
         checkNotNullParam("eventConsumers", eventConsumers);
         ClientInputPolicy.validateSend(clientConfig.getProtocolVersion(), params, agentCard, reliability);
 
-        if ("1.0".equals(clientConfig.getProtocolVersion())) {
+        if (ProtocolVersions.V1_0.equals(clientConfig.getProtocolVersion())) {
             sendLegacyInput(params.requireMessageOnly(), eventConsumers, errorConsumer, context);
             return;
         }
@@ -551,7 +552,7 @@ public class Client extends AbstractClient {
     }
 
     private boolean isSelectedOneOne() {
-        return "1.1".equals(clientConfig.getProtocolVersion());
+        return ProtocolVersions.V1_1.equals(clientConfig.getProtocolVersion());
     }
 
     private static ClientTaskReducer newReducer(SendInputParams params) {
@@ -1039,7 +1040,7 @@ public class Client extends AbstractClient {
 
     private boolean supportsDecodedReads() {
         return clientTransport instanceof VersionedClientTransport versioned
-                && "1.1".equals(versioned.protocolVersion())
+                && ProtocolVersions.V1_1.equals(versioned.protocolVersion())
                 && versioned.capabilities().contains(ClientFeature.UNKNOWN_VARIANT_SKIP);
     }
 

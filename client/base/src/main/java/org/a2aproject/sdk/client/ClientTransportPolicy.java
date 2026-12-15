@@ -10,6 +10,7 @@ import org.a2aproject.sdk.client.transport.spi.ClientTransportConfig;
 import org.a2aproject.sdk.client.transport.spi.ClientTransportWrapper;
 import org.a2aproject.sdk.client.transport.spi.VersionedClientTransport;
 import org.a2aproject.sdk.spec.A2AClientException;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,7 +31,7 @@ final class ClientTransportPolicy {
                 try {
                     next = wrapper.wrap(wrapped, config);
                 } catch (Exception failure) {
-                    if ("1.1".equals(version)) {
+                    if (ProtocolVersions.V1_1.equals(version)) {
                         throw new A2AClientException("Failed configured wrapper " + wrapper.getClass().getName(), failure);
                     }
                     LOGGER.warn("Failed to apply transport wrapper {}: {}", wrapper.getClass().getName(), failure.getMessage(), failure);
@@ -64,7 +65,7 @@ final class ClientTransportPolicy {
                 }
                 actual = Set.copyOf(selected.capabilities());
             } else {
-                if (!"1.0".equals(version)) {
+                if (!ProtocolVersions.V1_0.equals(version)) {
                     throw new A2AClientException(component + " removes selected protocol version " + version);
                 }
                 actual = Set.of(ClientFeature.ORDINARY);

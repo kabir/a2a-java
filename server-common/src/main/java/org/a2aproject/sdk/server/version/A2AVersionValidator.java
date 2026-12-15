@@ -7,6 +7,7 @@ import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 
 /**
  * Utility class for validating A2A protocol version compatibility between clients and agents.
@@ -36,13 +37,13 @@ public class A2AVersionValidator {
 
         // Per spec Section 3.6.2: empty/missing A2A-Version defaults to 0.3
         if (requestedVersion == null || requestedVersion.trim().isEmpty()) {
-            requestedVersion = "0.3";
+            requestedVersion = ProtocolVersions.V0_3;
         }
 
         InterfaceRegistration registration = context.getInterfaceRegistration();
         if (registration != null) {
             ServerVersionPolicy selected = registration.select(requestedVersion);
-            if ("1.1".equals(selected.protocolVersion())) {
+            if (ProtocolVersions.V1_1.equals(selected.protocolVersion())) {
                 try {
                     InterfaceExposurePolicy.validateStreamingTuple(agentCard, registration,
                             registration.endpoint(), registration.tenant());

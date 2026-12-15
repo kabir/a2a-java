@@ -97,6 +97,7 @@ import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskIdParams;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskQueryParams;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.spec.util.Utils;
 import org.a2aproject.sdk.util.InterceptorPayloads;
 import org.jspecify.annotations.Nullable;
@@ -159,7 +160,7 @@ public class RestTransport implements VersionedClientTransport, AutoCloseable {
             @Nullable ClientCallContext context) {
         checkNotNullParam("params", params);
         checkNotNullParam("options", options);
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Live sessions require protocol version 1.1");
         }
         RestLiveSession session = new RestLiveSession(params, options);
@@ -170,7 +171,7 @@ public class RestTransport implements VersionedClientTransport, AutoCloseable {
 
     @Override
     public Set<ClientFeature> capabilities() {
-        if ("1.1".equals(protocolVersion)) {
+        if (ProtocolVersions.V1_1.equals(protocolVersion)) {
             return Set.of(ClientFeature.ORDINARY, ClientFeature.GUARDED_INPUT, ClientFeature.ARTIFACT_INPUT,
                     ClientFeature.UNKNOWN_VARIANT_SKIP);
         }
@@ -205,7 +206,7 @@ public class RestTransport implements VersionedClientTransport, AutoCloseable {
             SpiCallOptions options, @Nullable ClientCallContext context) {
         checkNotNullParam("request", request);
         checkNotNullParam("options", options);
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Decoded unary send requires protocol version 1.1");
         }
 
@@ -263,7 +264,7 @@ public class RestTransport implements VersionedClientTransport, AutoCloseable {
             @Nullable ClientCallContext context) {
         checkNotNullParam("request", request);
         checkNotNullParam("options", options);
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Streaming input requires protocol version 1.1");
         }
 
@@ -321,7 +322,7 @@ public class RestTransport implements VersionedClientTransport, AutoCloseable {
             @Nullable ClientCallContext context) {
         checkNotNullParam("request", request);
         checkNotNullParam("options", options);
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Task observation requires protocol version 1.1");
         }
         TaskIdParams subscription = new TaskIdParams(request.id(), request.tenant());
@@ -635,7 +636,7 @@ public class RestTransport implements VersionedClientTransport, AutoCloseable {
     }
 
     private void requireDecodedOneOneRead() {
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Decoded task reads require protocol version 1.1");
         }
     }
@@ -847,7 +848,7 @@ public class RestTransport implements VersionedClientTransport, AutoCloseable {
     public void subscribeToTask(TaskIdParams request, Consumer<StreamingEventKind> eventConsumer,
             Consumer<Throwable> errorConsumer, @Nullable ClientCallContext context) throws A2AClientException {
         checkNotNullParam("request", request);
-        if ("1.1".equals(protocolVersion)) {
+        if (ProtocolVersions.V1_1.equals(protocolVersion)) {
             subscribeToTaskOneOne(request, eventConsumer, errorConsumer, context);
             return;
         }

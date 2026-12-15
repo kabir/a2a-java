@@ -1,5 +1,6 @@
 package org.a2aproject.sdk.spec;
 
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.util.Assert;
 import org.jspecify.annotations.Nullable;
 
@@ -29,7 +30,7 @@ import org.jspecify.annotations.Nullable;
 public record AgentInterface(String protocolBinding, String url, @Nullable String tenant, String protocolVersion) {
 
     /** Frozen legacy model/server default. Client construction uses its independent 1.1 default. */
-    public static final String CURRENT_PROTOCOL_VERSION = "1.0";
+    public static final String CURRENT_PROTOCOL_VERSION = ProtocolVersions.V1_0;
 
     /**
      * Compact constructor that validates required fields.

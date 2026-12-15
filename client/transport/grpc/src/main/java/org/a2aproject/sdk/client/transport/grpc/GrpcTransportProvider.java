@@ -13,6 +13,7 @@ import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.TransportProtocol;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.spec.util.Utils;
 
 /**
@@ -22,9 +23,9 @@ public class GrpcTransportProvider implements ClientTransportProvider<GrpcTransp
 
     @Override
     public Map<String, Set<ClientFeature>> capabilities() {
-        return Map.of("1.0", Set.of(ClientFeature.ORDINARY), "1.1", Set.of(ClientFeature.ORDINARY,
-                ClientFeature.GUARDED_INPUT, ClientFeature.ARTIFACT_INPUT, ClientFeature.UNKNOWN_VARIANT_SKIP,
-                ClientFeature.LIVE));
+        return Map.of(ProtocolVersions.V1_0, Set.of(ClientFeature.ORDINARY), ProtocolVersions.V1_1,
+                Set.of(ClientFeature.ORDINARY, ClientFeature.GUARDED_INPUT, ClientFeature.ARTIFACT_INPUT,
+                        ClientFeature.UNKNOWN_VARIANT_SKIP, ClientFeature.LIVE));
     }
 
     @Override

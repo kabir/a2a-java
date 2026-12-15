@@ -1,116 +1,94 @@
 # A2A 1.1 client and server architecture
 
-Status: architecture reference with a developer-selected task workflow. Phase 2 is complete within the approved experimental pinned-RC scope; no final 1.1 conformance claim. Start with [the task list](task-list.md).
+Current entry point for the A2A 1.1 work on this branch. Status: the reviewed Phase 6
+RC candidate is integrated and verified against the pinned `v1.1.0-rc`; open protocol
+gates and the final-tag/TCK limitation remain, and **no final 1.1 conformance claim is
+made**. Reading path (≤3 hops to RC state):
 
-## Architecture review and implementation handoff
+1. **Current RC state** → [phase-6/rc-summary.md](phase-6/rc-summary.md): verified
+   identity/pin, canonical build and test counts, exposure boundaries, open gates.
+2. **Where each record lives** → [phase-6/evidence-index.md](phase-6/evidence-index.md):
+   routing to the canonical architecture, acceptance, validation, ledger and per-phase
+   gate records, plus the Phase 6 relay evidence source-of-record.
+3. **Authoritative workflow & ledger** → [task list](task-list.md),
+   [implementation guide](implementation-tasks.md) (incl. the
+   [model and token-cost policy](implementation-tasks.md#model-selection-and-token-cost-policy)),
+   [task bounds](acceptance.md#run-limits), and the
+   [progress ledger](implementation-progress.md).
 
-The user clarified the outcome on 2026-11-09: a reviewed architecture and a
-concrete implementation handoff. On 2026-11-16 the user replaced coordinator loops
-with developer-selected tasks and separate implementation/review sessions.
-One instance must serve the distinct 0.3, 1.0, and 1.1 server interfaces when provisioned; explicit requests
-must not silently select another version. Preserve common Java APIs, allowing
-documented custom-store/executor changes required by 1.1.
+Removed interim coordination files are mapped with exact recovery in
+[phase-6/consolidation-manifest.md](phase-6/consolidation-manifest.md).
+
+## Current architecture
 
 - [Proposed architecture](architecture.md): provisioning, protocol policies,
-  storage/replication, migration, live execution, and specification gates.
-- [Task list](task-list.md): current status, dependencies and next assignments.
-- [Task implementation guide](implementation-tasks.md): scope, phase
-  deliverables, evidence requirements, and completion criteria.
-- [Model and token-cost policy](implementation-tasks.md#model-selection-and-token-cost-policy):
-  Luna implementation by default, Sol planning/review, an explicit Astra ban,
-  model audit records, and focused task context.
-- [Acceptance and task bounds](acceptance.md): fourteen evidence-based criteria,
-  task scope/time bounds, stuck-task diagnosis and concise handoffs.
+  storage/replication, migration, live execution, specification gates, and the
+  production client architecture.
+- [Compatibility design assessment](compatibility.md) and
+  [specification changes](spec-delta.md): 0.3 → newer core boundaries and the RC
+  spec deltas.
+- [Acceptance criteria A01–A14](acceptance.md) and
+  [validation scenarios](validation.md).
+- RC-verified summary of what is actually implemented and tested:
+  [phase-6/rc-summary.md](phase-6/rc-summary.md). Key boundaries it records: no
+  public HTTP live binding (G5-H), production JPA live admission disabled, public
+  live ingress only under opt-in `-Pphase5-live-fixture` packaging.
+- Open protocol decisions (G5-D/H/O, upstream #2415, N9, final-tag/TCK limitation):
+  [phase-6/rc-summary.md](phase-6/rc-summary.md) and the gate definitions in
+  [phase-5/implementation-plan.md](phase-5/implementation-plan.md) /
+  [phase-0/spec-gates.md](phase-0/spec-gates.md).
 
-The user-supplied review confirmed the shared-core direction; its requested
-clarifications have been incorporated. This is an architecture reference and
-handoff; current implementation status and review dispositions live in the task
-list and progress records. The documents below retain the original research baseline. Where a previously open design choice now has a proposed
-answer, consult the architecture; specification ambiguities remain explicit
-preflight gates. Historical research is not fresh implementation or conformance evidence.
+## Historical phases (frozen; do not edit)
 
-The architecture now explicitly covers ordinary direct-Message responses without
-task persistence, revision-checked full Task output from executors, and defaults
-for new interface registrations versus existing deployment entry points. These
-address architectural review findings; no runtime failure or production fix is
-claimed.
+| Phase | Settled | Gate record |
+| --- | --- | --- |
+| [phase-0](phase-0/README.md) | Pin semantics, baseline, spec gates, decisions; build-load-bearing fixtures | [exit review](phase-0/exit-review.md) |
+| [phase-1](phase-1/verification.md) | Wire/transport evidence incl. gRPC provider isolation | [verification](phase-1/verification.md) |
+| [phase-2](phase-2/verification.md) | Model/binding phase | [verification](phase-2/verification.md) |
+| [phase-3](phase-3/verification.md) | Mutation/observation, T01–T20 | [verification](phase-3/verification.md), [checkpoint](phase-3/checkpoints/phase3-complete.md) |
+| [phase-4](phase-4/verification.md) | Cursor/long-poll | [verification](phase-4/verification.md) |
+| [phase-5](phase-5/implementation-plan.md) | Live execution (G5 gates open) | handoffs; [coordinator runbook](phase-5/enmaas-coordinator-runbook.md) |
 
-A further independent review corrected the proposed gRPC missing-version default
-to the specified 0.3 and strengthened executor completion channels, initial
-webhook enrollment, bounded observation recovery, and mixed-binary migration.
-These contracts and their regression obligations are included in the architecture,
-acceptance criteria, and implementation prompt. The temporary review report is
-not part of the retained handoff.
+The per-phase `implementation-plan.md`, `verification.md`, `checkpoints/`, `evidence/`,
+`api-probes/` and frozen fixtures are historical proof and stay in place. The
+`implementation-loop.md` stub remains only so historical evidence links resolve.
 
-## Client scope revision — 2026-11-10
+## Historical scope record
 
-This dated section records the original scope revision and subsequent contract
-review; use the task list for current implementation/review status.
+The sections below preserve the original scope revisions and review history; use the
+task list for current status.
 
-The user expanded the handoff to include production public SDK client support
-alongside each server capability, over all three bindings. The client default is
-**1.1**; explicit 1.0 clients keep 1.0 semantics. Rebuilt applications using an
-implicit default intentionally change selection and can pin 1.0 before upgrading.
-This does not change server missing-version defaults or optional 0.3 behavior.
-The 0.3 client stays separate in its existing optional modules with its own API
-and transports. Automatic version negotiation/fallback remains outside scope.
+### Outcome and handoff (2026-11-09 / 2026-11-16)
 
-The [client architecture](architecture.md#production-client-architecture) covers
-instance selection, API/SPI changes, codecs, state reduction, live lifecycle and
-extensibility within existing modules. The revised phases require public-client
-integration evidence as features arrive, alongside unchanged historical peers
-and raw fixtures. No new production Maven module or duplicate 1.0 client stack
-is proposed. Prior review conclusions apply to the server design; the client
-revision required independent review at that point. Current task bounds are
-defined in acceptance.md; historical run limits remain part of the original evidence.
+The user asked for a reviewed architecture and a concrete implementation handoff, then
+replaced coordinator loops with developer-selected tasks and separate
+implementation/review sessions (2026-11-16). One instance must serve the distinct 0.3,
+1.0 and 1.1 server interfaces when provisioned; explicit requests must not silently
+select another version. Common Java APIs are preserved, allowing documented
+custom-store/executor changes required by 1.1.
 
-The follow-up contract review now has recommended public observation/live/input
-handles, raw SPI companion interfaces and provider/wrapper capability checks.
-TaskView synchronization is explicitly as-of and separate from limited or missing
-history. Lifecycle tables distinguish readiness, admission, commit, delivery and
-indeterminate cancellation. The legacy constant stays 1.0 independently of the
-1.1 client default; custom compatibility requires actual source/binary/wire
-checks. No public operation-status lookup or executor-delivery receipt is assumed.
-Missing binding correlation remains a specification gate, not a new protocol.
+### Client scope revision (2026-11-10)
 
-The 2026-11-16 task workflow supersedes loop scheduling and mandatory iteration
-arithmetic. The developer selects one task, uses the reviewed plan where it is
-already concrete, requests independent review at a meaningful boundary, and
-routes corrections. No persistent coordinator or automatic dispatch is needed.
-Luna medium/normal implements; Sol medium/normal plans when needed and reviews.
-Keep the Astra ban, historical evidence, task time bounds, stuck-task diagnosis
-and all technical acceptance gates. See [task bounds](acceptance.md#run-limits).
+The handoff was expanded to production public SDK client support alongside each server
+capability, over all three bindings. The client default is **1.1**; explicit 1.0 clients
+keep 1.0 semantics. Rebuilt applications using an implicit default intentionally change
+selection and can pin 1.0 before upgrading. The 0.3 client stays separate in its
+existing optional modules. Automatic version negotiation/fallback remains outside
+scope. The follow-up contract review added recommended public observation/live/input
+handles, raw SPI companion interfaces and provider/wrapper capability checks; the
+legacy constant stays 1.0 independently of the 1.1 client default.
 
-## Scope and conclusion
+### Scope and conclusion
 
-Deliver a production 1.1 SDK client using a 1.1 server interface alongside explicit
-1.0 clients and the existing optional 0.3 clients on one server instance. Each
-client and interface preserves its selected version's semantics. Automatic
-negotiation and fallback to a different protocol version remain outside scope.
-
-The recommended direction is to evolve `spec/`, `server-common/`, and
-`transport/` to a 1.1-capable internal model, extend existing `client/` modules,
-retain the existing 0.3 translation
-boundary, and implement explicit 1.0 and 1.1 policies in the shared server
-transport pipeline. The inspected changes do not justify duplicating the 1.0
-domain model, generated service, or server implementation in `compat-1.0/`.
-
-There is still a 1.0 compatibility responsibility. It includes method and
-parameter semantics, event filtering, history, response projection, error
-mapping, and webhook formatting. Sharing classes does not remove that work.
-
-This is an architectural recommendation from code inspection, not a claim of
-tested compatibility. Generation assignment, atomic mutation, live input, and
-event replay are substantial core changes whichever packaging approach is used.
-
-## Documents
-
-- [Specification changes](spec-delta.md): original server research with client consequences,
-  including the corrections inherited from 1.0.1.
-- [Compatibility design assessment](compatibility.md): current architecture,
-  options, recommended boundaries, and how 0.3 would reach the newer core.
-- [Validation and open decisions](validation.md): acceptance scenarios, rollout
-  sequence, and RC questions that should be settled before implementation.
+Deliver a production 1.1 SDK client using a 1.1 server interface alongside explicit 1.0
+clients and the existing optional 0.3 clients on one server instance. The recommended
+direction — evolve `spec/`, `server-common/`, `transport/` to a 1.1-capable internal
+model, extend existing `client/` modules, retain the 0.3 translation boundary, and
+implement explicit 1.0/1.1 policies in the shared server transport pipeline — was an
+architectural recommendation from code inspection, not a claim of tested
+compatibility. The 1.0 compatibility responsibility (method/parameter semantics, event
+filtering, history, response projection, error mapping, webhook formatting) is
+unaffected by class sharing.
 
 ## Evidence baseline
 
@@ -121,11 +99,8 @@ The branch was created from upstream `main`, not the fork's `main`:
 - Spec `v1.0.1`: `3303592588e388e62e0f69f701af531d2f4e3991`.
 - Spec `v1.1.0-rc`: `78e1d6a1f7f118c8e9bc830b04a8579c1119cb78`.
 
-Both `docs/specification.md` and `specification/a2a.proto` were compared directly
-at those spec revisions. The 1.0.1 tag was used to identify inherited fixes; its
-existence is not taken as evidence of a separately negotiable protocol version.
-
-Primary sources:
+Both `docs/specification.md` and `specification/a2a.proto` were compared directly at
+those spec revisions. Primary sources:
 
 - [1.0.0 specification](https://github.com/a2aproject/A2A/blob/173695755607e884aa9acf8ce4feed90e32727a1/docs/specification.md)
 - [1.0.1 specification](https://github.com/a2aproject/A2A/blob/3303592588e388e62e0f69f701af531d2f4e3991/docs/specification.md)
@@ -134,6 +109,7 @@ Primary sources:
 - [Existing 0.3 architecture](../compatibility_0.3.md)
 - [Existing event pipeline](../EVENTQUEUE.md)
 
-Protocol versions here are `0.3`, `1.0`, and `1.1`. SDK release numbers and spec
-patch numbers are separate. These notes describe the RC and need reconciliation
-with the final 1.1 specification before release.
+Protocol versions here are `0.3`, `1.0`, and `1.1`. SDK release numbers and spec patch
+numbers are separate. These notes describe the RC and need reconciliation with the
+final 1.1 specification before release; the repeat checks for that are listed in
+[phase-6/rc-summary.md](phase-6/rc-summary.md).

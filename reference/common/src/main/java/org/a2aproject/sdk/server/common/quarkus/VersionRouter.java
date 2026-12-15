@@ -20,6 +20,7 @@ import org.a2aproject.sdk.spec.InvalidParamsError;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,9 +31,9 @@ public final class VersionRouter {
 
     public static final String REGISTRATION_KEY = VersionRouter.class.getName() + ".registration";
 
-    public static final String VERSION_1_1 = "1.1";
-    public static final String VERSION_1_0 = "1.0";
-    public static final String VERSION_0_3 = "0.3";
+    public static final String VERSION_1_1 = ProtocolVersions.V1_1;
+    public static final String VERSION_1_0 = ProtocolVersions.V1_0;
+    public static final String VERSION_0_3 = ProtocolVersions.V0_3;
 
     private VersionRouter() {
     }

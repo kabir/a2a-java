@@ -18,6 +18,7 @@ import org.a2aproject.sdk.server.version.InterfaceRegistrationResolver;
 import org.a2aproject.sdk.server.version.ServerVersionPolicy;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -51,7 +52,7 @@ public class A2AExtensionsInterceptor_v0_3 implements ServerInterceptor {
                     Metadata.Key.of(A2AHeaders.A2A_VERSION, Metadata.ASCII_STRING_MARSHALLER)));
             try {
                 if (registration == null || registration.binding() != TransportProtocol.GRPC
-                        || registration.tenant() != null || !"0.3".equals(version)) {
+                        || registration.tenant() != null || !ProtocolVersions.V0_3.equals(version)) {
                     throw new VersionNotSupportedError(null,
                             "The separate a2a.v1 service only provides a provisioned 0.3 interface", null);
                 }

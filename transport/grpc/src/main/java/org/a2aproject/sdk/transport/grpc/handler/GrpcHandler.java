@@ -96,6 +96,7 @@ import org.a2aproject.sdk.spec.TaskQueryParams;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.spec.util.Utils;
 import org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys;
 import org.jspecify.annotations.Nullable;
@@ -641,7 +642,7 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
         ServerCallStreamObserver<StreamResponse> callObserver =
                 (ServerCallStreamObserver<StreamResponse>) responseObserver;
         String ingressVersion = getVersionFromContext();
-        if (ingressVersion == null || !"1.1".equals(ingressVersion.trim())) {
+        if (ingressVersion == null || !ProtocolVersions.V1_1.equals(ingressVersion.trim())) {
             responseObserver.onError(Status.UNIMPLEMENTED
                     .withDescription("The live gRPC fixture requires explicit A2A-Version 1.1 metadata")
                     .asRuntimeException());
@@ -1162,7 +1163,7 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
     private <V> ServerCallContext createLiveFixtureCallContext(StreamObserver<V> responseObserver,
             @Nullable String tenant, InterfaceRegistration registration) {
         String ingressVersion = getVersionFromContext();
-        if (ingressVersion == null || !"1.1".equals(ingressVersion.trim())) {
+        if (ingressVersion == null || !ProtocolVersions.V1_1.equals(ingressVersion.trim())) {
             throw new VersionNotSupportedError(null,
                     "The live gRPC fixture requires explicit A2A-Version 1.1 metadata", null);
         }
@@ -1170,9 +1171,9 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
         String endpoint = getLiveFixtureEndpoint();
         if (!InterfaceExposurePolicy.matches(registration,
                 new org.a2aproject.sdk.spec.AgentInterface(registration.binding().asString(), endpoint,
-                        normalizedTenant, "1.1"), endpoint, normalizedTenant, "1.1")
+                        normalizedTenant, ProtocolVersions.V1_1), endpoint, normalizedTenant, ProtocolVersions.V1_1)
                 || registration.binding() != TransportProtocol.GRPC
-                || !registration.versions().contains("1.1")) {
+                || !registration.versions().contains(ProtocolVersions.V1_1)) {
             throw new VersionNotSupportedError(null,
                     "No exact live gRPC fixture registration for (GRPC, " + endpoint + ", "
                             + normalizedTenant + ", 1.1)", null);
@@ -2075,7 +2076,7 @@ public abstract class GrpcHandler extends A2AServiceGrpc.A2AServiceImplBase {
 
         private InterfaceRegistration requireFixtureRegistration(@Nullable String tenant) {
             InterfaceRegistration selected = getLiveFixtureRegistration(tenant);
-            if (selected == null || !selected.versions().contains("1.1")
+            if (selected == null || !selected.versions().contains(ProtocolVersions.V1_1)
                     || !selected.binding().equals(TransportProtocol.GRPC)
                     || !selected.endpoint().equals(getLiveFixtureEndpoint())
                     || !Objects.equals(selected.tenant(), AgentCardResolver.normalizeTenantForResolution(tenant))) {

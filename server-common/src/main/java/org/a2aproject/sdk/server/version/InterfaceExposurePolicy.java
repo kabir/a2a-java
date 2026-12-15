@@ -8,6 +8,7 @@ import org.a2aproject.sdk.server.AgentCardResolver;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.TransportProtocol;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 
 /** Shared tuple checks for registration validation, discovery and request dispatch. */
 public final class InterfaceExposurePolicy {
@@ -52,7 +53,7 @@ public final class InterfaceExposurePolicy {
             // Experimental 1.1 registrations are private fixture routes. The descriptor may be
             // used to validate that route, but is never part of either discovery card.
             if (!requestView && registration != null && registration.privateFixture()
-                    && "1.1".equals(descriptor.protocolVersion())) {
+                    && ProtocolVersions.V1_1.equals(descriptor.protocolVersion())) {
                 continue;
             }
             if (registration != null && registration.versions().contains(descriptor.protocolVersion())
@@ -70,7 +71,7 @@ public final class InterfaceExposurePolicy {
     /** Fails configuration or dynamic tenant resolution with the missing tuple in the diagnostic. */
     public static void validateStreamingTuple(AgentCard card, InterfaceRegistration registration,
             String configuredEndpoint, String tenant) {
-        if (!card.capabilities().streaming() || !registration.versions().contains("1.1")) {
+        if (!card.capabilities().streaming() || !registration.versions().contains(ProtocolVersions.V1_1)) {
             return;
         }
         if (!registration.privateFixture()) {
@@ -79,7 +80,8 @@ public final class InterfaceExposurePolicy {
                     + AgentCardResolver.normalizeTenantForResolution(tenant) + ", 1.1)");
         }
         boolean present = card.supportedInterfaces().stream()
-                .anyMatch(descriptor -> matches(registration, descriptor, configuredEndpoint, tenant, "1.1"));
+                .anyMatch(descriptor -> matches(registration, descriptor, configuredEndpoint, tenant,
+                        ProtocolVersions.V1_1));
         if (!present) {
             String tuple = "(" + registration.binding().asString() + ", " + configuredEndpoint + ", "
                     + AgentCardResolver.normalizeTenantForResolution(tenant) + ", 1.1)";

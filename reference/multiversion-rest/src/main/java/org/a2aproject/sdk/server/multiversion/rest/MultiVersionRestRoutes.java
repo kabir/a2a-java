@@ -30,6 +30,7 @@ import org.a2aproject.sdk.spec.A2AError;
 import org.a2aproject.sdk.spec.A2AErrorCodes;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.transport.rest.handler.RestHandler;
 import org.jspecify.annotations.Nullable;
 
@@ -156,7 +157,8 @@ public class MultiVersionRestRoutes {
                         if (registration != null) {
                             VersionRouter.requireTaskAuthority(registration, taskAuthority);
                             registration.requireAvailableVersions(v03Routes.isResolvable()
-                                    ? Set.of("0.3", "1.0", "1.1") : Set.of("1.0", "1.1"));
+                                    ? Set.of(ProtocolVersions.V0_3, ProtocolVersions.V1_0, ProtocolVersions.V1_1)
+                                    : Set.of(ProtocolVersions.V1_0, ProtocolVersions.V1_1));
                             ServerVersionPolicy selected = registration.select(VersionRouter.resolveVersion(ctx));
                             if (selected != ServerVersionPolicy.V0_3) {
                                 throw new VersionNotSupportedError(null,
@@ -291,7 +293,8 @@ public class MultiVersionRestRoutes {
         if (registration != null) {
             VersionRouter.requireTaskAuthority(registration, taskAuthority);
             registration.requireAvailableVersions(v03Routes.isResolvable()
-                    ? Set.of("0.3", "1.0", "1.1") : Set.of("1.0", "1.1"));
+                    ? Set.of(ProtocolVersions.V0_3, ProtocolVersions.V1_0, ProtocolVersions.V1_1)
+                    : Set.of(ProtocolVersions.V1_0, ProtocolVersions.V1_1));
             registration.select(version);
             ctx.put(VersionRouter.REGISTRATION_KEY, registration);
         }

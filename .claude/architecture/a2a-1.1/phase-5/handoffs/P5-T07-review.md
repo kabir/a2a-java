@@ -19,7 +19,7 @@ workers.
    [EventConsumer.java](../../../../../server-common/src/main/java/org/a2aproject/sdk/server/events/EventConsumer.java#L257)
    treats direct Message as terminal, closed that child queue, and the
    authoritative update was skipped for that child. The public
-   [test](../../../../../tests/multiversion/grpc/src/test/java/org/a2aproject/sdk/tests/multiversion/grpc/Phase5GrpcLiveTest.java#L195)
+   [test](../../../../../tests/multiversion/grpc/src/test/java/org/a2aproject/sdk/tests/multiversion/grpc/GrpcLiveTest.java#L195)
    received INDETERMINATE after the downlink ended. This is correct SDK
    uncertainty when the receipt is lost, and it breaks the required
    genuine-duplex success oracle.
@@ -79,7 +79,7 @@ workers.
 
 5. **Medium — The adapter tests leave public evidence and taint regressions
    uncovered.**
-   [Phase5GrpcLiveTransportTest.java](../../../../../client/transport/grpc/src/test/java/org/a2aproject/sdk/client/transport/grpc/Phase5GrpcLiveTransportTest.java#L246)
+   [Phase5GrpcLiveTransportTest.java](../../../../../client/transport/grpc/src/test/java/org/a2aproject/sdk/client/transport/grpc/GrpcLiveTransportTest.java#L246)
    directly prepares a permit that declares itself tainted. This does not
    exercise T05 rejecting a guarded public input when an ordinary or live
    frame taints shared state while the gRPC uplink is parked. The new-task

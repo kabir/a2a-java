@@ -33,7 +33,7 @@ public final class MultiInstanceReplicationAgentCards {
         }
         List<AgentInterface> out = new java.util.ArrayList<>(
                 List.of(legacy, new AgentInterface(TransportProtocol.JSONRPC.asString(), url, null, "1.1")));
-        if (Phase5LiveProfile.enabled()) {
+        if (LiveFixtureProfile.enabled()) {
             // The T03a gated gRPC reference route: the ordinary 1.0 tuple at the exact registered endpoint. The
             // experimental 1.1 live fixture tuple is never added to any discovery card.
             out.add(new AgentInterface(TransportProtocol.GRPC.asString(), url, null, "1.0"));

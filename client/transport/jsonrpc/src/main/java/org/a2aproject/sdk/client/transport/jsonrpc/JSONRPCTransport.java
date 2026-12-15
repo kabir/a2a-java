@@ -82,6 +82,7 @@ import org.a2aproject.sdk.spec.TaskGenerationMismatchError;
 import org.a2aproject.sdk.spec.TaskIdParams;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskQueryParams;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.spec.util.Utils;
 import org.a2aproject.sdk.util.InterceptorPayloads;
 import org.jspecify.annotations.Nullable;
@@ -166,7 +167,7 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
             LiveOpenParams params, SpiCallOptions options, @Nullable ClientCallContext context) {
         checkNotNullParam("params", params);
         checkNotNullParam("options", options);
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Live sessions require protocol version 1.1");
         }
         JsonRpcLiveSession session = new JsonRpcLiveSession(params, options);
@@ -177,7 +178,7 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
 
     @Override
     public Set<ClientFeature> capabilities() {
-        if ("1.1".equals(protocolVersion)) {
+        if (ProtocolVersions.V1_1.equals(protocolVersion)) {
             return Set.of(ClientFeature.ORDINARY, ClientFeature.GUARDED_INPUT,
                     ClientFeature.ARTIFACT_INPUT, ClientFeature.UNKNOWN_VARIANT_SKIP);
         }
@@ -258,7 +259,7 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
         checkNotNullParam("request", request);
         checkNotNullParam("options", options);
         requireDecodedOneOneRead();
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Decoded asynchronous task reads require protocol version 1.1");
         }
         AtomicReference<A2AHttpClient.AsyncPostCall> requestFuture = new AtomicReference<>();
@@ -319,7 +320,7 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
             @Nullable ClientCallContext context) {
         checkNotNullParam("request", request);
         checkNotNullParam("options", options);
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Decoded unary send requires protocol version 1.1");
         }
         AtomicReference<A2AHttpClient.AsyncPostCall> requestFuture = new AtomicReference<>();
@@ -378,7 +379,7 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
             @Nullable ClientCallContext context) {
         checkNotNullParam("request", request);
         checkNotNullParam("options", options);
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Streaming input requires protocol version 1.1");
         }
         return startObservation(SEND_STREAMING_MESSAGE_METHOD, () -> ProtoUtils.ToProto.sendInputRequest(request),
@@ -393,7 +394,7 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
             @Nullable ClientCallContext context) {
         checkNotNullParam("request", request);
         checkNotNullParam("options", options);
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Task observation requires protocol version 1.1");
         }
         return startObservation(SUBSCRIBE_TO_TASK_METHOD, () -> ProtoUtils.ToProto.subscribeToTaskRequest(request),
@@ -468,7 +469,7 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
             throws A2AClientException {
         checkNotNullParam("request", request);
         requireDecodedOneOneRead();
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Decoded task reads require protocol version 1.1");
         }
         PayloadAndHeaders payloadAndHeaders = applyInterceptors(GET_TASK_METHOD, ProtoUtils.ToProto.getTaskRequest(request),
@@ -492,7 +493,7 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
             @Nullable ClientCallContext context) throws A2AClientException {
         checkNotNullParam("request", request);
         requireDecodedOneOneRead();
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Decoded task reads require protocol version 1.1");
         }
         PayloadAndHeaders payloadAndHeaders = applyInterceptors(LIST_TASK_METHOD, ProtoUtils.ToProto.listTasksParams(request),
@@ -513,7 +514,7 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
     }
 
     private void requireDecodedOneOneRead() {
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Decoded task reads require protocol version 1.1");
         }
     }
@@ -1249,7 +1250,8 @@ public class JSONRPCTransport implements VersionedClientTransport, AutoCloseable
     }
 
     private String requestUrl(@Nullable String requestTenant) {
-        if ("1.0".equals(protocolVersion) && (agentInterface.tenant() == null || agentInterface.tenant().isBlank())) {
+        if (ProtocolVersions.V1_0.equals(protocolVersion)
+                && (agentInterface.tenant() == null || agentInterface.tenant().isBlank())) {
             return agentInterface.url();
         }
         return Utils.buildBaseUrl(agentInterface, requestTenant);

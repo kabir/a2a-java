@@ -38,6 +38,7 @@ import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.InternalError;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys;
 import org.a2aproject.sdk.transport.grpc.handler.CallContextFactory;
 import org.a2aproject.sdk.transport.grpc.handler.GrpcHandler;
@@ -188,7 +189,7 @@ public class QuarkusGrpcHandler extends GrpcHandler {
         Instance<InterfaceRegistrationResolver> resolvers = interfaceRegistrationResolvers;
         if (resolvers != null && !resolvers.isUnsatisfied()) {
             InterfaceRegistration registration = resolvers.get().resolve(TransportProtocol.GRPC, null);
-            if (registration != null && registration.versions().contains("1.1")) {
+            if (registration != null && registration.versions().contains(ProtocolVersions.V1_1)) {
                 // Startup has no caller identity. Read the configured cards without invoking secured RPC hooks.
                 AgentCardResolver resolver = AgentCardResolver.of(() -> CdiUtils.resolveDefault(agentCard),
                         () -> CdiUtils.resolveDefault(extendedAgentCard), agentCardRouter);
@@ -240,7 +241,8 @@ public class QuarkusGrpcHandler extends GrpcHandler {
             throw new IllegalStateException("Live gRPC fixture requires an explicitly registered tenant");
         }
         InterfaceRegistration fixtureRegistration = new InterfaceRegistration(TransportProtocol.GRPC,
-                liveFixtureEndpoint, AgentCardResolver.normalizeTenantForResolution(tenant), Set.of("1.1"), true, true);
+                liveFixtureEndpoint, AgentCardResolver.normalizeTenantForResolution(tenant),
+                Set.of(ProtocolVersions.V1_1), true, true);
         VersionRouter.requireTaskAuthority(fixtureRegistration, taskAuthority);
         return fixtureRegistration;
     }
@@ -356,7 +358,7 @@ public class QuarkusGrpcHandler extends GrpcHandler {
         VersionRouter.requireAvailableAdapters(registration);
         VersionRouter.requireTaskAuthority(registration, taskAuthority);
         InterfaceRegistration fixtureRegistration = new InterfaceRegistration(TransportProtocol.GRPC,
-                liveFixtureEndpoint, null, Set.of("1.1"), true, true);
+                liveFixtureEndpoint, null, Set.of(ProtocolVersions.V1_1), true, true);
         VersionRouter.requireAvailableAdapters(fixtureRegistration);
         VersionRouter.requireTaskAuthority(fixtureRegistration, taskAuthority);
         AgentCard publicCard = CdiUtils.resolveDefault(agentCard);

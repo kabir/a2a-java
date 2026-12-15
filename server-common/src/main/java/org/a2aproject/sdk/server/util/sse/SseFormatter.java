@@ -13,6 +13,7 @@ import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTaskPushNotificationConfig
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResponse;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendMessageResponse;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendStreamingMessageResponse;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 
 /**
  * Framework-agnostic utility for formatting A2A responses as Server-Sent Events (SSE).
@@ -64,7 +65,7 @@ public class SseFormatter {
      * @return SSE-formatted string (ready to write to HTTP response)
      */
     public static String formatResponseAsSSE(A2AResponse<?> response, long eventId) {
-        return formatResponseAsSSE(response, eventId, "1.0");
+        return formatResponseAsSSE(response, eventId, ProtocolVersions.V1_0);
     }
 
     /** Formats the response using the selected protocol's JSON field presence rules. */

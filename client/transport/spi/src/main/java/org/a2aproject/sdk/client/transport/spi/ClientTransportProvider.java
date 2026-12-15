@@ -6,6 +6,7 @@ import java.util.Set;
 import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 
 /**
  * Client transport provider interface.
@@ -17,7 +18,7 @@ public interface ClientTransportProvider<T extends ClientTransport, C extends Cl
      * the frozen 1.0 ordinary contract; supporting 1.1 requires explicit opt-in.
      */
     default Map<String, Set<ClientFeature>> capabilities() {
-        return Map.of("1.0", Set.of(ClientFeature.ORDINARY));
+        return Map.of(ProtocolVersions.V1_0, Set.of(ClientFeature.ORDINARY));
     }
 
     /**

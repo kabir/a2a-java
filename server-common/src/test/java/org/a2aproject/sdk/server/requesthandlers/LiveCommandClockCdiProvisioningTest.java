@@ -44,7 +44,7 @@ import org.jspecify.annotations.Nullable;
  * The CDI live-command clock seam of {@link DefaultRequestHandler#initConfig()}: an unambiguously
  * selected {@link LiveCommandClock} CDI bean keeps its verified attestation in the handler, an
  * absent bean keeps the fail-closed unattested default, and an ambiguous selection fails startup.
- * The programmatic builder path is covered by {@link Phase5LiveCommandTest} and is unaffected here.
+ * The programmatic builder path is covered by {@link LiveCommandTest} and is unaffected here.
  */
 class LiveCommandClockCdiProvisioningTest {
 

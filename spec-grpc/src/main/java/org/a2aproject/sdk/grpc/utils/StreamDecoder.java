@@ -19,12 +19,13 @@ import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.StreamError;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 
 /** Version-aware protobuf and JSON decoding for 1.0 and the pinned 1.1 RC. */
 public final class StreamDecoder {
 
-    private static final String V1_0 = "1.0";
-    private static final String V1_1 = "1.1";
+    private static final String V1_0 = ProtocolVersions.V1_0;
+    private static final String V1_1 = ProtocolVersions.V1_1;
     private static final Map<String, String> STREAM_VARIANTS = Map.of(
             "task", "task",
             "message", "message",

@@ -7,6 +7,7 @@ import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskQueryParams;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.jspecify.annotations.Nullable;
 
 /** Preflight checks for companion parameters whose semantics are not available on every selected path. */
@@ -26,7 +27,7 @@ final class ClientInputPolicy {
     static void validateSend(String version, SendInputParams params, AgentCard card, GenerationReliability reliability,
             @Nullable String boundTaskId) throws A2AClientException {
         validateSend(version, params, card);
-        if ("1.1".equals(version)) {
+        if (ProtocolVersions.V1_1.equals(version)) {
             reliability.requireGuardAllowed(params, boundTaskId);
         }
     }
@@ -40,15 +41,15 @@ final class ClientInputPolicy {
         if (params.lastSeenGeneration() == null) {
             return;
         }
-        if (!"1.1".equals(version)) {
+        if (!ProtocolVersions.V1_1.equals(version)) {
             throw new A2AClientException("Cursor observation requires protocol version 1.1");
         }
         reliability.requireGenerationRelianceAllowed(params.id(), "Cursor observation");
     }
 
     static void validateSend(String version, SendInputParams params, AgentCard card) throws A2AClientException {
-        boolean legacy = "1.0".equals(version);
-        if (!legacy && !"1.1".equals(version)) {
+        boolean legacy = ProtocolVersions.V1_0.equals(version);
+        if (!legacy && !ProtocolVersions.V1_1.equals(version)) {
             throw new A2AClientException("Unsupported selected protocol version: " + version);
         }
         if (legacy && !params.artifactUpdates().isEmpty()) {
@@ -71,18 +72,18 @@ final class ClientInputPolicy {
     static void validateTaskQuery(String version, TaskQueryParams params, GenerationReliability reliability)
             throws A2AClientException {
         if (params.currentGeneration() != null) {
-            if ("1.0".equals(version)) {
+            if (ProtocolVersions.V1_0.equals(version)) {
                 throw new A2AClientException("Current-generation task queries require protocol version 1.1");
             }
             reliability.requireGenerationRelianceAllowed(params.id(), "Current-generation task query");
         }
-        if ("1.0".equals(version) && params.timelineLength() != null) {
+        if (ProtocolVersions.V1_0.equals(version) && params.timelineLength() != null) {
             throw new A2AClientException("Timeline limits require protocol version 1.1");
         }
     }
 
     static void validateListTasks(String version, ListTasksParams params) throws A2AClientException {
-        if ("1.0".equals(version) && params.timelineLength() != null) {
+        if (ProtocolVersions.V1_0.equals(version) && params.timelineLength() != null) {
             throw new A2AClientException("Timeline limits require protocol version 1.1");
         }
     }
@@ -90,7 +91,7 @@ final class ClientInputPolicy {
     /** An explicit delivery version needs selected 1.1; selected 1.0 keeps rejecting it before any I/O. */
     static void validatePushNotificationConfig(String version, TaskPushNotificationConfig params)
             throws A2AClientException {
-        if ("1.0".equals(version) && params.protocolVersion() != null) {
+        if (ProtocolVersions.V1_0.equals(version) && params.protocolVersion() != null) {
             throw new A2AClientException("Push notification delivery-version selection requires protocol version 1.1");
         }
     }

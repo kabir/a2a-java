@@ -8,6 +8,7 @@ import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.TransportProtocol;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.jspecify.annotations.Nullable;
 
 public class JSONRPCTransportProvider implements ClientTransportProvider<JSONRPCTransport, JSONRPCTransportConfig> {
@@ -17,7 +18,8 @@ public class JSONRPCTransportProvider implements ClientTransportProvider<JSONRPC
 
     @Override
     public Map<String, Set<ClientFeature>> capabilities() {
-        return Map.of("1.0", Set.of(ClientFeature.ORDINARY), "1.1", ONE_ONE_CAPABILITIES);
+        return Map.of(ProtocolVersions.V1_0, Set.of(ClientFeature.ORDINARY),
+                ProtocolVersions.V1_1, ONE_ONE_CAPABILITIES);
     }
 
     @Override

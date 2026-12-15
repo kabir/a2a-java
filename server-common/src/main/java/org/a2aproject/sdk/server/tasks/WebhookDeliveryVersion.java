@@ -3,6 +3,7 @@ package org.a2aproject.sdk.server.tasks;
 import java.util.Set;
 
 import org.a2aproject.sdk.spec.InvalidParamsError;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -17,9 +18,10 @@ import org.jspecify.annotations.Nullable;
 public final class WebhookDeliveryVersion {
 
     /** The delivery version of a configuration that carries no version metadata. */
-    public static final String FALLBACK = "1.0";
+    public static final String FALLBACK = ProtocolVersions.V1_0;
 
-    private static final Set<String> SUPPORTED = Set.of("0.3", "1.0", "1.1");
+    private static final Set<String> SUPPORTED = Set.of(ProtocolVersions.V0_3, ProtocolVersions.V1_0,
+            ProtocolVersions.V1_1);
 
     private WebhookDeliveryVersion() {
     }

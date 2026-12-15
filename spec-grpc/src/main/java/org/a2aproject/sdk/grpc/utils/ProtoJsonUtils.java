@@ -16,6 +16,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
 import com.google.protobuf.MessageOrBuilder;
 import com.google.protobuf.util.JsonFormat;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.util.Assert;
 import org.a2aproject.sdk.util.HtmlEscapeUtils;
 import org.jspecify.annotations.Nullable;
@@ -80,12 +81,13 @@ public final class ProtoJsonUtils {
     /** Serializes a protobuf response while omitting Phase 2 fields from legacy JSON contracts. */
     public static String toJsonForVersion(JsonFormat.Printer printer, @Nullable MessageOrBuilder proto,
             String protocolVersion) throws InvalidProtocolBufferException {
-        if (!"0.3".equals(protocolVersion) && !"1.0".equals(protocolVersion) && !"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V0_3.equals(protocolVersion) && !ProtocolVersions.V1_0.equals(protocolVersion)
+                && !ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new IllegalArgumentException("Unsupported protocol version for protobuf JSON encoding: "
                     + protocolVersion);
         }
         String json = toJson(printer, proto);
-        if (proto == null || "1.1".equals(protocolVersion)) {
+        if (proto == null || ProtocolVersions.V1_1.equals(protocolVersion)) {
             return json;
         }
         JsonElement tree = JsonParser.parseString(json);

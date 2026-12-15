@@ -293,7 +293,7 @@ local refs. The index was empty. The original review's SHA-256 before this
 append was `7c060313f9b64d9efddaa8ab97739259e0b6af2ac19aecd81e4d8f9620e3e1bb`.
 The plan and phase summary contain stale T05 hold language from the earlier
 T04 checkpoint. The current assignments and recorded review dispositions govern.
-[Correction handoff](../handoffs/P3-T05-correction-1.md) ·
+[Correction 1 handoff — consolidated](../../phase-6/consolidation-manifest.md) ·
 [T04 final correction review](P3-T04-full-reactor-correction-review.md#fourth-follow-up-review--2026-11-20-1111-utc)
 
 | Candidate evidence | SHA-256 |
@@ -448,7 +448,7 @@ reports were archived before execution, and each run copied its own fresh
 Surefire XML and output based on a per-run marker. Source hashes matched the
 implementation handoff. The focused run recompiled server-common, including
 59 test source files.
-[Exact Maven selectors](../handoffs/P3-T05-correction-1.md#final-verification)
+[Exact Maven selectors — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Log | Finished UTC | Exit | Executed | Failures | Errors | Skips |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -523,7 +523,7 @@ Serving metadata was unavailable. The assigned worktree and branch remained
 at `81dac751c1ab1ce405fc579c2a4873559ad38813`; no descendant commits appeared
 in local refs. The index was empty. Prior review dispositions remain
 historical evidence. The plan and phase summary still carry stale T05 hold
-language from the earlier checkpoint. [Correction 2 handoff](../handoffs/P3-T05-correction-2.md)
+language from the earlier checkpoint. [Correction 2 handoff — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Candidate evidence | SHA-256 |
 | --- | --- |
@@ -610,7 +610,7 @@ were archived before the first run. Fresh reports for all runs were copied
 after separate timestamp markers. The plan run used incremental compilation.
 The production and focused test class timestamps postdate the reviewed source
 changes, and the probes exercised the new code on the fresh Surefire classpath.
-[Exact Maven commands](../handoffs/P3-T05-correction-2.md#verification-evidence)
+[Exact Maven commands — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Log | Finished UTC | Exit | Executed | Failures | Errors | Skips |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -680,7 +680,7 @@ Serving metadata was unavailable. HEAD was
 descendant commits appeared in local refs and the index was empty. The plan
 and phase summary still contain stale T05 hold language. The predecessor
 acceptance and prior review dispositions remain historical evidence.
-[Correction 3 handoff](../handoffs/P3-T05-correction-3.md)
+[Correction 3 handoff — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Candidate evidence | SHA-256 |
 | --- | --- |
@@ -763,7 +763,7 @@ at fork startup with zero tests. The installed agent passed its archive
 integrity check. The plan selector then passed with the corrected filename
 `byte-buddy-agent-1.18.8.jar`, using the same agent path as the five other
 commands. The tool output and first two fork failure logs are retained.
-[Recorded selectors](../handoffs/P3-T05-correction-3.md#verification-evidence)
+[Recorded selectors — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Log | Finished UTC | Exit | Executed | Failures | Errors | Skips |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -830,7 +830,7 @@ speed. Serving metadata was unavailable. HEAD was
 `81dac751c1ab1ce405fc579c2a4873559ad38813` on `support/a2a-1.1.0`, with no
 descendant commits in local refs and nothing staged. Prior dispositions
 remain historical evidence. The plan and phase summary still carry stale
-hold language from the T04 checkpoint. [Correction 4 handoff](../handoffs/P3-T05-correction-4.md)
+hold language from the T04 checkpoint. [Correction 4 handoff — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Candidate evidence | SHA-256 |
 | --- | --- |
@@ -902,7 +902,7 @@ run saved fresh XML and output using its own timestamp marker. The first
 selector recompiled 117 server-common production sources and 59 test sources.
 The historical red log contained two failures for the expected status-only
 traces. Those failures were absent from the fresh candidate runs.
-[Exact Maven commands](../handoffs/P3-T05-correction-4.md#verification-evidence)
+[Exact Maven commands — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Log | Finished UTC | Exit | Executed | Failures | Errors | Skips |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -960,7 +960,7 @@ speed. Serving metadata was unavailable. HEAD was
 `81dac751c1ab1ce405fc579c2a4873559ad38813` on `support/a2a-1.1.0`, with no
 descendant commits in local refs and nothing staged. Prior dispositions
 remain historical evidence. The plan and phase summary's old hold language
-predates the assigned T05 review. [Correction 5 handoff](../handoffs/P3-T05-correction-5.md)
+predates the assigned T05 review. [Correction 5 handoff — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Candidate evidence | SHA-256 |
 | --- | --- |
@@ -1033,7 +1033,7 @@ copied fresh XML and output after a per-run timestamp marker. Server-common
 used incremental compilation, and the dispatch classes' timestamps postdate
 the reviewed changes. The historical red log reproduced both mixed-wrapper
 failures, and the fresh focused selector confirmed their correction.
-[Exact Maven selectors](../handoffs/P3-T05-correction-5.md#verification-evidence)
+[Exact Maven selectors — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Log | Finished UTC | Exit | Executed | Failures | Errors | Skips |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1090,7 +1090,7 @@ speed. Serving metadata was unavailable. HEAD was
 `81dac751c1ab1ce405fc579c2a4873559ad38813` on `support/a2a-1.1.0`, with no
 descendant commits in local refs and nothing staged. Earlier dispositions
 remain historical evidence. The old T05 hold language in the plan and phase
-summary predates the current assignment. [Correction 6 handoff](../handoffs/P3-T05-correction-6.md)
+summary predates the current assignment. [Correction 6 handoff — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Candidate evidence | SHA-256 |
 | --- | --- |
@@ -1169,7 +1169,7 @@ ordinary-event isolation case for A07 and T05.
   copied fresh reports and output after its own timestamp marker. Incremental
   class timestamps postdate the reviewed source changes. The implementor's
   historical red log records both earlier artifact defects.
-  [Exact commands](../handoffs/P3-T05-correction-6.md#verification-evidence)
+  [Exact commands — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Log | Finished UTC | Exit | Executed | Failures | Errors | Skips |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1230,7 +1230,7 @@ speed. Serving metadata was unavailable. HEAD was
 `81dac751c1ab1ce405fc579c2a4873559ad38813` on `support/a2a-1.1.0`, with no
 descendant commits in local refs and nothing staged. Earlier dispositions are
 preserved. The plan and phase summary carry hold language from before the
-current assignment. [Correction 7 handoff](../handoffs/P3-T05-correction-7.md)
+current assignment. [Correction 7 handoff — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Candidate evidence | SHA-256 |
 | --- | --- |
@@ -1320,7 +1320,7 @@ copied-snapshot trace.
   per-run markers. Compilation was incremental, and the compiled dispatch
   classes postdate their source changes. The implementor's historical red
   log shows the exact two correction-6 reproductions.
-  [Handoff commands and evidence](../handoffs/P3-T05-correction-7.md#verification-evidence)
+  [Handoff commands and evidence — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Log | Finished UTC | Exit | Executed | Failures | Errors | Skips |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1387,7 +1387,7 @@ speed. Serving metadata was unavailable. HEAD was
 `81dac751c1ab1ce405fc579c2a4873559ad38813` on `support/a2a-1.1.0`, with no
 descendant commits in local refs and nothing staged. Earlier dispositions are
 preserved. The older plan and phase status hold language predates this
-assignment. [Correction 8 handoff](../handoffs/P3-T05-correction-8.md)
+assignment. [Correction 8 handoff — consolidated](../../phase-6/consolidation-manifest.md)
 
 | Candidate evidence | SHA-256 |
 | --- | --- |
@@ -1468,7 +1468,7 @@ rules alone cannot establish the call's forwarding intent.
   archived before the first run. Fresh XML and test output were copied after
   each run. The compiled changed classes postdate the reviewed source.
   The archived historical red log reproduced the two correction-7 findings.
-  [Exact commands](../handoffs/P3-T05-correction-8.md#verification-evidence)
+  [Exact commands — consolidated](../../phase-6/consolidation-manifest.md)
 - The prior stream, direct-response, opening-input, unary, and creation-race
   implementations are unchanged. Fresh retained checks cover queue admission
   and lifecycle, sender, replication, and eight binding assertions. The

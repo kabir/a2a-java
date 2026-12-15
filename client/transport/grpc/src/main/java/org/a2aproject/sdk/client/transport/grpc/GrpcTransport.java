@@ -85,6 +85,7 @@ import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskIdParams;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskQueryParams;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.spec.util.Utils;
 import org.a2aproject.sdk.util.InterceptorPayloads;
 import org.jspecify.annotations.Nullable;
@@ -161,7 +162,7 @@ public class GrpcTransport implements VersionedClientTransport {
         this.blockingStub = A2AServiceGrpc.newBlockingV2Stub(ownedChannel).withOption(OwnedGrpcChannel.VERSION_OPTION, protocolVersion);
         this.agentCard = agentCard;
         this.interceptors = interceptors;
-        this.liveFixtureEnabled = liveFixtureEnabled && "1.1".equals(protocolVersion);
+        this.liveFixtureEnabled = liveFixtureEnabled && ProtocolVersions.V1_1.equals(protocolVersion);
         Utils.validateTenant(agentInterface.tenant());
         this.agentTenant = normalizeTenant(agentInterface.tenant());
     }
@@ -188,7 +189,7 @@ public class GrpcTransport implements VersionedClientTransport {
 
     @Override
     public Set<ClientFeature> capabilities() {
-        if ("1.1".equals(protocolVersion)) {
+        if (ProtocolVersions.V1_1.equals(protocolVersion)) {
             return liveFixtureEnabled
                     ? Set.of(ClientFeature.ORDINARY, ClientFeature.GUARDED_INPUT, ClientFeature.ARTIFACT_INPUT,
                             ClientFeature.UNKNOWN_VARIANT_SKIP, ClientFeature.LIVE)
@@ -213,7 +214,7 @@ public class GrpcTransport implements VersionedClientTransport {
             @Nullable ClientCallContext context) {
         checkNotNullParam("params", params);
         checkNotNullParam("options", options);
-        if (!liveFixtureEnabled || !"1.1".equals(protocolVersion)) {
+        if (!liveFixtureEnabled || !ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("gRPC live sessions require the opt-in 1.1 fixture mode");
         }
         // T07b: openers may carry a message plus artifact updates, or target an existing task with
@@ -465,7 +466,7 @@ public class GrpcTransport implements VersionedClientTransport {
             @Nullable ClientCallContext context) {
         checkNotNullParam("request", request);
         checkNotNullParam("options", options);
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Task observation requires protocol version 1.1");
         }
         org.a2aproject.sdk.grpc.SubscribeToTaskRequest grpcRequest = ToProto.subscribeToTaskRequest(request)
@@ -601,28 +602,28 @@ public class GrpcTransport implements VersionedClientTransport {
     }
 
     private void requireOneOneInput(String operation) {
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException(operation + " requires protocol version 1.1");
         }
     }
 
     private void requireOneOneDecodedRead() {
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new UnsupportedOperationException("Decoded task reads require protocol version 1.1");
         }
     }
 
     private void requireSupportedTaskQuery(TaskQueryParams request) {
-        if (!"1.1".equals(protocolVersion) && request.currentGeneration() != null) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion) && request.currentGeneration() != null) {
             throw new UnsupportedOperationException("The currentGeneration query requires protocol version 1.1");
         }
-        if ("1.0".equals(protocolVersion) && request.timelineLength() != null) {
+        if (ProtocolVersions.V1_0.equals(protocolVersion) && request.timelineLength() != null) {
             throw new UnsupportedOperationException("Timeline limits require protocol version 1.1");
         }
     }
 
     private void requireSupportedListQuery(ListTasksParams request) {
-        if ("1.0".equals(protocolVersion) && request.timelineLength() != null) {
+        if (ProtocolVersions.V1_0.equals(protocolVersion) && request.timelineLength() != null) {
             throw new UnsupportedOperationException("Timeline limits require protocol version 1.1");
         }
     }
@@ -736,7 +737,7 @@ public class GrpcTransport implements VersionedClientTransport {
             if (response.hasMessage()) {
                 return FromProto.message(response.getMessage());
             } else if (response.hasTask()) {
-                if ("1.1".equals(protocolVersion)) {
+                if (ProtocolVersions.V1_1.equals(protocolVersion)) {
                     try {
                         return StreamDecoder.decodeSendResponse(response, protocolVersion).value();
                     } catch (IllegalArgumentException failure) {
@@ -762,7 +763,7 @@ public class GrpcTransport implements VersionedClientTransport {
         org.a2aproject.sdk.grpc.SendMessageRequest grpcRequest = createGrpcSendMessageRequest(tenantRequest, context);
         PayloadAndHeaders payloadAndHeaders = applyInterceptors(SEND_STREAMING_MESSAGE_METHOD,
                 grpcRequest, agentCard, context);
-        if ("1.1".equals(protocolVersion)) {
+        if (ProtocolVersions.V1_1.equals(protocolVersion)) {
             var effective = interceptedPayload(payloadAndHeaders, grpcRequest);
             TransportObservation observation = startObservation(SpiCallOptions.defaults(),
                     "Failed to send streaming message: ", observer ->
@@ -793,7 +794,7 @@ public class GrpcTransport implements VersionedClientTransport {
         try {
             A2AServiceBlockingV2Stub stubWithMetadata = createBlockingStubWithMetadata(context, payloadAndHeaders);
             org.a2aproject.sdk.grpc.Task response = stubWithMetadata.getTask(interceptedPayload(payloadAndHeaders, getTaskRequest));
-            if ("1.1".equals(protocolVersion)) {
+            if (ProtocolVersions.V1_1.equals(protocolVersion)) {
                 try {
                     return StreamDecoder.decodeTask(response, protocolVersion).task();
                 } catch (IllegalArgumentException failure) {
@@ -836,7 +837,7 @@ public class GrpcTransport implements VersionedClientTransport {
             A2AServiceBlockingV2Stub stubWithMetadata = createBlockingStubWithMetadata(context, payloadAndHeaders);
             org.a2aproject.sdk.grpc.ListTasksResponse grpcResponse = stubWithMetadata.listTasks(interceptedPayload(payloadAndHeaders, listTasksRequest));
 
-            if ("1.1".equals(protocolVersion)) {
+            if (ProtocolVersions.V1_1.equals(protocolVersion)) {
                 return StreamDecoder.decodeTaskList(grpcResponse, protocolVersion).value();
             }
             return new ListTasksResult(grpcResponse.getTasksList().stream().map(FromProto::task).toList(),
@@ -944,7 +945,7 @@ public class GrpcTransport implements VersionedClientTransport {
                 .build();
         PayloadAndHeaders payloadAndHeaders = applyInterceptors(SUBSCRIBE_TO_TASK_METHOD, grpcRequest, agentCard, context);
 
-        if ("1.1".equals(protocolVersion)) {
+        if (ProtocolVersions.V1_1.equals(protocolVersion)) {
             var effective = interceptedPayload(payloadAndHeaders, grpcRequest);
             TransportObservation observation = startObservation(SpiCallOptions.defaults(),
                     "Failed to subscribe to task: ", observer ->

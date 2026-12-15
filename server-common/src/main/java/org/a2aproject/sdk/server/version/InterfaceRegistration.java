@@ -8,6 +8,7 @@ import org.a2aproject.sdk.server.AgentCardResolver;
 import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.util.Assert;
 import org.jspecify.annotations.Nullable;
 
@@ -30,17 +31,17 @@ public record InterfaceRegistration(TransportProtocol binding, String endpoint, 
             throw new IllegalArgumentException("An endpoint and an explicit nonempty version set are required");
         }
         versions = Set.copyOf(versions);
-        if (!Set.of("0.3", "1.0", "1.1").containsAll(versions)) {
+        if (!Set.of(ProtocolVersions.V0_3, ProtocolVersions.V1_0, ProtocolVersions.V1_1).containsAll(versions)) {
             throw new IllegalArgumentException("Unsupported registered versions: " + versions);
         }
-        if (versions.contains("1.1") && !experimental) {
+        if (versions.contains(ProtocolVersions.V1_1) && !experimental) {
             throw new IllegalArgumentException("Incomplete A2A 1.1 requires an explicit experimental registration");
         }
-        if (privateFixture && (!experimental || !versions.equals(Set.of("1.1")))) {
+        if (privateFixture && (!experimental || !versions.equals(Set.of(ProtocolVersions.V1_1)))) {
             throw new IllegalArgumentException("A private fixture registration must expose only experimental 1.1");
         }
         tenant = AgentCardResolver.normalizeTenantForResolution(tenant);
-        if (tenant != null && versions.contains("0.3")) {
+        if (tenant != null && versions.contains(ProtocolVersions.V0_3)) {
             throw new IllegalArgumentException("Protocol 0.3 does not support tenant-qualified interfaces");
         }
     }

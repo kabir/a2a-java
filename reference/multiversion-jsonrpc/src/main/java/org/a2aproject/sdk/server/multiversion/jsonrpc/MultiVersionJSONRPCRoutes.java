@@ -24,6 +24,7 @@ import org.a2aproject.sdk.server.version.InterfaceRegistrationResolver;
 import org.a2aproject.sdk.spec.A2AError;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 
 @Singleton
 public class MultiVersionJSONRPCRoutes {
@@ -69,7 +70,8 @@ public class MultiVersionJSONRPCRoutes {
                         if (registration != null) {
                             VersionRouter.requireTaskAuthority(registration, taskAuthority);
                             registration.requireAvailableVersions(v03Routes.isResolvable()
-                                    ? Set.of("0.3", "1.0", "1.1") : Set.of("1.0", "1.1"));
+                                    ? Set.of(ProtocolVersions.V0_3, ProtocolVersions.V1_0, ProtocolVersions.V1_1)
+                                    : Set.of(ProtocolVersions.V1_0, ProtocolVersions.V1_1));
                             registration.select(version);
                             ctx.put(VersionRouter.REGISTRATION_KEY, registration);
                         }

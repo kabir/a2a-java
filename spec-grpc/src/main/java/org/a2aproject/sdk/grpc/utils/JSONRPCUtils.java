@@ -80,6 +80,7 @@ import org.a2aproject.sdk.spec.TaskNotFoundError;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
 import org.a2aproject.sdk.spec.util.ErrorDetail;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.spec.util.Utils;
 import org.jspecify.annotations.Nullable;
 
@@ -242,8 +243,8 @@ public class JSONRPCUtils {
     /** Parses 1.1 companion request wrappers while retaining the legacy parser for older versions. */
     public static A2ARequest<?> parseRequestBody(String body, @Nullable String tenant, String protocolVersion)
             throws A2AError, JsonMappingException, JsonProcessingException {
-        if (!"1.1".equals(protocolVersion)) {
-            if ("1.0".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
+            if (ProtocolVersions.V1_0.equals(protocolVersion)) {
                 validateVersion10Input(body, tenant);
             }
             return parseRequestBody(body, tenant);
@@ -1054,7 +1055,7 @@ public class JSONRPCUtils {
      * with {@code "1.1"} when the response is for a 1.1 peer.
      */
     public static String toJsonRPCResultResponse(@Nullable Object requestId, MessageOrBuilder builder) {
-        return toJsonRPCResultResponse(requestId, builder, "1.0");
+        return toJsonRPCResultResponse(requestId, builder, ProtocolVersions.V1_0);
     }
 
     /**
@@ -1068,7 +1069,7 @@ public class JSONRPCUtils {
     }
 
     public static String toJsonRPCListTasksResultResponse(@Nullable Object requestId, MessageOrBuilder builder) {
-        return toJsonRPCListTasksResultResponse(requestId, builder, "1.0");
+        return toJsonRPCListTasksResultResponse(requestId, builder, ProtocolVersions.V1_0);
     }
 
     public static String toJsonRPCListTasksResultResponse(@Nullable Object requestId,
@@ -1082,7 +1083,7 @@ public class JSONRPCUtils {
             output.beginObject();
             output.name("jsonrpc").value("2.0");
             JsonUtil.writeJsonRpcId(output, requestId);
-            String selectedVersion = protocolVersion == null ? "1.0" : protocolVersion;
+            String selectedVersion = protocolVersion == null ? ProtocolVersions.V1_0 : protocolVersion;
             validateResponseVersion(selectedVersion);
             rejectUnsupportedLegacyPayload(builder, selectedVersion);
             String resultValue = ProtoJsonUtils.toJsonForVersion(RESPONSE_PRINTER, builder, selectedVersion);
@@ -1104,14 +1105,15 @@ public class JSONRPCUtils {
     }
 
     private static void validateResponseVersion(String protocolVersion) {
-        if (!"0.3".equals(protocolVersion) && !"1.0".equals(protocolVersion) && !"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V0_3.equals(protocolVersion) && !ProtocolVersions.V1_0.equals(protocolVersion)
+                && !ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new IllegalArgumentException("Unsupported protocol version for protobuf JSON encoding: "
                     + protocolVersion);
         }
     }
 
     private static void rejectUnsupportedLegacyPayload(MessageOrBuilder builder, String protocolVersion) {
-        if ("1.1".equals(protocolVersion)) {
+        if (ProtocolVersions.V1_1.equals(protocolVersion)) {
             return;
         }
         String messageType = builder.getDescriptorForType().getName();

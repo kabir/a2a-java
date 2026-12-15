@@ -17,6 +17,7 @@ import org.a2aproject.sdk.grpc.utils.StreamDecodeResult;
 import org.a2aproject.sdk.grpc.utils.StreamDecoder;
 import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.StreamingEventKind;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.jspecify.annotations.Nullable;
 
 /** Handles legacy callbacks and the version-aware, cancellable Phase 2 gRPC read path. */
@@ -36,7 +37,7 @@ public class EventStreamObserver implements ClientResponseObserver<Object, Strea
             @Nullable Consumer<Throwable> errorHandler) {
         this.eventHandler = eventHandler;
         this.errorHandler = errorHandler;
-        this.protocolVersion = "1.0";
+        this.protocolVersion = ProtocolVersions.V1_0;
         this.observation = null;
         this.cancellationRequested = new AtomicBoolean();
         this.beforePublish = null;

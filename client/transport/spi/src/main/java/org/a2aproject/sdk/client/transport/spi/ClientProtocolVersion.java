@@ -6,17 +6,18 @@ import java.util.Map;
 import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 
 /** Pure client selection and request-header policy, shared by built-in bindings. */
 public final class ClientProtocolVersion {
-    public static final String DEFAULT = "1.1";
+    public static final String DEFAULT = ProtocolVersions.V1_1;
     private static final String VERSION_HEADER = "A2A-Version";
 
     private ClientProtocolVersion() {
     }
 
     public static String validate(String version) {
-        if (!"1.0".equals(version) && !"1.1".equals(version)) {
+        if (!ProtocolVersions.V1_0.equals(version) && !ProtocolVersions.V1_1.equals(version)) {
             throw new IllegalArgumentException("Shared clients require exact protocol version 1.0 or 1.1: " + version);
         }
         return version;

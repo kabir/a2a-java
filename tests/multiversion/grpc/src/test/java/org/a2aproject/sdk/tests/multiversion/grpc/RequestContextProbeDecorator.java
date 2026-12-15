@@ -60,7 +60,7 @@ public abstract class RequestContextProbeDecorator implements RequestHandler {
                 lastOpener = opener;
                 LiveOpenResult result = exchange.open(opener);
                 if (exchange.isBound()) {
-                    Phase5GrpcLiveWireProbe.attached(opener, result.taskId());
+                    GrpcLiveWireProbe.attached(opener, result.taskId());
                 }
                 return result;
             }
@@ -87,7 +87,7 @@ public abstract class RequestContextProbeDecorator implements RequestHandler {
                 } finally {
                     LiveOpenParams opener = lastOpener;
                     if (opener != null) {
-                        Phase5GrpcLiveWireProbe.exchangeReleased(opener);
+                        GrpcLiveWireProbe.exchangeReleased(opener);
                     }
                 }
             }

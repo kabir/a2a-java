@@ -56,6 +56,7 @@ import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskMessageUpdateEvent;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -253,8 +254,9 @@ public class BasePushNotificationSender implements PushNotificationSender, Order
             StreamingEventKind legacySummary = TaskProposalDispatchContext.claimLegacySummary(event, taskSnapshot,
                     this)
                     ? taskSnapshot : null;
-            return dispatchConfigs(taskId, taskSnapshot, configs, versionsByConfigId, pushConfig ->
-                    "1.1".equals(versionsByConfigId.getOrDefault(pushConfig.id(), "1.0")) ? event : legacySummary);
+            return dispatchConfigs(taskId, taskSnapshot, configs, versionsByConfigId,
+                    pushConfig -> ProtocolVersions.V1_1.equals(versionsByConfigId
+                            .getOrDefault(pushConfig.id(), ProtocolVersions.V1_0)) ? event : legacySummary);
         }
         return dispatchConfigs(taskId, taskSnapshot, configs, versionsByConfigId, ignored -> event);
     }
@@ -269,11 +271,13 @@ public class BasePushNotificationSender implements PushNotificationSender, Order
         }
         Map<String, String> versionsByConfigId = configStore.getProtocolVersions(taskId);
         if (TaskProposalDispatchContext.contains(event, taskSnapshot)) {
-            return dispatchConfigs(taskId, taskSnapshot, configs, versionsByConfigId, pushConfig ->
-                    "1.1".equals(versionsByConfigId.getOrDefault(pushConfig.id(), "1.0")) ? event : null);
+            return dispatchConfigs(taskId, taskSnapshot, configs, versionsByConfigId,
+                    pushConfig -> ProtocolVersions.V1_1.equals(versionsByConfigId
+                            .getOrDefault(pushConfig.id(), ProtocolVersions.V1_0)) ? event : null);
         }
-        return dispatchConfigs(taskId, taskSnapshot, configs, versionsByConfigId, pushConfig ->
-                "1.1".equals(versionsByConfigId.getOrDefault(pushConfig.id(), "1.0")) ? event : taskSnapshot);
+        return dispatchConfigs(taskId, taskSnapshot, configs, versionsByConfigId,
+                pushConfig -> ProtocolVersions.V1_1.equals(versionsByConfigId
+                        .getOrDefault(pushConfig.id(), ProtocolVersions.V1_0)) ? event : taskSnapshot);
     }
 
     /** Selects one legacy Task summary or the complete canonical 1.1 batch per webhook config. */
@@ -291,8 +295,8 @@ public class BasePushNotificationSender implements PushNotificationSender, Order
             StreamingEventKind event = batch.events().get(index);
             boolean firstEvent = index == 0;
             boolean eventDelivered = dispatchConfigs(taskId, taskSnapshot, configs, versionsByConfigId, pushConfig -> {
-                String version = versionsByConfigId.getOrDefault(pushConfig.id(), "1.0");
-                if ("1.1".equals(version)) {
+                String version = versionsByConfigId.getOrDefault(pushConfig.id(), ProtocolVersions.V1_0);
+                if (ProtocolVersions.V1_1.equals(version)) {
                     return event;
                 }
                 return firstEvent ? taskSnapshot : null;
@@ -343,8 +347,8 @@ public class BasePushNotificationSender implements PushNotificationSender, Order
                     if (nanoTime.getAsLong() >= deadlineNanos) {
                         return false;
                     }
-                    String version = versionsByConfigId.getOrDefault(config.id(), "1.0");
-                    StreamingEventKind projected = "1.1".equals(version)
+                    String version = versionsByConfigId.getOrDefault(config.id(), ProtocolVersions.V1_0);
+                    StreamingEventKind projected = ProtocolVersions.V1_1.equals(version)
                             ? event : taskProposal ? eventIndex == 0 ? taskSnapshot : null : event;
                     if (projected != null) {
                         boolean sent = dispatchNotification(projected, taskSnapshot, config, versionsByConfigId,
@@ -381,8 +385,8 @@ public class BasePushNotificationSender implements PushNotificationSender, Order
                 if (nanoTime.getAsLong() >= deadlineNanos) {
                     return false;
                 }
-                String version = versionsByConfigId.getOrDefault(config.id(), "1.0");
-                if ("1.1".equals(version)) {
+                String version = versionsByConfigId.getOrDefault(config.id(), ProtocolVersions.V1_0);
+                if (ProtocolVersions.V1_1.equals(version)) {
                     continue;
                 }
                 boolean sent = dispatchNotification(snapshot, snapshot, config, versionsByConfigId,
@@ -406,8 +410,9 @@ public class BasePushNotificationSender implements PushNotificationSender, Order
         }
         Map<String, String> versionsByConfigId = configStore.getProtocolVersions(taskId);
         return dispatchConfigs(taskId, taskSnapshot, configs, versionsByConfigId, pushConfig -> {
-            String version = versionsByConfigId.getOrDefault(pushConfig.id(), "1.0");
-            return "0.3".equals(version) || "1.0".equals(version) ? taskSnapshot : null;
+            String version = versionsByConfigId.getOrDefault(pushConfig.id(), ProtocolVersions.V1_0);
+            return ProtocolVersions.V0_3.equals(version) || ProtocolVersions.V1_0.equals(version) ? taskSnapshot
+                    : null;
         });
     }
 
@@ -772,12 +777,12 @@ public class BasePushNotificationSender implements PushNotificationSender, Order
                                           @Nullable AtomicBoolean uncertainAttempt) {
         String version = versionsByConfigId.get(pushInfo.id());
         if (version == null) {
-            version = "1.0";
+            version = ProtocolVersions.V1_0;
         }
         ServerVersionPolicy policy = switch (version) {
-            case "0.3" -> ServerVersionPolicy.V0_3;
-            case "1.0" -> ServerVersionPolicy.V1_0;
-            case "1.1" -> ServerVersionPolicy.V1_1;
+            case ProtocolVersions.V0_3 -> ServerVersionPolicy.V0_3;
+            case ProtocolVersions.V1_0 -> ServerVersionPolicy.V1_0;
+            case ProtocolVersions.V1_1 -> ServerVersionPolicy.V1_1;
             default -> null;
         };
         if (policy == null) {
@@ -804,7 +809,7 @@ public class BasePushNotificationSender implements PushNotificationSender, Order
         String token = pushInfo.token();
 
         String body;
-        if ("0.3".equals(version)) {
+        if (ProtocolVersions.V0_3.equals(version)) {
             PushNotificationPayloadFormatter formatter = formattersByVersion.get(version);
             if (formatter == null) {
                 LOGGER.error("No webhook formatter is registered for protocol version {}", version);

@@ -11,6 +11,7 @@ import org.a2aproject.sdk.server.tasks.TaskAuthorityCapabilities.Scope;
 import org.a2aproject.sdk.server.tasks.TaskAuthorityCapabilities.WebhookDispatch;
 import org.a2aproject.sdk.server.version.InterfaceRegistration;
 import org.a2aproject.sdk.server.version.InterfaceRegistrationResolver;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.util.Assert;
 
 /**
@@ -178,7 +179,7 @@ public final class TaskAuthorityConfiguration {
         Assert.checkNotNullParam("delegate", delegate);
         return (binding, tenant) -> {
             InterfaceRegistration registration = delegate.resolve(binding, tenant);
-            if (registration != null && registration.versions().contains("1.1")) {
+            if (registration != null && registration.versions().contains(ProtocolVersions.V1_1)) {
                 requireVersion11();
             }
             return registration;

@@ -54,6 +54,7 @@ import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
 import org.a2aproject.sdk.spec.TaskMessageUpdateEvent;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.jspecify.annotations.Nullable;
 
 /** One generated gRPC duplex call for the opt-in process-local 1.1 live fixture. */
@@ -124,7 +125,7 @@ final class GrpcLiveSession implements TransportLiveSession {
 
     void start() {
         try {
-            EventStreamObserver decoder = new EventStreamObserver("1.1", observation,
+            EventStreamObserver decoder = new EventStreamObserver(ProtocolVersions.V1_1, observation,
                     cancellationRequested, this::recordEvidenceBeforePublication);
             ClientResponseObserver<StreamRequest, StreamResponse> responseObserver = new ClientResponseObserver<>() {
                 @Override
@@ -320,7 +321,7 @@ final class GrpcLiveSession implements TransportLiveSession {
         mergeHeaders(frozen, authenticationHeaders);
         Map<String, String> normalized = new LinkedHashMap<>();
         frozen.forEach((name, value) -> normalized.put(name, value));
-        normalized.put("A2A-Version", "1.1");
+        normalized.put("A2A-Version", ProtocolVersions.V1_1);
         return Collections.unmodifiableMap(normalized);
     }
 

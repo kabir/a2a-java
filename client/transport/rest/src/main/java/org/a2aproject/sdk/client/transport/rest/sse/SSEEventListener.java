@@ -22,6 +22,7 @@ import org.a2aproject.sdk.grpc.utils.ProtoUtils;
 import org.a2aproject.sdk.grpc.utils.StreamDecodeResult;
 import org.a2aproject.sdk.grpc.utils.StreamDecoder;
 import org.a2aproject.sdk.spec.StreamingEventKind;
+import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -43,7 +44,7 @@ public class SSEEventListener extends AbstractSSEEventListener {
     public SSEEventListener(String protocolVersion, TransportObservation observation) {
         super(observation);
         this.protocolVersion = ClientProtocolVersion.validate(protocolVersion);
-        if (!"1.1".equals(protocolVersion)) {
+        if (!ProtocolVersions.V1_1.equals(protocolVersion)) {
             throw new IllegalArgumentException("Raw REST SSE observations require protocol version 1.1");
         }
     }

@@ -42,9 +42,9 @@ public class MultiInstanceReplicationAgentExecutor implements LiveAgentExecutor 
         int hold = text.indexOf(HOLD_PREFIX);
         if (hold >= 0) {
             String name = text.substring(hold + HOLD_PREFIX.length()).trim().split("\\s+")[0];
-            Phase3Instrumentation.trace("executor-hold", name);
-            Phase3Instrumentation.pass(Phase3Instrumentation.EXECUTOR, name);
-            Phase3Instrumentation.trace("executor-emit", name);
+            ClusterInstrumentation.trace("executor-hold", name);
+            ClusterInstrumentation.pass(ClusterInstrumentation.EXECUTOR, name);
+            ClusterInstrumentation.trace("executor-emit", name);
         }
 
         if (shouldClose) {
@@ -62,14 +62,14 @@ public class MultiInstanceReplicationAgentExecutor implements LiveAgentExecutor 
     @Override
     public void executeLive(RequestContext context, AgentEmitter agentEmitter, LiveInputSession session)
             throws A2AError {
-        Phase3Instrumentation.trace("live-ready", "task=" + context.getTaskId());
+        ClusterInstrumentation.trace("live-ready", "task=" + context.getTaskId());
         session.markReady();
         Optional<LiveInput> next;
         try {
             next = session.read().toCompletableFuture().join();
         } catch (RuntimeException failure) {
             // Session ended before the first input: the live exchange closes without executor output.
-            Phase3Instrumentation.trace("live-session-ended", "task=" + context.getTaskId() + " "
+            ClusterInstrumentation.trace("live-session-ended", "task=" + context.getTaskId() + " "
                     + failure.getClass().getSimpleName());
             return;
         }
@@ -77,15 +77,15 @@ public class MultiInstanceReplicationAgentExecutor implements LiveAgentExecutor 
             LiveInput delivered = next.orElseThrow();
             Message message = delivered.input().message();
             String text = message == null ? "" : textOf(message);
-            Phase3Instrumentation.trace("live-delivered", "task=" + context.getTaskId()
+            ClusterInstrumentation.trace("live-delivered", "task=" + context.getTaskId()
                     + (message == null ? " artifact-only" : " message-id=" + message.messageId()));
 
             int hold = text.indexOf(HOLD_PREFIX);
             if (hold >= 0) {
                 String name = text.substring(hold + HOLD_PREFIX.length()).trim().split("\\s+")[0];
-                Phase3Instrumentation.trace("live-hold", name);
-                Phase3Instrumentation.pass(Phase3Instrumentation.EXECUTOR, name);
-                Phase3Instrumentation.trace("live-hold-emit", name);
+                ClusterInstrumentation.trace("live-hold", name);
+                ClusterInstrumentation.pass(ClusterInstrumentation.EXECUTOR, name);
+                ClusterInstrumentation.trace("live-hold-emit", name);
             }
             if (text.toLowerCase().contains("close")) {
                 agentEmitter.complete();
@@ -95,7 +95,7 @@ public class MultiInstanceReplicationAgentExecutor implements LiveAgentExecutor 
             try {
                 next = session.read().toCompletableFuture().join();
             } catch (RuntimeException failure) {
-                Phase3Instrumentation.trace("live-session-ended", "task=" + context.getTaskId() + " "
+                ClusterInstrumentation.trace("live-session-ended", "task=" + context.getTaskId() + " "
                         + failure.getClass().getSimpleName());
                 return;
             }
