@@ -119,6 +119,34 @@ TaskView view = observation.currentView();
 
 Cancelling or closing the observation only detaches the local read. The client never resends or rebases a request after a mismatch, timeout or uncertain outcome. A typed mismatch is returned to the caller.
 
+### Input outcomes and their evidence
+
+An input submitted to a live session is reported as an `InputOutcome`: a `Kind`
+of `NOT_SENT`, `REJECTED`, `COMMITTED` or `INDETERMINATE`, paired with an
+`Evidence` level of `NONE`, `PRE_DISPATCH`, `EXACT_MESSAGE_UPDATE`,
+`EXACT_REQUEST_ACKNOWLEDGEMENT` or `EXACT_REQUEST_REJECTION`, plus the task ID,
+protocol reference and cause where they are known:
+
+- `NOT_SENT` — the input never left the client (for example it expired while
+  queued, with a `TimeoutException` cause; evidence `PRE_DISPATCH` when the
+  deadline was observed before dispatch).
+- `REJECTED` — the server rejected the input; `EXACT_REQUEST_REJECTION` is
+  exact evidence naming this input.
+- `COMMITTED` — the input is proven committed server-side; a message-only
+  input can commit with `EXACT_MESSAGE_UPDATE` (an authoritative update event
+  for the exact message) or `EXACT_REQUEST_ACKNOWLEDGEMENT` (an opening
+  acknowledgement).
+- `INDETERMINATE` — no exact evidence is available for this input shape.
+
+At the pinned 1.1-RC revision `78e1d6a1…` there is **no mandatory per-update or
+whole-batch receipt**, and `artifactId` is not a request correlation token
+(it identifies a mutable artifact, not an individual chunk or append). For a
+mixed message+artifact batch or an artifact-only/chunk input, no exact
+positive evidence exists at the pin: the handle stays `INDETERMINATE` **by
+design**, even when the input commits server-side. This is a protocol
+boundary, not an SDK limitation; do not treat a later authoritative event or a
+current task snapshot as proof of a particular ambiguous input.
+
 Selected 1.1 also accepts `timelineLength` on task queries. A selected 1.0 server rejects it:
 
 ```java
@@ -142,8 +170,62 @@ TaskObservation stream = client.observeTask(new ObserveTaskParams("task-1234", 7
 - `pollTask` returns one `Task` and then completes. Hitting the server's maximum wait returns the unchanged task, which is not an error; call again with the generation you now hold. Cancelling the observation detaches the local call only; it never cancels the task.
 - The local limit of `pollTask` is 90 seconds (`SpiCallOptions.DEFAULT_LONG_POLL_TIMEOUT`), above the default server wait of 30 seconds. A server configured with `a2a.long-poll.max-wait.millis` above about 85 seconds ends the poll with a deadline failure on the client. `Client.getTask` with `currentGeneration` uses the blocking read, which has no local deadline on the REST and gRPC transports; prefer `pollTask`.
 - A server that is at its waiter capacity (`a2a.long-poll.max-waiters`) fails the poll with an `InternalError`. It is not a task failure: retry later or read without `currentGeneration`.
-- `observeTask` needs streaming on both sides. The server replays strictly after the cursor only if its node-local, in-memory committed event log still holds that range; otherwise (expired, unknown, above the current generation, other node, restart) the stream starts with the current snapshot. A terminal task is rejected.
+- `observeTask` needs streaming on both sides. The server replays strictly after the cursor only if its node-local, in-memory committed event log still holds that range; otherwise (expired, unknown, above the current generation, other node, restart) the stream starts with the current snapshot. A terminal task is rejected. A retained cursor also changes what an attach may do — see [Silent retained-cursor attach and the cursorless-reattach workaround](#silent-retained-cursor-attach-and-the-cursorless-reattach-workaround).
 - `currentGeneration` and `lastSeenGeneration` are rejected locally for a selected 1.0 client (the 0.3 compatibility client has neither field), and the client never falls back to an established call that would silently drop them. A custom `VersionedClientTransport` must override `getTaskAsync`/`getTaskDecoded` and `observe` to carry them; see its Javadoc.
+
+### Silent retained-cursor attach and the cursorless-reattach workaround
+
+A `subscribe` attach that carries a retained `lastSeenGeneration` cursor is
+**silent**: it reaches readiness with `ViewSync.NO_BASELINE` (no opening `Task`
+snapshot is sent) and it **has no permission to send**. A queued input on such
+an attach expires as `NOT_SENT` with `PRE_DISPATCH` evidence (a
+`TimeoutException` cause) and never reaches the executor — the send gate is
+closed by proven task binding, not by transport headers.
+
+A caller who needs to send after resuming with a cursor must use the
+cursorless-reattach workaround:
+
+1. Explicitly close the retained-cursor attach.
+2. Reattach **without** a cursor and await the opening `Task` (the session
+   synchronizes, `ViewSync.SYNCHRONIZED`, with an authoritative baseline).
+3. Submit the new input — it commits with `EXACT_MESSAGE_UPDATE` evidence and
+   is delivered to the executor exactly once.
+
+An opening `subscribe` without input creates no input handle; only a reattach
+with a fresh input creates one.
+
+There is also a **cursor/snapshot tension** at the pin: a set
+`lastSeenGeneration` forbids an opening `Task` snapshot (the server replays
+after the cursor instead), while an unavailable cursor requires one. The
+combined edge — which rule wins when both apply — is unspecified at the pinned
+RC revision `78e1d6a1…`; it is recorded here as a limitation, not resolved in
+prose.
+
+### Live input is fixture-only
+
+Live duplex input is exercised only through the SDK's **opt-in test fixtures**:
+the `a2a.test.live-command.*` family (enabled via
+`a2a.test.live-command.enabled`, effective only under the
+`a2a.test.phase5-live-fixture` opt-in). There is no supported production HTTP
+live binding: at the RC pin there is no rule for distinguishing an opening
+live exchange from a short uplink call on the same task, and no cross-exchange
+association for request-local rejections (upstream issue #2415 is open). The
+JPA durable LIVE admission stays disabled in production. Do not infer an
+advertised `ClientFeature.LIVE` for REST or JSON-RPC — those transports do not
+advertise live support.
+
+> **Limitation — live input at the RC pin.** Live duplex input is exercised
+> only through the SDK's opt-in test fixtures; there is no supported production
+> HTTP live binding. The RC pin provides no rule for distinguishing an opening
+> live exchange from a short uplink call on the same task, no cross-exchange
+> association for request-local rejections (upstream issue #2415 open), and no
+> mandatory per-update or whole-batch receipt: a mixed message+artifact or
+> artifact-only/chunk input stays `INDETERMINATE` on the public handle even
+> when it commits server-side, and exact positive outcomes for those shapes
+> are unavailable. The silent retained-cursor attach is ready without a
+> baseline and cannot send; use the cursorless reattach workaround documented
+> above. These boundaries follow the pinned RC revision `78e1d6a1…`; later
+> upstream development is not part of this behavior.
 
 ## Push Notifications
 

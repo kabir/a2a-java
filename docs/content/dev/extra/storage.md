@@ -189,6 +189,41 @@ corrupt (`TaskSerializationException`) and is never re-initialized to generation
 missing webhook lane at the accepted Task generation plus one, including T09-marked rows with no lane, and preserves any
 already existing cursor or active claim.
 
+**Guarded execution-owner cohort and recovery.** The guarded JPA execution-owner
+cohort is gated by `a2a.execution.live-cohort.enabled` (default `false`; all
+handlers sharing the store must use the same setting before serving traffic).
+When the cohort is active, the **request handler boots the expired-owner
+scanner** — no external scheduler or manual step is needed — and expiry is
+**rechecked against PostgreSQL time** under the owner anchor, so a node with a
+skewed JVM clock cannot extend or shorten an expiry. Recovery reconciles the
+recorded owner through **exact fencing** with **no second executor
+invocation**: an expired owner is fenced exactly once and the task is never
+re-executed by the recovery path. **New durable LIVE admission remains
+disabled** in production; the cohort guards writes and recovery, it does not
+expose live input.
+
+Guarded recovery has an **attested-clock prerequisite**: admission paths that
+need synchronization health require a `LiveCommandClock` whose health is
+attested, and the SDK's default clock fails closed (see
+[Configuration — Cluster live-command clocks](../configuration.md#cluster-live-command-clocks-fixture-only-cohort)).
+Deployed failover and production clock attestation remain unproved: neither
+is established by the upgrade procedure above, and neither is implied by a
+passing authority-topology check.
+
+> **Limitation — live input at the RC pin.** Live duplex input is exercised
+> only through the SDK's opt-in test fixtures; there is no supported production
+> HTTP live binding. The RC pin (`78e1d6a1…`) provides no rule for
+> distinguishing an opening live exchange from a short uplink call on the same
+> task, no cross-exchange association for request-local rejections (upstream
+> issue #2415 open), and no mandatory per-update or whole-batch receipt: a
+> mixed message+artifact or artifact-only/chunk input stays `INDETERMINATE` on
+> the public handle even when it commits server-side, and exact positive
+> outcomes for those shapes are unavailable. The silent retained-cursor attach
+> is ready without a baseline and cannot send; the cursorless reattach
+> workaround is documented in the
+> [Client Guide](../client.md#silent-retained-cursor-attach-and-the-cursorless-reattach-workaround).
+> Later upstream development is not part of this behavior.
+
 ### Webhook dispatch lane and availability
 
 The server records an ordered webhook cursor separately from the task mutation row. New canonical tasks start at generation
@@ -232,7 +267,8 @@ per-tenant, any binding) that includes version `1.1`, and any request for `1.1` 
 multiversion routes) and the public and per-tenant agent-card endpoints of the REST and JSON-RPC routes. A failed check
 raises `IllegalStateException` listing every violation: at startup for the default registration (single-version REST,
 JSON-RPC and gRPC), and on each request or card fetch for a dynamically resolved tenant. Nothing is narrowed or retried:
-a rejected registration is reported as a whole and never served as `{0.3, 1.0}` instead. Because the whole registration
+a rejected registration is reported as a whole and is never narrowed to serve only protocol versions 0.3 and 1.0
+instead. Because the whole registration
 is rejected, a `0.3` or `1.0` request on an endpoint whose registration also lists `1.1` fails too while the topology is
 inconsistent. Registrations without `1.1`, and a custom legacy `TaskStore` with legacy-only registrations, are never
 checked and keep working.

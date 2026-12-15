@@ -36,6 +36,16 @@ Includes everything from the SDK BOM plus the Quarkus BOM (complete Quarkus plat
 
 ## Usage
 
+### Pinning an exact version
+
+Import a BOM with a fixed `<version>` of a released SDK build — never a version
+range (`[1.0.0,2.0.0)` and similar) and never a `SNAPSHOT`. The BOM import pins
+every managed artifact at once, and the `compat-0.3` and multi-version
+(reference-multiversion-*) artifacts carry the **same version** as the core
+modules, so one fixed version covers the whole SDK including the compatibility
+layer. See [Getting Started](getting-started#sdk-release-support) for the
+release-line support policy and the runtime protocol pin.
+
 ### SDK BOM (Any Framework)
 
 ```xml

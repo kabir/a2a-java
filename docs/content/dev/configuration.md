@@ -32,9 +32,17 @@ a2a.executor.max-pool-size=50
 a2a.executor.keep-alive-seconds=60
 
 # Queue capacity for pending tasks (default: 100)
-# When the queue is full, new threads are created up to max-pool-size
+# Saturation is growth-then-reject: a full queue first grows the pool with new
+# threads up to max-pool-size; only once the maximum pool is reached is an
+# ordinary call rejected. This is not a plain admission bound.
 a2a.executor.queue-capacity=100
 ```
+
+The executor grows before it rejects: a full queue first causes new threads to
+be created up to `a2a.executor.max-pool-size`, and only once the maximum pool
+size is reached is an ordinary call rejected. Sizing `queue-capacity` lower
+makes the pool grow to `max-pool-size` sooner; it does not cap concurrent
+calls at `queue-capacity`.
 
 ### Blocking Call Timeouts
 
@@ -274,6 +282,96 @@ behavior shared with subscribe).
   A custom `PushNotificationConfigStore` must implement the two-argument
   `setInfo(config, protocolVersion)` to persist a version other than 1.0; a store that implements only the one-argument
   method keeps working but never persists, and so never delivers in, a non-1.0 version.
+
+### Cluster live-command clocks (fixture-only cohort)
+
+```properties
+# Guarded JPA execution-owner cohort (default: false)
+# All handlers sharing the store must use the same setting before serving traffic.
+a2a.execution.live-cohort.enabled=false
+```
+
+The guarded cohort is the JPA execution-owner cohort described in
+[Storage](extra/storage.md#upgrading-shared-task-storage-to-a2a-11-drain-fence-migrate)
+and the [Server Guide](server#custom-task-stores-and-emitter-patterns-optional).
+It exists to support the SDK's **test fixtures**; production applications boot
+with the property absent and keep the disabled live cohort and the unmodified
+JPA defaults. When the cohort is active, the request handler boots the
+expired-owner scanner and rechecks expiry against **PostgreSQL time** under
+the owner anchor; recovery reconciles the recorded owner through exact
+fencing with no second executor invocation; and **new durable LIVE admission
+remains disabled** in production.
+
+Cluster live-command expiry uses a `LiveCommandClock` (programmatic — there is
+no configuration property). The clock reports the node's synchronized UTC
+estimate, a monotonic sample for local bounds, its synchronization health and
+a per-node uncertainty bound. The **default JVM UTC clock never reports
+synchronization health**: it keeps reading UTC and the monotonic clock for
+local time and bounded local timeouts, but it **fails closed** for new
+remote-command admission that requires attestation and **suspends clock-based
+eviction** while health is unavailable. A deployment that needs live-command
+admission must inject a clock backed by an authoritative
+time-synchronization provider; the SDK provides **no production time
+attestation**.
+
+CDI-installed handlers may use **one explicitly supplied deployment clock**:
+an unambiguously selected `LiveCommandClock` bean is used as-is; an absent bean
+keeps the fail-closed unattested default; an **ambiguous injection fails
+startup** instead of guessing which clock attests the node. The programmatic
+builder path (`DefaultRequestHandler.builder().liveCommandClock(...)`) is
+unaffected by CDI.
+
+> **Limitation — live input at the RC pin.** Live duplex input is exercised
+> only through the SDK's opt-in test fixtures; there is no supported production
+> HTTP live binding. The RC pin (`78e1d6a1…`) provides no rule for
+> distinguishing an opening live exchange from a short uplink call on the same
+> task, no cross-exchange association for request-local rejections (upstream
+> issue #2415 open), and no mandatory per-update or whole-batch receipt: a
+> mixed message+artifact or artifact-only/chunk input stays `INDETERMINATE` on
+> the public handle even when it commits server-side, and exact positive
+> outcomes for those shapes are unavailable. The silent retained-cursor attach
+> is ready without a baseline and cannot send; the cursorless reattach
+> workaround is documented in the
+> [Client Guide](client#silent-retained-cursor-attach-and-the-cursorless-reattach-workaround).
+> Later upstream development is not part of this behavior.
+
+### Live fixture options (test-only)
+
+These properties exist **only** for the SDK's opt-in test fixtures. They are
+**not a production capability**: every knob is inert unless the test run sets
+`a2a.test.phase5-live-fixture=true`, production applications boot with all of
+them absent, and none of them exposes live input over HTTP. Operators
+searching for them should treat their presence in a production configuration
+as a misconfiguration.
+
+```properties
+# Master opt-in for the Phase 5 live fixture profile (default: false)
+a2a.test.phase5-live-fixture=false
+
+# Private mutual-TLS command lane; effective only under the opt-in above
+a2a.test.live-command.enabled=false
+a2a.test.live-command.node-id=            # falls back to a2a.test.node-id, then "node"
+a2a.test.live-command.port=
+a2a.test.live-command.keystore=
+a2a.test.live-command.keystore-password=
+a2a.test.live-command.truststore=
+a2a.test.live-command.truststore-password=
+a2a.test.live-command.peers=              # nodeId=https://host:port entries
+a2a.test.live-command.fingerprints=       # fingerprint=nodeId allowlist entries
+a2a.test.live-command.inbound-lane=8
+a2a.test.live-command.cache-capacity=64
+a2a.test.live-command.reply-wait-seconds=60
+
+# Fixture administration
+a2a.test.node-id=                          # node identity for fixture admin routes
+a2a.test.bootstrap-epoch=false             # epoch activate+migrateAll test route;
+                                           # requires a2a.task-store.writer-epoch
+```
+
+`a2a.test.live-command.enabled` is the family's enable toggle: the private
+command lane exists only when it is `true` **and**
+`a2a.test.phase5-live-fixture=true`. See the fixture-only live note in the
+[Client Guide](client#live-input-is-fixture-only).
 
 ### Tuning Guidelines
 

@@ -186,3 +186,12 @@ For implementation details, see the [Stream Lifecycle Hook section](server#6-str
 ## More Examples
 
 - [a2a-samples repository](https://github.com/a2aproject/a2a-samples/tree/main/samples/java/agents) — Additional agent examples in Java and other languages
+- [cloud-deployment](https://github.com/a2aproject/a2a-java/tree/main/examples/cloud-deployment) — This repository's distributed example: two agent pods on Kubernetes (Kind) with PostgreSQL task storage and Kafka event replication over JSON-RPC
+
+## Task Store Migration
+
+There is no runnable migration example. The shared-storage upgrade procedure in
+[Storage & Persistence](extra/storage) is verified by the SDK's own focused
+tests — `JpaTaskMigrationTest` and `JpaWriterFencePostgresTest` in
+`extras/task-store-database-jpa` — whose container-gated PostgreSQL cases skip
+cleanly when no container runtime is available.

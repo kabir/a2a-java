@@ -57,6 +57,27 @@ Add compat modules alongside v1.0 modules to serve both protocol versions simult
 - **gRPC**: Version dispatch is implicit — v0.3 clients use the `a2a.v1` protobuf package and v1.0 clients use `lf.a2a.v1`, so requests are routed to the correct service automatically.
 - **Agent card**: When both v1.0 and v0.3 are enabled, the v1.0 `AgentCard` takes precedence and is served at `/.well-known/agent-card.json`. The v0.3 `AgentCard_v0_3` is ignored. If only v0.3 is enabled, the v0.3 agent card is used. If only v1.0 is enabled, the v1.0 agent card is used as-is.
 
+### Explicit 1.0 selection against a 1.1-capable server
+
+A server that also serves A2A 1.1 still honors an explicit 1.0 selection. A
+client that selects 1.0 (the `A2A-Version: 1.0` header on JSON-RPC and REST,
+version metadata on gRPC) is routed to the 1.0 handler and **never receives
+1.1 extensions**. At the pinned 1.1-RC revision `78e1d6a1…`:
+
+- `currentGeneration` (long-poll) and the create-configuration delivery version
+  (`protocolVersion` / `protocol_version`) are rejected for every policy other
+  than 1.1 on all bindings (JSON-RPC, REST and gRPC).
+- The `lastSeenGeneration` cursor is rejected for every policy other than 1.1
+  on JSON-RPC and REST, and for 1.0 on gRPC (the shared gRPC service refuses a
+  0.3 call earlier when interface registrations exist).
+
+This is the "older views" projection rule, stated client-side: a client that
+selects an older protocol keeps exactly that older wire contract, and the 1.1
+additions are invisible to it. A request **without** an `A2A-Version` header is
+delivered as 0.3 — a gRPC client that sends no version metadata is affected as
+well — so a client that wants 1.0 or 1.1 must send the header explicitly (see
+[Configuration](configuration#gettask-long-poll), "Delivery version").
+
 ## Making the v1.0 Agent Card Compatible with v0.3 Clients
 
 When serving both protocol versions, you need to ensure the v1.0 agent card contains fields that v0.3 clients expect. Existing v0.3 client implementations (in any language) look for `url`, `preferredTransport`, and `additionalInterfaces` with `transport`/`url` entries — fields that don't exist in the v1.0 format by default.
@@ -118,3 +139,8 @@ Client_v0_3 client = Client_v0_3.builder(agentCard)
 ```
 
 **Note:** `Client_v0_3` exposes only operations available in protocol v0.3. For example, `listTasks()` is not available (it was added in v1.0). Return types use v0.3 domain objects from the `org.a2aproject.sdk.compat03.spec` package.
+
+Older clients keep their wire contract against a 1.1-capable server. The 1.1
+additions (GetTask long-poll, resumption cursors, and live duplex input) are
+invisible to 0.3 and 1.0 clients — they are rejected or simply not offered —
+and they never change the 0.3 or 1.0 wire contract of an existing client.

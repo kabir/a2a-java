@@ -15,6 +15,22 @@ release line** is not actively supported. This refers to SDK releases, not
 protocol versions: the 1.x SDK provides [compatibility modules](compatibility)
 for communicating with A2A v0.3 clients and agents.
 
+### Exact-version provisioning
+
+Pin the SDK BOM to an **exact released version** — never a version range and
+never a `SNAPSHOT` — so every module in your build resolves to one consistent
+SDK build (see [BOMs](boms#usage)). Pin the runtime protocol independently:
+the `A2A-Version` your clients send and your server accepts selects the
+protocol contract, and a client that needs the 1.0 contract selects 1.0
+explicitly rather than relying on a default (see
+[Protocol version selection](client#protocol-version-selection)).
+
+The documentation in this `dev` section describes the **A2A 1.1 release
+candidate** capability set, labeled with the pinned RC revision
+`78e1d6a1…` (`v1.1.0-rc`). Claims marked with that pin follow the RC revision
+exactly; later upstream development is not part of the documented behavior.
+Released SDK versions document their own frozen snapshots.
+
 ## What You Can Build
 
 - **A2A Servers** — Expose your Java agent as an A2A-compliant service that other agents and clients can discover and communicate with.
@@ -51,3 +67,8 @@ Then implement an `AgentExecutor` and define an `AgentCard`. See the [Server Gui
 
 - Java 17+
 - Maven 3.8+
+
+A2A 1.1 features require protocol 1.1 to be **selected on both the client and
+the server**; a selected 1.0 or 0.3 participant never receives 1.1 extensions
+(see [Protocol version selection](client#protocol-version-selection) and
+[Backward Compatibility](compatibility)).

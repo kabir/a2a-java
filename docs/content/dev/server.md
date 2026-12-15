@@ -244,7 +244,14 @@ For selected 1.1 callers `GetTask` accepts `currentGeneration` (it waits for a n
 
 A configuration created by a request without an `A2A-Version` header is delivered as 0.3 (see [Configuration](configuration#gettask-long-poll), "Delivery version"). A gRPC client that sends no version metadata is affected as well.
 
-The gRPC long-poll runs on the Quarkus worker pool shared with the REST and JSON-RPC blocking routes. Keep `a2a.long-poll.max-waiters` well below that pool's size, because a waiting call holds a worker thread for up to `a2a.long-poll.max-wait.millis`.
+The gRPC long-poll runs on the Quarkus worker pool shared with the REST and JSON-RPC blocking routes. Keep `a2a.long-poll.max-waiters` well below that pool's size, because a waiting call holds a worker thread for up to `a2a.long-poll.max-wait.millis`. A poll that arrives when the waiter capacity is full fails with the transport's `InternalError`: it is not a task failure — retry later or read without `currentGeneration` (see [Configuration — GetTask Long-Poll](configuration#gettask-long-poll)).
+
+For ordinary-call admission the executor grows before it rejects. A full queue
+(`a2a.executor.queue-capacity`) first causes new threads to be created, up to
+`a2a.executor.max-pool-size`; only once the maximum pool size is reached is an
+ordinary call rejected. `queue-capacity` is therefore **not** a plain admission
+bound — saturation is growth-then-reject, not reject-at-capacity (see
+[Configuration — Executor Settings](configuration#executor-settings)).
 
 A custom `RequestHandler` gets the safe behavior without work: the default `onObserveTask` rejects a cursor and otherwise forwards to `onSubscribeToTask`. A custom `PushNotificationConfigStore` must implement the two-argument `setInfo(config, protocolVersion)` to keep a non-1.0 webhook delivery version. See [Configuration](configuration#gettask-long-poll).
 
@@ -258,9 +265,43 @@ configuration validation, not proof that a cluster profile was verified. See
 `DefaultRequestHandler.taskAuthorityConfiguration()` once, keep that object, and call `requireVersion11()` on it (a new
 object re-reads the store each time) or wrap your registration resolver with `validating(...)`.
 
+Guarded recovery requires an **authority time source**: the expired-owner
+scanner and any live-command admission need a clock whose synchronization
+health is attested, and the SDK's default clock fails closed (see
+[Configuration — Cluster live-command clocks](configuration#cluster-live-command-clocks-fixture-only-cohort)
+and the fixture-only live note in the
+[Client Guide](client#live-input-is-fixture-only)). Topology validation remains
+configuration validation, not cluster verification.
+
 ## Custom Task Stores and Emitter Patterns (Optional)
 
 An existing legacy `TaskStore` keeps serving 0.3 and 1.0 without changes. To serve A2A 1.1, a store must also implement `AtomicTaskStore` and declare its authority with `authorityCapabilities()`. A store without that companion is rejected for 1.1 only. The shipped `InMemoryTaskStore` implements `AtomicTaskStore` with process-local authority, so it suits a single process. For multiple server instances, use a shared store as described in [Storage](extra/storage.md).
+
+**Migrating a custom executor/store into the guarded JPA cohort.** Migrating a
+*custom* executor or store to the guarded JPA execution-owner cohort is gated
+by `a2a.execution.live-cohort.enabled` (default `false`; all handlers sharing
+the store must use the same setting before serving traffic). When the guarded
+cohort is active, the request handler boots the **expired-owner scanner**, and
+expiry is rechecked against **PostgreSQL time** under the owner anchor, so a
+node with a skewed JVM clock cannot extend or shorten an expiry. Recovery
+reconciles the recorded owner through **exact fencing** with **no second
+executor invocation** — an expired owner is fenced exactly once and the
+task is never re-executed by the recovery path. **New durable LIVE admission
+remains disabled** in production: enabling the cohort guards writes and
+recovery; it does not expose live input (see [Storage](extra/storage.md)).
+
+> **Limitation — live input at the RC pin.** Live duplex input is exercised
+> only through the SDK's opt-in test fixtures; there is no supported production
+> HTTP live binding. The RC pin (`78e1d6a1…`) provides no rule for
+> distinguishing an opening live exchange from a short uplink call on the same
+> task, no cross-exchange association for request-local rejections (upstream
+> issue #2415 open), and no mandatory per-update or whole-batch receipt: a
+> mixed message+artifact or artifact-only/chunk input stays `INDETERMINATE` on
+> the public handle even when it commits server-side. The silent
+> retained-cursor attach is ready without a baseline and cannot send; the
+> cursorless reattach workaround is documented in the
+> [Client Guide](client#silent-retained-cursor-attach-and-the-cursorless-reattach-workaround).
+> Later upstream development is not part of this behavior.
 
 The examples below use only public classes. They are checked by the Phase 3 API probes.
 
