@@ -929,7 +929,10 @@ public abstract class AbstractA2AServerTest {
 
     @Test
     public void testGetExtendedAgentCard() throws A2AClientException {
-        AgentCard agentCard = getClient().getExtendedAgentCard();
+        assertExtendedCard(getClient().getExtendedAgentCard(), true);
+    }
+
+    protected final void assertExtendedCard(AgentCard agentCard, boolean streaming) {
         assertNotNull(agentCard);
         assertEquals("test-card", agentCard.name());
         assertEquals("A test agent card", agentCard.description());
@@ -943,7 +946,7 @@ public abstract class AbstractA2AServerTest {
         assertEquals("1.0", agentCard.version());
         assertEquals("http://example.com/docs", agentCard.documentationUrl());
         assertTrue(agentCard.capabilities().pushNotifications());
-        assertTrue(agentCard.capabilities().streaming());
+        assertEquals(streaming, agentCard.capabilities().streaming());
         assertTrue(agentCard.capabilities().extendedAgentCard());
         assertTrue(agentCard.skills().isEmpty());
     }

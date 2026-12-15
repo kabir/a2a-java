@@ -30,6 +30,7 @@ public class Phase3TestProfile implements QuarkusTestProfile {
     public Map<String, String> getConfigOverrides() {
         Map<String, String> overrides = new HashMap<>();
         overrides.put("test.a2a.experimental", "true");
+        overrides.put(PairedVersionRegistrationResolver.PRIVATE_STREAMING_PROPERTY, "true");
         overrides.put("test.agent.user-artifacts", Boolean.toString(userArtifacts()));
         // Publication recovery is opt-in: it is off unless a deployment enables it, so the lost-publication
         // scenarios enable it explicitly, with short bounds.

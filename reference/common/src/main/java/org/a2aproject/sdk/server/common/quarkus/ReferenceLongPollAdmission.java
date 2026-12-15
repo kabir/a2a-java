@@ -65,7 +65,7 @@ public final class ReferenceLongPollAdmission implements AutoCloseable {
         int count = admitted.incrementAndGet();
         if (count > capacity) {
             admitted.decrementAndGet();
-            throw new RejectedExecutionException("Reference long-poll lane is full");
+            throw new CapacityExceededException();
         }
         AtomicBoolean released = new AtomicBoolean();
         Runnable release = () -> {
@@ -110,6 +110,13 @@ public final class ReferenceLongPollAdmission implements AutoCloseable {
     public void close() {
         if (closed.compareAndSet(false, true)) {
             executor.shutdownNow();
+        }
+    }
+
+    /** The configured limit rejected a new poll before its worker was admitted. */
+    public static final class CapacityExceededException extends RejectedExecutionException {
+        private CapacityExceededException() {
+            super("Reference long-poll lane is full");
         }
     }
 }

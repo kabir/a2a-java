@@ -10,15 +10,18 @@ import jakarta.annotation.PreDestroy;
 import jakarta.annotation.Priority;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Alternative;
+import jakarta.enterprise.inject.Any;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
 import io.quarkus.arc.Arc;
 import io.quarkus.arc.ClientProxy;
 import org.a2aproject.sdk.server.ServerCallContext;
-import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
-import org.a2aproject.sdk.server.tasks.TaskSnapshot;
+import org.a2aproject.sdk.server.auth.TaskAuthorizationProvider;
 import org.a2aproject.sdk.server.common.quarkus.ReferenceHttpPollCall;
+import org.a2aproject.sdk.server.tasks.InMemoryTaskStore;
+import org.a2aproject.sdk.server.tasks.InMemoryWebhookDispatchGate;
+import org.a2aproject.sdk.server.tasks.TaskSnapshot;
 import org.a2aproject.sdk.spec.Task;
 import org.jspecify.annotations.Nullable;
 
@@ -27,6 +30,13 @@ import org.jspecify.annotations.Nullable;
 @Priority(1)
 @ApplicationScoped
 public class Phase5JSONRPCBarrierTaskStore extends InMemoryTaskStore {
+
+    @Inject
+    public Phase5JSONRPCBarrierTaskStore(@Any Instance<TaskAuthorizationProvider> authorizationProviderInstance,
+            InMemoryWebhookDispatchGate webhookDispatchGate) {
+        // The dispatcher must see the same webhook lanes as the store.
+        super(authorizationProviderInstance, webhookDispatchGate);
+    }
 
     @Inject
     Instance<Phase5JSONRPCRequestContext> requestContext;

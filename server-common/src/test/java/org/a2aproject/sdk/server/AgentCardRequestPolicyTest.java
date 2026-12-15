@@ -92,8 +92,10 @@ class AgentCardRequestPolicyTest {
             public AgentCard resolveExtendedCard(@Nullable String tenant) {
                 return extendedCard;
             }
-        }).withExposurePolicy((card, tenant) -> InterfaceExposurePolicy.filterCard(card,
-                TransportProtocol.GRPC, fixture, fixture.endpoint(), tenant));
+        });
+        AgentCardResolver.CardExposurePolicy discoveryPolicy = (card, tenant) -> InterfaceExposurePolicy.filterCard(card,
+                TransportProtocol.GRPC, fixture, fixture.endpoint(), tenant);
+        resolver = resolver.withExposurePolicy(discoveryPolicy);
 
         AgentInterface privateTuple = new AgentInterface("GRPC", "grpc://fixture", "acme", "1.1");
         assertTrue(publicCard.supportedInterfaces().contains(privateTuple));
@@ -101,6 +103,13 @@ class AgentCardRequestPolicyTest {
         assertEquals(expected, resolver.resolveEffectiveCard("acme").supportedInterfaces());
         assertEquals(expected, Objects.requireNonNull(resolver.resolvePublicDiscoveryCard("acme")).supportedInterfaces());
         assertEquals(expected, Objects.requireNonNull(resolver.resolveExtendedDiscoveryCard("acme")).supportedInterfaces());
+
+        AgentCardResolver requestResolver = resolver.withExposurePolicies(
+                (card, tenant) -> InterfaceExposurePolicy.filterRequestCard(card, TransportProtocol.GRPC,
+                        fixture, fixture.endpoint(), tenant), discoveryPolicy);
+        assertEquals(List.of(privateTuple, expected.get(0)), requestResolver.resolveEffectiveCard("acme").supportedInterfaces());
+        assertEquals(expected, Objects.requireNonNull(requestResolver.resolvePublicDiscoveryCard("acme")).supportedInterfaces());
+        assertEquals(expected, Objects.requireNonNull(requestResolver.resolveExtendedDiscoveryCard("acme")).supportedInterfaces());
     }
 
     @Test

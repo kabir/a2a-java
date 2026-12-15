@@ -60,10 +60,12 @@ public class AgentCardProducer {
 
         List<AgentInterface> interfaces = Collections.singletonList(new AgentInterface(preferredTransport, transportUrl, null, "1.0"));
 
+        boolean streaming = true;
         if (registrations.isResolvable()) {
             InterfaceRegistration registration = registrations.get().resolve(TransportProtocol.fromString(preferredTransport), null);
             if (registration != null) {
                 interfaces = registration.supportedInterfaces();
+                streaming = supportsStreaming(registration);
             }
         }
 
@@ -73,7 +75,7 @@ public class AgentCardProducer {
                 .version("1.0")
                 .documentationUrl("http://example.com/docs")
                 .capabilities(AgentCapabilities.builder()
-                        .streaming(true)
+                        .streaming(streaming)
                         .pushNotifications(true)
                         .extendedAgentCard(true)
                         .userArtifacts(userArtifacts)
@@ -97,6 +99,10 @@ public class AgentCardProducer {
         }
 
         return builder.build();
+    }
+
+    static boolean supportsStreaming(InterfaceRegistration registration) {
+        return registration.privateFixture() || !registration.versions().contains("1.1");
     }
 
     private static String loadPreferredTransportFromProperties() {

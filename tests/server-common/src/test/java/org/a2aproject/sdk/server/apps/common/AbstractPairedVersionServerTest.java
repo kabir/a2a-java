@@ -60,9 +60,16 @@ public abstract class AbstractPairedVersionServerTest extends AbstractA2AServerT
     }
 
     private void exercisePublicClient(@Nullable String configuredVersion, String expectedVersion) throws Exception {
-        try (Client streaming = createPairedClient(configuredVersion, true, interfaces(false));
-                Client unary = createPairedClient(configuredVersion, false, interfaces(false))) {
-            pairedStreamingClient = streaming;
+        String ordinaryTenant = PairedVersionRegistrationResolver.SUBSET_TENANT_PREFIX + "6";
+        boolean modern = "1.1".equals(expectedVersion);
+        String streamTenant = modern ? PairedVersionRegistrationResolver.PRIVATE_STREAMING_TENANT
+                : PairedVersionRegistrationResolver.LEGACY_STREAMING_TENANT;
+        AgentInterface streamingInterface = new AgentInterface(getTransportProtocol(), getTransportUrl(), streamTenant,
+                expectedVersion);
+        try (Client streaming = createPairedClient(configuredVersion, true, List.of(streamingInterface), null, streamTenant);
+                Client unary = createPairedClient(configuredVersion, false, interfaces(false, ordinaryTenant), null,
+                        ordinaryTenant)) {
+            pairedStreamingClient = unary;
             pairedUnaryClient = unary;
             try {
                 assertRequestVersion(expectedVersion, this::testSendMessageNewMessageSuccess);
@@ -73,7 +80,8 @@ public abstract class AbstractPairedVersionServerTest extends AbstractA2AServerT
                 assertRequestVersion(expectedVersion, this::testGetPushNotificationSuccess);
                 assertRequestVersion(expectedVersion, this::testListPushNotificationConfigsWithConfigId);
                 assertRequestVersion(expectedVersion, this::testDeletePushNotificationConfigWithValidConfigId);
-                assertRequestVersion(expectedVersion, this::testGetExtendedAgentCard);
+                assertRequestVersion(expectedVersion, () -> assertExtendedCard(unary.getExtendedAgentCard(), false));
+                pairedStreamingClient = streaming;
                 assertRequestVersion(expectedVersion, this::testSendMessageStreamNewMessageSuccess);
                 assertRequestVersion(expectedVersion, this::testSubscribeExistingTaskSuccess);
             } finally {
@@ -89,7 +97,8 @@ public abstract class AbstractPairedVersionServerTest extends AbstractA2AServerT
         try {
             for (boolean reverse : List.of(false, true)) {
                 for (String version : List.of("1.0", "1.1")) {
-                    try (Client client = createPairedClient(version, false, interfaces(reverse))) {
+                    String tenant = PairedVersionRegistrationResolver.SUBSET_TENANT_PREFIX + "6";
+                    try (Client client = createPairedClient(version, false, interfaces(reverse, tenant), null, tenant)) {
                         assertRequestVersion(version, () -> assertEquals(MINIMAL_TASK.id(),
                                 client.getTask(new TaskQueryParams(MINIMAL_TASK.id())).id()));
                     }
@@ -221,9 +230,9 @@ public abstract class AbstractPairedVersionServerTest extends AbstractA2AServerT
         return builder.build();
     }
 
-    private List<AgentInterface> interfaces(boolean reverse) {
-        AgentInterface v10 = new AgentInterface(getTransportProtocol(), getTransportUrl(), null, "1.0");
-        AgentInterface v11 = new AgentInterface(getTransportProtocol(), getTransportUrl(), null, "1.1");
+    private List<AgentInterface> interfaces(boolean reverse, String tenant) {
+        AgentInterface v10 = new AgentInterface(getTransportProtocol(), getTransportUrl(), tenant, "1.0");
+        AgentInterface v11 = new AgentInterface(getTransportProtocol(), getTransportUrl(), tenant, "1.1");
         return reverse ? List.of(v11, v10) : List.of(v10, v11);
     }
 

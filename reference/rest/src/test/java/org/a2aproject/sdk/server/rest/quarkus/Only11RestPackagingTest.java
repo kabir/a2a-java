@@ -12,6 +12,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import jakarta.inject.Inject;
@@ -24,6 +26,7 @@ import org.a2aproject.sdk.client.transport.rest.RestTransport;
 import org.a2aproject.sdk.client.transport.rest.RestTransportConfigBuilder;
 import org.a2aproject.sdk.server.apps.common.AbstractOnly11ServerTest;
 import org.a2aproject.sdk.server.apps.common.Only11TestProfile;
+import org.a2aproject.sdk.server.apps.common.PairedVersionRegistrationResolver;
 import org.a2aproject.sdk.server.apps.common.TestUtilsBean;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskState;
@@ -34,8 +37,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 @QuarkusTest
-@TestProfile(Only11TestProfile.class)
+@TestProfile(Only11RestPackagingTest.RestProfile.class)
 public class Only11RestPackagingTest extends AbstractOnly11ServerTest {
+    public static class RestProfile extends Only11TestProfile {
+        @Override
+        public Map<String, String> getConfigOverrides() {
+            Map<String, String> overrides = new HashMap<>(super.getConfigOverrides());
+            overrides.put(PairedVersionRegistrationResolver.PRIVATE_STREAMING_PROPERTY, "true");
+            return overrides;
+        }
+    }
+
     @Inject
     TestUtilsBean taskUtils;
 
@@ -74,7 +86,8 @@ public class Only11RestPackagingTest extends AbstractOnly11ServerTest {
         try {
             taskUtils.ensureQueue(taskId);
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create("http://localhost:8081/tasks/" + taskId + ":subscribe"))
+                    .uri(URI.create("http://localhost:8081/" + PairedVersionRegistrationResolver.PRIVATE_STREAMING_TENANT
+                            + "/tasks/" + taskId + ":subscribe"))
                     .timeout(Duration.ofSeconds(15))
                     .header("Accept", "text/event-stream")
                     .header("A2A-Version", "1.1")

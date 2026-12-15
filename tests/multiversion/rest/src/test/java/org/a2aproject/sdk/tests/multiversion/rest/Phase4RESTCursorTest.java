@@ -127,7 +127,7 @@ public class Phase4RESTCursorTest extends Phase4CursorScenarios {
     @Override
     protected Phase3OldObserver<?> observeUnderFiniteDemand(String version, String taskId) throws Exception {
         if (version.equals("1.0")) {
-            HTTPRestResponse response = restHandler.subscribeToTask(context("1.0"), "", taskId, null);
+            HTTPRestResponse response = restHandler.subscribeToTask(context("1.0"), streamingTenant("1.0"), taskId, null);
             Phase3OldObserver<String> observer = new Phase3OldObserver<>(this::frame10Wire);
             streamingPublisher(response).subscribe(observer);
             return observer;
@@ -208,7 +208,8 @@ public class Phase4RESTCursorTest extends Phase4CursorScenarios {
 
     /** A selected 1.1 caller subscribes with GET, a selected 1.0 caller with POST; the cursor is a query parameter. */
     private Raw subscribe(String version, String taskId, String cursor) throws Exception {
-        URI uri = URI.create(transportUrl() + "/tasks/" + taskId + ":subscribe?lastSeenGeneration=" + cursor);
+        URI uri = URI.create(transportUrl() + "/" + streamingTenant(version) + "/tasks/" + taskId
+                + ":subscribe?lastSeenGeneration=" + cursor);
         HttpRequest.Builder request = HttpRequest.newBuilder().uri(uri).header("A2A-Version", version)
                 .header("Accept", "text/event-stream, application/json");
         request = version.equals("1.0") ? request.POST(HttpRequest.BodyPublishers.noBody()) : request.GET();

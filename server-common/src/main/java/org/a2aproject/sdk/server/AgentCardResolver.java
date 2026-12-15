@@ -1,7 +1,7 @@
 package org.a2aproject.sdk.server;
 
-import java.util.function.Supplier;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 import org.a2aproject.sdk.server.multitenancy.AgentCardRouter;
 import org.a2aproject.sdk.server.multitenancy.TenantNotFoundException;
@@ -15,26 +15,35 @@ public final class AgentCardResolver {
     private final Supplier<@Nullable AgentCard> publicCard;
     private final Supplier<@Nullable AgentCard> extendedCard;
     private final @Nullable AgentCardRouter router;
-    private final CardExposurePolicy exposurePolicy;
+    private final CardExposurePolicy requestCardPolicy;
+    private final CardExposurePolicy discoveryCardPolicy;
 
     private AgentCardResolver(Supplier<@Nullable AgentCard> publicCard,
             Supplier<@Nullable AgentCard> extendedCard, @Nullable AgentCardRouter router,
-            CardExposurePolicy exposurePolicy) {
+            CardExposurePolicy requestCardPolicy, CardExposurePolicy discoveryCardPolicy) {
         this.publicCard = Assert.checkNotNullParam("publicCard", publicCard);
         this.extendedCard = Assert.checkNotNullParam("extendedCard", extendedCard);
         this.router = router;
-        this.exposurePolicy = exposurePolicy;
+        this.requestCardPolicy = requestCardPolicy;
+        this.discoveryCardPolicy = discoveryCardPolicy;
     }
 
     public static AgentCardResolver of(Supplier<@Nullable AgentCard> publicCard,
             Supplier<@Nullable AgentCard> extendedCard, @Nullable AgentCardRouter router) {
-        return new AgentCardResolver(publicCard, extendedCard, router, (card, tenant) -> card);
+        return new AgentCardResolver(publicCard, extendedCard, router, (card, tenant) -> card, (card, tenant) -> card);
     }
 
     /** Adds the configured registration view used by effective-card validation and both discovery views. */
     public AgentCardResolver withExposurePolicy(CardExposurePolicy policy) {
+        Assert.checkNotNullParam("policy", policy);
+        return withExposurePolicies(policy, policy);
+    }
+
+    /** Allows request validation to use a different card view from public and extended discovery. */
+    public AgentCardResolver withExposurePolicies(CardExposurePolicy requestPolicy, CardExposurePolicy discoveryPolicy) {
         return new AgentCardResolver(publicCard, extendedCard, router,
-                Assert.checkNotNullParam("policy", policy));
+                Assert.checkNotNullParam("requestPolicy", requestPolicy),
+                Assert.checkNotNullParam("discoveryPolicy", discoveryPolicy));
     }
 
     /** Selects public then extended cards, never using defaults for a routed nonblank tenant. */
@@ -98,11 +107,11 @@ public final class AgentCardResolver {
     }
 
     private @Nullable AgentCard expose(@Nullable AgentCard card, @Nullable String tenant) {
-        return card == null ? null : exposurePolicy.apply(card, tenant);
+        return card == null ? null : discoveryCardPolicy.apply(card, tenant);
     }
 
     private AgentCard exposeRequired(AgentCard card, @Nullable String tenant) {
-        return Objects.requireNonNull(exposurePolicy.apply(card, tenant));
+        return Objects.requireNonNull(requestCardPolicy.apply(card, tenant));
     }
 
     @FunctionalInterface

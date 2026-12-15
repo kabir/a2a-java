@@ -654,6 +654,8 @@ public class A2AServerRoutesTest {
         assertEquals(expected, JsonParser.parseString(body.getValue()));
         // P4-T08: only the unary GetTask route arms a disconnect watch (a close handler).
         verify(mockResponse, org.mockito.Mockito.atMost(maxCloseHandlers)).closeHandler(any());
+        verify(mockResponse).ended();
+        verify(mockResponse).closed();
         verifyNoMoreInteractions(mockResponse);
         verifyNoInteractions(validationHandler);
     }
@@ -999,6 +1001,8 @@ public class A2AServerRoutesTest {
         verify(mockResponse).end(error.getBody());
         // P4-T08: only the unary GetTask route arms a disconnect watch (a close handler).
         verify(mockResponse, org.mockito.Mockito.atMost(maxCloseHandlers)).closeHandler(any());
+        verify(mockResponse).ended();
+        verify(mockResponse).closed();
         verifyNoMoreInteractions(mockResponse);
     }
 

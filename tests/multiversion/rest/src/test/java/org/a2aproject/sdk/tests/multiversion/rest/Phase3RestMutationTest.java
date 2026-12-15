@@ -150,7 +150,7 @@ public class Phase3RestMutationTest extends Phase3MutationScenarios {
     @Override
     protected Phase3OldObserver<?> observeUnderFiniteDemand(String version, String taskId) throws Exception {
         if (version.equals("1.0")) {
-            HTTPRestResponse response = restHandler.subscribeToTask(context("1.0"), "", taskId, null);
+            HTTPRestResponse response = restHandler.subscribeToTask(context("1.0"), streamingTenant("1.0"), taskId, null);
             Phase3OldObserver<String> observer = new Phase3OldObserver<>(this::frame10Wire);
             streamingPublisher(response).subscribe(observer);
             return observer;

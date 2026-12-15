@@ -184,7 +184,7 @@ public class Phase4GRPCCursorTest extends Phase4CursorScenarios {
             var stub = A2AServiceGrpc.newBlockingStub(channel)
                     .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
             SubscribeToTaskRequest request = SubscribeToTaskRequest.newBuilder().setId(taskId)
-                    .setLastSeenGeneration(cursor).build();
+                    .setTenant(streamingTenant(version)).setLastSeenGeneration(cursor).build();
             StatusRuntimeException error = assertThrows(StatusRuntimeException.class,
                     () -> stub.subscribeToTask(request).hasNext());
             String reason = "";

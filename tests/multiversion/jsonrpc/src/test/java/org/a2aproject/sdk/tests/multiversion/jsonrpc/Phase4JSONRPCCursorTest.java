@@ -173,7 +173,7 @@ public class Phase4JSONRPCCursorTest extends Phase4CursorScenarios {
     /** Sends a {@code SubscribeToTask} that is expected to fail at once; the error is a plain or an SSE frame. */
     private JsonObject rawStream(String version, String params) throws Exception {
         String body = "{\"jsonrpc\":\"2.0\",\"id\":\"p4-raw\",\"method\":\"SubscribeToTask\",\"params\":%s}".formatted(params);
-        HttpRequest request = HttpRequest.newBuilder().uri(URI.create(transportUrl() + "/"))
+        HttpRequest request = HttpRequest.newBuilder().uri(URI.create(transportUrl() + "/" + streamingTenant(version)))
                 .header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream")
                 .header("A2A-Version", version).POST(HttpRequest.BodyPublishers.ofString(body)).build();
         HttpResponse<String> response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());

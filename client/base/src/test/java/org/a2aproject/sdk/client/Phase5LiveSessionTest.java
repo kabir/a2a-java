@@ -8,15 +8,17 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -59,6 +61,7 @@ import org.a2aproject.sdk.spec.TimelineEntry;
 import org.a2aproject.sdk.spec.TextPart;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class Phase5LiveSessionTest {
     private static final String TASK = "task-live";
@@ -93,7 +96,32 @@ class Phase5LiveSessionTest {
     }
 
     @Test
-    void twoCommonPoolCancellersProgressWithGatedHalfClosePublication() throws Exception {
+    void twoCommonPoolCancellersProgressWithGatedHalfClosePublication(@TempDir Path directory) throws Exception {
+        Path output = directory.resolve("common-pool-cancellation.log");
+        Process process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Djava.util.concurrent.ForkJoinPool.common.parallelism=2",
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                CommonPoolCancellationProbe.class.getName()).redirectErrorStream(true)
+                .redirectOutput(output.toFile()).start();
+        try {
+            assertTrue(process.waitFor(15, TimeUnit.SECONDS), "Cancellation probe exceeded its finite deadline");
+            assertEquals(0, process.exitValue(), Files.readString(output));
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                assertTrue(process.waitFor(2, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    /** The common pool is initialized once per JVM. Restrict only the cancellation scenario to two workers. */
+    public static final class CommonPoolCancellationProbe {
+        public static void main(String[] args) throws Exception {
+            verifyTwoCommonPoolCancellers();
+        }
+    }
+
+    private static void verifyTwoCommonPoolCancellers() throws Exception {
         assertEquals(2, ForkJoinPool.getCommonPoolParallelism());
         CountDownLatch releasePublishers = new CountDownLatch(1);
         ReadinessNotifier halfLane = gatedNotifier(2, releasePublishers);

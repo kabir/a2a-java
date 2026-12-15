@@ -9,7 +9,7 @@ import io.quarkus.test.junit.QuarkusTestProfile;
 import org.a2aproject.sdk.extras.pushnotificationconfigstore.database.jpa.JpaPushNotificationConfig;
 
 /** PostgreSQL profile for durable execution-owner claim tests. */
-public final class JpaTaskExecutionOwnerPostgresProfile implements QuarkusTestProfile {
+public class JpaTaskExecutionOwnerPostgresProfile implements QuarkusTestProfile {
 
     @Override
     public Map<String, String> getConfigOverrides() {

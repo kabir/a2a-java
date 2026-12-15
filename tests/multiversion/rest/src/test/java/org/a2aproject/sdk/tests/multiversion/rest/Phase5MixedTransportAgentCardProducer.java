@@ -42,7 +42,7 @@ public class Phase5MixedTransportAgentCardProducer {
                 .description("P5-T04 mixed HTTP binding fixture")
                 .version("1.0")
                 .documentationUrl("http://example.com/docs")
-                .capabilities(AgentCapabilities.builder().streaming(true).pushNotifications(true)
+                .capabilities(AgentCapabilities.builder().streaming(false).pushNotifications(true)
                         .extendedAgentCard(true).userArtifacts(true).build())
                 .defaultInputModes(List.of("text"))
                 .defaultOutputModes(List.of("text"))

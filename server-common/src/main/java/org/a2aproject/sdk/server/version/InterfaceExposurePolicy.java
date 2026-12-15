@@ -26,6 +26,17 @@ public final class InterfaceExposurePolicy {
      */
     public static AgentCard filterCard(AgentCard card, TransportProtocol binding,
             InterfaceRegistration registration, String configuredEndpoint, String tenant) {
+        return filterCard(card, binding, registration, configuredEndpoint, tenant, false);
+    }
+
+    /** Retains exact private fixture descriptors for request validation. Discovery uses {@link #filterCard}. */
+    public static AgentCard filterRequestCard(AgentCard card, TransportProtocol binding,
+            InterfaceRegistration registration, String configuredEndpoint, String tenant) {
+        return filterCard(card, binding, registration, configuredEndpoint, tenant, true);
+    }
+
+    private static AgentCard filterCard(AgentCard card, TransportProtocol binding,
+            InterfaceRegistration registration, String configuredEndpoint, String tenant, boolean requestView) {
         String normalizedTenant = AgentCardResolver.normalizeTenantForResolution(tenant);
         if (registration != null) {
             validateRegistrationTuple(registration, binding, configuredEndpoint, normalizedTenant);
@@ -40,7 +51,7 @@ public final class InterfaceExposurePolicy {
             }
             // Experimental 1.1 registrations are private fixture routes. The descriptor may be
             // used to validate that route, but is never part of either discovery card.
-            if (registration != null && registration.privateFixture()
+            if (!requestView && registration != null && registration.privateFixture()
                     && "1.1".equals(descriptor.protocolVersion())) {
                 continue;
             }

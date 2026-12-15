@@ -26,14 +26,16 @@ import org.a2aproject.sdk.server.common.quarkus.ReferenceLongPollAdmission;
 import org.a2aproject.sdk.server.common.quarkus.VersionRouter;
 import org.a2aproject.sdk.server.multitenancy.AgentCardRouter;
 import org.a2aproject.sdk.server.requesthandlers.RequestHandler;
+import org.a2aproject.sdk.server.tasks.ExecutionClaimAuthority;
 import org.a2aproject.sdk.server.tasks.TaskAuthorityConfiguration;
 import org.a2aproject.sdk.server.util.CdiUtils;
 import org.a2aproject.sdk.server.util.async.Internal;
+import org.a2aproject.sdk.server.version.InterfaceExposurePolicy;
 import org.a2aproject.sdk.server.version.InterfaceRegistration;
 import org.a2aproject.sdk.server.version.InterfaceRegistrationResolver;
 import org.a2aproject.sdk.spec.AgentCapabilities;
 import org.a2aproject.sdk.spec.AgentCard;
-import org.a2aproject.sdk.server.tasks.ExecutionClaimAuthority;
+import org.a2aproject.sdk.spec.InternalError;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.VersionNotSupportedError;
 import org.a2aproject.sdk.transport.grpc.context.GrpcContextKeys;
@@ -187,7 +189,10 @@ public class QuarkusGrpcHandler extends GrpcHandler {
         if (resolvers != null && !resolvers.isUnsatisfied()) {
             InterfaceRegistration registration = resolvers.get().resolve(TransportProtocol.GRPC, null);
             if (registration != null && registration.versions().contains("1.1")) {
-                AgentCard card = createAgentCardResolver().resolveEffectiveCard(null);
+                // Startup has no caller identity. Read the configured cards without invoking secured RPC hooks.
+                AgentCardResolver resolver = AgentCardResolver.of(() -> CdiUtils.resolveDefault(agentCard),
+                        () -> CdiUtils.resolveDefault(extendedAgentCard), agentCardRouter);
+                AgentCard card = registeredCardView(resolver.resolveEffectiveCard(null), null, resolvers, true);
                 VersionRouter.validateStreamingCard(card, registration, registration.endpoint(), null);
             }
         }
@@ -316,12 +321,22 @@ public class QuarkusGrpcHandler extends GrpcHandler {
         if (registrations == null || registrations.isUnsatisfied()) {
             return resolver;
         }
-        return resolver.withExposurePolicy((card, tenant) -> {
-            InterfaceRegistration registration = registrations.get().resolve(TransportProtocol.GRPC, tenant);
-            String endpoint = registration == null ? "" : registration.endpoint();
-            return VersionRouter.filterRegisteredCard(card, TransportProtocol.GRPC,
-                    registration, endpoint, tenant);
-        });
+        return resolver.withExposurePolicies(
+                (card, tenant) -> registeredCardView(card, tenant, registrations, true),
+                (card, tenant) -> registeredCardView(card, tenant, registrations, false));
+    }
+
+    private static AgentCard registeredCardView(AgentCard card, @Nullable String tenant,
+            Instance<InterfaceRegistrationResolver> registrations, boolean requestView) {
+        InterfaceRegistration registration = registrations.get().resolve(TransportProtocol.GRPC, tenant);
+        if (requestView && registration != null && registration.privateFixture()
+                && LaunchMode.current() == LaunchMode.TEST) {
+            // Validate private streams using the tuple that discovery deliberately hides.
+            return InterfaceExposurePolicy.filterRequestCard(card, TransportProtocol.GRPC,
+                    registration, registration.endpoint(), tenant);
+        }
+        String endpoint = registration == null ? "" : registration.endpoint();
+        return VersionRouter.filterRegisteredCard(card, TransportProtocol.GRPC, registration, endpoint, tenant);
     }
 
     private void validateLiveFixtureAtStartup() {
@@ -430,6 +445,10 @@ public class QuarkusGrpcHandler extends GrpcHandler {
                 accepted.set(true);
             } catch (RuntimeException | Error failure) {
                 requestContextReference.run();
+                if (failure instanceof ReferenceLongPollAdmission.CapacityExceededException) {
+                    throw new InternalError(
+                            "Too many concurrent long-poll requests; retry later or call GetTask without currentGeneration");
+                }
                 throw failure;
             } finally {
                 startGate.countDown();

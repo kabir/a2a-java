@@ -75,9 +75,14 @@ import org.junit.jupiter.api.condition.DisabledIfSystemProperty;
  * the seam from one process with claims acquired directly from the owner transactions.
  */
 @QuarkusTest
-@TestProfile(JpaTaskExecutionOwnerPostgresProfile.class)
+@TestProfile(Phase5JpaLiveEnrollmentPostgresTest.EnrollmentProfile.class)
 @DisabledIfSystemProperty(named = "skipDockerTests", matches = "true")
 public class Phase5JpaLiveEnrollmentPostgresTest {
+
+    // Both suites initialize their own writer epoch and execution owner schema.
+    public static final class EnrollmentProfile extends JpaTaskExecutionOwnerPostgresProfile {
+    }
+
 
     private static final Duration LEASE = Duration.ofSeconds(30);
 

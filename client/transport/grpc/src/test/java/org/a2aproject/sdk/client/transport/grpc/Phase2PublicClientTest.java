@@ -76,7 +76,9 @@ class Phase2PublicClientTest {
             assertEquals(Set.of(ClientFeature.ORDINARY, ClientFeature.GUARDED_INPUT, ClientFeature.ARTIFACT_INPUT,
                     ClientFeature.UNKNOWN_VARIANT_SKIP), transport.capabilities());
             assertEquals(Set.of(ClientFeature.ORDINARY), new GrpcTransportProvider().capabilities().get("1.0"));
-            assertEquals(transport.capabilities(), new GrpcTransportProvider().capabilities().get("1.1"));
+            assertEquals(Set.of(ClientFeature.ORDINARY, ClientFeature.GUARDED_INPUT, ClientFeature.ARTIFACT_INPUT,
+                    ClientFeature.UNKNOWN_VARIANT_SKIP, ClientFeature.LIVE),
+                    new GrpcTransportProvider().capabilities().get("1.1"));
 
             Task taskA = transport.getTaskDecoded(new TaskQueryParams("task-a", 5, null, null, 3), null).value();
             assertEquals("task-a", taskA.id());

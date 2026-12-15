@@ -8,6 +8,7 @@ import org.a2aproject.sdk.server.PublicAgentCard;
 import org.a2aproject.sdk.server.multitenancy.AgentCardRouter;
 import org.a2aproject.sdk.server.version.InterfaceRegistration;
 import org.a2aproject.sdk.server.version.InterfaceRegistrationResolver;
+import org.a2aproject.sdk.spec.AgentCapabilities;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.jspecify.annotations.Nullable;
@@ -27,8 +28,15 @@ public class PairedVersionAgentCardRouter implements AgentCardRouter {
     public @Nullable AgentCard resolvePublicCard(@Nullable String tenant) {
         TransportProtocol binding = TransportProtocol.fromString(defaultCard.supportedInterfaces().get(0).protocolBinding());
         InterfaceRegistration registration = registrations.resolve(binding, tenant);
-        return registration == null ? null
-                : AgentCard.builder(defaultCard).supportedInterfaces(registration.supportedInterfaces()).build();
+        if (registration == null) {
+            return null;
+        }
+        AgentCapabilities capabilities = defaultCard.capabilities();
+        AgentCapabilities tenantCapabilities = new AgentCapabilities(AgentCardProducer.supportsStreaming(registration),
+                capabilities.pushNotifications(), capabilities.extendedAgentCard(), capabilities.extensions(),
+                capabilities.userArtifacts());
+        return AgentCard.builder(defaultCard).supportedInterfaces(registration.supportedInterfaces())
+                .capabilities(tenantCapabilities).build();
     }
 
     @Override

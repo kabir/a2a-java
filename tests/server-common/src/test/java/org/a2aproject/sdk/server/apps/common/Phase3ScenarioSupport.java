@@ -214,15 +214,21 @@ public abstract class Phase3ScenarioSupport {
         return storedTask(created.id());
     }
 
+    protected static String streamingTenant(String version) {
+        return "1.1".equals(version) ? PairedVersionRegistrationResolver.PRIVATE_STREAMING_TENANT
+                : PairedVersionRegistrationResolver.LEGACY_STREAMING_TENANT;
+    }
+
     protected final Client open(String version, boolean streaming, boolean polling) throws A2AClientException {
+        String tenant = streaming ? streamingTenant(version) : null;
         AgentCard card = AgentCard.builder().name("test-card").description("A test agent card").version("1.0")
                 .capabilities(AgentCapabilities.builder().streaming(true).pushNotifications(true)
                         .extendedAgentCard(true).userArtifacts(version.equals("1.1")).build())
                 .defaultInputModes(List.of("text")).defaultOutputModes(List.of("text")).skills(List.of())
-                .supportedInterfaces(List.of(new AgentInterface(transportProtocol(), transportUrl(), null, version)))
+                .supportedInterfaces(List.of(new AgentInterface(transportProtocol(), transportUrl(), tenant, version)))
                 .build();
         ClientBuilder builder = Client.builder(card).clientConfig(new ClientConfig.Builder().setStreaming(streaming)
-                .setPolling(polling).setProtocolVersion(version).build());
+                .setPolling(polling).setProtocolVersion(version).setTenant(tenant).build());
         configureTransport(builder);
         Client client = builder.build();
         openClients.add(client);

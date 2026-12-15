@@ -8,7 +8,8 @@ import io.quarkus.test.junit.QuarkusTestProfile;
 public class PairedVersionTestProfile implements QuarkusTestProfile {
     @Override
     public Map<String, String> getConfigOverrides() {
-        return Map.of("test.a2a.experimental", "true");
+        return Map.of("test.a2a.experimental", "true", "test.a2a.versions", "0.3,1.0",
+                PairedVersionRegistrationResolver.PRIVATE_STREAMING_PROPERTY, "true");
     }
 
     @Override
