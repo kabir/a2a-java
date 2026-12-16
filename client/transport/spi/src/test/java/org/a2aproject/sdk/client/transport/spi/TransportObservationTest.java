@@ -350,6 +350,7 @@ class TransportObservationTest {
         AtomicInteger received = new AtomicInteger();
         AtomicInteger completed = new AtomicInteger();
         AtomicReference<Throwable> signalledFailure = new AtomicReference<>();
+        CountDownLatch failureSignalled = new CountDownLatch(1);
         TransportObservation observation = TransportObservation.create(
                 new SpiCallOptions(Instant.now().minusSeconds(1), 1, 8), () -> {
                     cancellations.incrementAndGet();
@@ -358,13 +359,17 @@ class TransportObservationTest {
         observation.frames().subscribe(new Flow.Subscriber<>() {
             public void onSubscribe(Flow.Subscription subscription) { }
             public void onNext(TransportFrame frame) { received.incrementAndGet(); }
-            public void onError(Throwable failure) { signalledFailure.set(failure); }
+            public void onError(Throwable failure) {
+                signalledFailure.set(failure);
+                failureSignalled.countDown();
+            }
             public void onComplete() { completed.incrementAndGet(); }
         });
 
         TransportEnd end = observation.completion().toCompletableFuture().get(2, TimeUnit.SECONDS);
         assertEquals(TransportEnd.Kind.DEADLINE, end.kind());
         assertInstanceOf(java.util.concurrent.TimeoutException.class, end.cause());
+        assertTrue(failureSignalled.await(2, TimeUnit.SECONDS));
         assertSame(end.cause(), signalledFailure.get());
         assertEquals(0, received.get());
         assertEquals(0, completed.get());
