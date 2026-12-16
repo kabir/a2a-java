@@ -3296,7 +3296,7 @@ public class DefaultRequestHandler implements RequestHandler {
                 throw new UnsupportedOperationError();
             }
             LiveExecutorRegistry.InputReservation reserved = reservation;
-            java.util.concurrent.atomic.AtomicReference<ExecutionClaim> recoveryClaim =
+            java.util.concurrent.atomic.AtomicReference<@Nullable ExecutionClaim> recoveryClaim =
                     new java.util.concurrent.atomic.AtomicReference<>();
             java.util.function.Function<CommittedMutation, Runnable> handoff = mutation -> {
                 if (!mutation.changed() || mutation.events().isEmpty()) {

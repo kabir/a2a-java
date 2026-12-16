@@ -355,6 +355,7 @@ public class MainEventBusProcessor implements Runnable {
      * Starts the background processor thread if it is not already running.
      */
     @PostConstruct
+    @SuppressWarnings("NullAway")
     public void start() {
         synchronized (lifecycleLock) {
             if (processorThread == null) {

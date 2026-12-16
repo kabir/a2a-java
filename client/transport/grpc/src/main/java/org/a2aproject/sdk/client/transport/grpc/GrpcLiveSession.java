@@ -71,7 +71,8 @@ final class GrpcLiveSession implements TransportLiveSession {
     private final TransportObservation observation;
     private final @Nullable TransportInput openingInput;
     private final AtomicBoolean subscriptionBoundEvidence = new AtomicBoolean();
-    private final AtomicReference<ClientCallStreamObserver<StreamRequest>> requestStream = new AtomicReference<>();
+    private final AtomicReference<@Nullable ClientCallStreamObserver<StreamRequest>> requestStream =
+            new AtomicReference<>();
     private final AtomicBoolean cancellationRequested = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile @Nullable Throwable closeCause;
@@ -483,7 +484,7 @@ final class GrpcLiveSession implements TransportLiveSession {
         }
         try {
             while (true) {
-                ClientCallStreamObserver<StreamRequest> stream = requestStream.get();
+                @Nullable ClientCallStreamObserver<StreamRequest> stream = requestStream.get();
                 PendingWrite pending;
                 boolean halfClose;
                 synchronized (lock) {
@@ -532,7 +533,7 @@ final class GrpcLiveSession implements TransportLiveSession {
             }
             boolean again;
             synchronized (lock) {
-                ClientCallStreamObserver<StreamRequest> stream = requestStream.get();
+                @Nullable ClientCallStreamObserver<StreamRequest> stream = requestStream.get();
                 again = !closed.get() && stream != null
                         && ((writes.isEmpty() && inputClosed && !halfCloseSent)
                                 || (!writes.isEmpty() && stream.isReady()));
@@ -572,7 +573,7 @@ final class GrpcLiveSession implements TransportLiveSession {
 
     private void cancelRpc() {
         cancellationRequested.set(true);
-        ClientCallStreamObserver<StreamRequest> stream = requestStream.get();
+        @Nullable ClientCallStreamObserver<StreamRequest> stream = requestStream.get();
         if (stream != null) {
             stream.cancel("gRPC live session cancelled", null);
         }

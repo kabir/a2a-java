@@ -773,7 +773,10 @@ public final class PublicationReconciler implements AutoCloseable {
                 long bytes = owner.sizer.applyAsLong(item.getEvent());
                 if (!tryChargeLocked(bytes)) {
                     for (long generationAdded : added) {
-                        uncharge(held.remove(generationAdded).bytes);
+                        @Nullable Held removed = held.remove(generationAdded);
+                        if (removed != null) {
+                            uncharge(removed.bytes);
+                        }
                     }
                     return false;
                 }
