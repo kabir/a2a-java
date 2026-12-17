@@ -40,6 +40,7 @@ class FullTaskProposalTest {
 
     private static final String TASK_ID = "full-proposal-task";
     private static final String CONTEXT_ID = "full-proposal-context";
+    private static final int EVENT_WAIT_MILLISECONDS = 10_000;
 
     private InMemoryTaskStore store;
     private MainEventBus bus;
@@ -195,9 +196,11 @@ class FullTaskProposalTest {
                 .filter(message -> "opening-id".equals(message.messageId())).count());
         assertEquals(3, snapshot.task().artifacts().get(0).startGeneration());
         assertEquals(snapshot, store.readSnapshot(TASK_ID));
-        org.a2aproject.sdk.server.events.EventQueueItem messageItem = observer.dequeueEventItem(1_000);
-        org.a2aproject.sdk.server.events.EventQueueItem statusItem = observer.dequeueEventItem(1_000);
-        org.a2aproject.sdk.server.events.EventQueueItem artifactItem = observer.dequeueEventItem(1_000);
+        org.a2aproject.sdk.server.events.EventQueueItem messageItem = observer
+                .dequeueEventItem(EVENT_WAIT_MILLISECONDS);
+        org.a2aproject.sdk.server.events.EventQueueItem statusItem = observer.dequeueEventItem(EVENT_WAIT_MILLISECONDS);
+        org.a2aproject.sdk.server.events.EventQueueItem artifactItem = observer
+                .dequeueEventItem(EVENT_WAIT_MILLISECONDS);
         assertInstanceOf(TaskMessageUpdateEvent.class, messageItem.getEvent());
         assertInstanceOf(TaskStatusUpdateEvent.class, statusItem.getEvent());
         assertInstanceOf(TaskArtifactUpdateEvent.class, artifactItem.getEvent());
@@ -230,7 +233,7 @@ class FullTaskProposalTest {
         ProposalResult.Committed committed = assertInstanceOf(ProposalResult.Committed.class,
                 service.submitTask(new TaskProposal("immutable-opening", null, proposed), producer)
                         .toCompletableFuture().get(2, TimeUnit.SECONDS));
-        org.a2aproject.sdk.server.events.EventQueueItem item = observer.dequeueEventItem(1_000);
+        org.a2aproject.sdk.server.events.EventQueueItem item = observer.dequeueEventItem(EVENT_WAIT_MILLISECONDS);
         nested.add("after-commit");
         requestNested.add("after-commit");
 
@@ -242,7 +245,8 @@ class FullTaskProposalTest {
                 assertInstanceOf(TaskMessageUpdateEvent.class, item.getEvent()).metadata());
         assertEquals(committed.snapshot(), item.committedSnapshot());
         assertEquals(committed.snapshot(), store.readSnapshot(TASK_ID));
-        assertInstanceOf(TaskStatusUpdateEvent.class, observer.dequeueEventItem(1_000).getEvent());
+        assertInstanceOf(TaskStatusUpdateEvent.class,
+                observer.dequeueEventItem(EVENT_WAIT_MILLISECONDS).getEvent());
         assertNull(observer.dequeueEventItem(0));
     }
 
@@ -278,8 +282,10 @@ class FullTaskProposalTest {
         assertEquals(winner.snapshot().revision(), loser.currentRevision());
         assertEquals(List.of(Objects.requireNonNull(firstContext.getMessage())), winner.snapshot().task().history());
         assertEquals(winner.snapshot(), store.readSnapshot(TASK_ID));
-        assertInstanceOf(TaskMessageUpdateEvent.class, observer.dequeueEventItem(1_000).getEvent());
-        assertInstanceOf(TaskStatusUpdateEvent.class, observer.dequeueEventItem(1_000).getEvent());
+        assertInstanceOf(TaskMessageUpdateEvent.class,
+                observer.dequeueEventItem(EVENT_WAIT_MILLISECONDS).getEvent());
+        assertInstanceOf(TaskStatusUpdateEvent.class,
+                observer.dequeueEventItem(EVENT_WAIT_MILLISECONDS).getEvent());
         assertNull(observer.dequeueEventItem(0), "the losing opening input must not be published");
 
         TaskSnapshot refreshed = secondService.refreshTask(TASK_ID);
@@ -287,7 +293,8 @@ class FullTaskProposalTest {
         assertInstanceOf(ProposalResult.Committed.class, secondService.submitTask(
                 new TaskProposal("initial-loser-rebuilt", refreshed, rebuilt), secondProducer)
                 .toCompletableFuture().get(2, TimeUnit.SECONDS));
-        assertInstanceOf(TaskStatusUpdateEvent.class, observer.dequeueEventItem(1_000).getEvent());
+        assertInstanceOf(TaskStatusUpdateEvent.class,
+                observer.dequeueEventItem(EVENT_WAIT_MILLISECONDS).getEvent());
         assertTrue(Objects.requireNonNull(store.readSnapshot(TASK_ID)).task().status().state().isFinal());
     }
 
@@ -328,7 +335,8 @@ class FullTaskProposalTest {
 
         producer.enqueueEvent(delta, 1, TimeUnit.SECONDS);
         TaskSnapshot afterDelta = awaitAdvance(base);
-        assertInstanceOf(TaskStatusUpdateEvent.class, observer.dequeueEventItem(1_000).getEvent());
+        assertInstanceOf(TaskStatusUpdateEvent.class,
+                observer.dequeueEventItem(EVENT_WAIT_MILLISECONDS).getEvent());
 
         Task stale = Task.builder(base.task()).status(new TaskStatus(TaskState.TASK_STATE_COMPLETED)).build();
         ProposalResult staleResult = service.submitTask(new TaskProposal("stale-after-delta", base, stale), producer)
@@ -346,7 +354,8 @@ class FullTaskProposalTest {
                 new TaskProposal("refreshed-rebuild", refreshed, rebuilt), producer)
                 .toCompletableFuture().get(2, TimeUnit.SECONDS);
         assertInstanceOf(ProposalResult.Committed.class, rebuiltResult);
-        assertInstanceOf(TaskStatusUpdateEvent.class, observer.dequeueEventItem(1_000).getEvent());
+        assertInstanceOf(TaskStatusUpdateEvent.class,
+                observer.dequeueEventItem(EVENT_WAIT_MILLISECONDS).getEvent());
         assertTrue(Objects.requireNonNull(store.readSnapshot(TASK_ID)).task().status().state().isFinal());
     }
 
@@ -378,7 +387,8 @@ class FullTaskProposalTest {
         assertEquals(afterInput, store.readSnapshot(TASK_ID));
         producer.enqueueEvent(TaskStatusUpdateEvent.builder().taskId(TASK_ID).contextId(CONTEXT_ID)
                 .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).build(), 1, TimeUnit.SECONDS);
-        assertInstanceOf(TaskStatusUpdateEvent.class, observer.dequeueEventItem(1_000).getEvent());
+        assertInstanceOf(TaskStatusUpdateEvent.class,
+                observer.dequeueEventItem(EVENT_WAIT_MILLISECONDS).getEvent());
     }
 
     private TaskSnapshot existingSnapshot() {

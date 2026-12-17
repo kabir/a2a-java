@@ -485,8 +485,10 @@ class LongPollWaitersTest {
             assertEquals(0, rig.registry.waiterCount());
 
             // Poll again for the same task; this creates a new TaskEntry
+            int readsBeforeSecondPoll = rig.reads.get();
             Future<Task> secondPoll = rig.poll(5, null);
-            rig.awaitReads(3); // 1 read from ending firstPoll, plus 2 reads (check & recheck) for secondPoll
+            Awaitility.await().atMost(Duration.ofSeconds(WAIT_SECONDS))
+                    .until(() -> rig.reads.get() - readsBeforeSecondPoll >= 2);
             assertEquals(1, rig.registry.waiterCount());
 
             // Start a new read for the second entry
