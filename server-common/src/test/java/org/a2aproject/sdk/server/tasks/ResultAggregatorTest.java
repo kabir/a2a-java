@@ -30,6 +30,8 @@ import org.a2aproject.sdk.server.events.EventQueueUtil;
 import org.a2aproject.sdk.server.events.InMemoryQueueManager;
 import org.a2aproject.sdk.server.events.MainEventBus;
 import org.a2aproject.sdk.server.events.MainEventBusProcessor;
+import org.a2aproject.sdk.server.tasks.TaskRevision;
+import org.a2aproject.sdk.server.tasks.TaskSnapshot;
 import org.a2aproject.sdk.spec.Event;
 import org.a2aproject.sdk.spec.EventKind;
 import org.a2aproject.sdk.spec.InternalError;
@@ -355,6 +357,39 @@ public class ResultAggregatorTest {
     }
 
     @Test
+    void testBlockingReturnsCommittedSnapshotForStatusUpdate() throws Exception {
+        String taskId = "committed-status-task";
+        Task committedTask = withCommittedGeneration(
+                createSampleTask(taskId, TaskState.TASK_STATE_WORKING, "ctx1"));
+        TaskStatusUpdateEvent statusUpdate = TaskStatusUpdateEvent.builder()
+                .taskId(taskId).contextId("ctx1")
+                .status(new TaskStatus(TaskState.TASK_STATE_WORKING)).build();
+
+        MainEventBus eventBus = new MainEventBus();
+        InMemoryQueueManager queueManager =
+                new InMemoryQueueManager(mock(TaskStateProvider.class), eventBus);
+        EventQueue main = queueManager.getEventQueueBuilder(taskId).build();
+        EventQueue child = main.tap();
+        child.enqueueLocalOnly(new CommittedStatusQueueItem(statusUpdate, committedTask));
+        child.close(false, false);
+
+        ResultAggregator blockingAggregator = new ResultAggregator(
+                new TaskManager(taskId, "ctx1", mock(TaskStore.class), null), null,
+                testExecutor, testExecutor, TimeUnit.MILLISECONDS.toNanos(100));
+
+        try {
+            ResultAggregator.EventTypeAndInterrupt result =
+                    blockingAggregator.consumeAndBreakOnInterrupt(new EventConsumer(child, testExecutor), true);
+
+            assertEquals(committedTask, result.eventType());
+            assertTrue(result.interrupted());
+        } finally {
+            child.close(true);
+            main.close(true);
+        }
+    }
+
+    @Test
     void testNonBlockingDoesNotPollTaskStoreWhenCaptureIsEmpty() {
         String taskId = "non-blocking-missing-task";
         TaskStore taskStore = mock(TaskStore.class);
@@ -438,6 +473,23 @@ public class ResultAggregatorTest {
         @Override
         public Task resultTaskSnapshot() {
             return resultTaskSnapshot;
+        }
+    }
+
+    private record CommittedStatusQueueItem(Event event, Task committedTask) implements EventQueueItem {
+        @Override
+        public Event getEvent() {
+            return event;
+        }
+
+        @Override
+        public boolean isReplicated() {
+            return false;
+        }
+
+        @Override
+        public TaskSnapshot committedSnapshot() {
+            return new TaskSnapshot(committedTask, new TaskRevision(committedTask.generation()));
         }
     }
 

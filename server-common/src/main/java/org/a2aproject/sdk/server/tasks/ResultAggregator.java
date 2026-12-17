@@ -335,6 +335,9 @@ public class ResultAggregator {
                 LOGGER.debug("Returning capturedTask: id={}, state={}", t.id(), t.status().state());
             }
         }
+        if (eventKind == null && blocking && matchingSnapshot != null) {
+            eventKind = matchingSnapshot.task();
+        }
         if (cancellationOutcomeRequired && eventKind == null) {
             throw new InternalError("Cancellation stream closed without a matching task result");
         }
