@@ -1813,6 +1813,7 @@ class ExecutorSubmissionTest {
         TaskSnapshot base = new TaskSnapshot(task, new TaskRevision(1));
         EventQueue forwardingQueue = createMainQueue(task.id()).tap();
         EventQueue queueThatForwardsThenThrows = mock(EventQueue.class);
+        CountDownLatch releaseAuthority = new CountDownLatch(1);
         when(queueThatForwardsThenThrows.isForTask(anyString())).thenReturn(true);
         doAnswer(invocation -> {
             forwardingQueue.enqueueItem(invocation.getArgument(0), invocation.getArgument(1),
@@ -1823,6 +1824,7 @@ class ExecutorSubmissionTest {
                 new ExecutorSubmissionService.ProposalAuthority() {
                     @Override
                     public ProposalResult process(TaskProposal proposal) {
+                        await(releaseAuthority);
                         return new ProposalResult.Committed(proposal.correlationId(),
                                 new TaskSnapshot(proposal.proposedTask(), new TaskRevision(2)), List.of(), true);
                     }
@@ -1835,10 +1837,10 @@ class ExecutorSubmissionTest {
 
         var submitted = service.submitTask(
                 new TaskProposal("forward-then-throw", base, task), queueThatForwardsThenThrows);
-        submitted.toCompletableFuture().cancel(true);
         ProposalResult dispatchResult = submitted.toCompletableFuture().get(1, TimeUnit.SECONDS);
         assertEquals(ProposalResult.Failed.CommitCertainty.INDETERMINATE,
                 assertInstanceOf(ProposalResult.Failed.class, dispatchResult).certainty());
+        releaseAuthority.countDown();
         ProposalResult eventual = service.completion("forward-then-throw").orElseThrow()
                 .toCompletableFuture().get(2, TimeUnit.SECONDS);
         assertInstanceOf(ProposalResult.Committed.class, eventual);
