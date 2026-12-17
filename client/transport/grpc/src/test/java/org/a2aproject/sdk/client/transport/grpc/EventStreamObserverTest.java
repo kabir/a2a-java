@@ -86,6 +86,8 @@ class EventStreamObserverTest {
 
         AtomicInteger cancellations = new AtomicInteger();
         EventStreamObserver observer = new EventStreamObserver("1.1", observation, cancellationRequested);
+        assertTrue(cancellationDetached.await(5, TimeUnit.SECONDS),
+                "the expired opening deadline must detach the late call");
         observer.beforeStart(new ClientCallStreamObserver<>() {
             @Override
             public void cancel(String message, Throwable cause) {
@@ -122,8 +124,6 @@ class EventStreamObserverTest {
             public void onCompleted() { }
         });
 
-        assertTrue(cancellationDetached.await(5, TimeUnit.SECONDS),
-                "the expired opening deadline must detach the late call");
         assertTrue(cancellationRequested.get());
         assertEquals(1, cancellations.get(), "a late gRPC call must be cancelled before it can read");
         assertEquals(1, terminals.get(), "the deadline must produce exactly one terminal signal");
