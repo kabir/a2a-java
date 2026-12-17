@@ -264,8 +264,8 @@ public final class TaskMutationPlanner {
         long generation = startingTask.generation();
         Task task = startingTask;
         @Nullable Map<String, Object> metadataUpdate = metadataChanged ? proposed.metadata() : null;
-        boolean terminalStatus = statusChanged && suppliedStatus.state().isFinal();
-        boolean statusObservation = statusChanged || metadataChanged;
+        boolean statusObservation = initial || statusChanged || metadataChanged;
+        boolean terminalStatus = statusObservation && suppliedStatus.state().isFinal();
 
         if (statusObservation && !terminalStatus) {
             generation = nextGeneration(generation);

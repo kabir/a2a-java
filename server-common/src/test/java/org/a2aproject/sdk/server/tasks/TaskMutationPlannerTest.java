@@ -35,6 +35,24 @@ import org.jspecify.annotations.Nullable;
 class TaskMutationPlannerTest {
 
     @Test
+    void initialProposalAlwaysPublishesItsStatus() {
+        OffsetDateTime timestamp = OffsetDateTime.parse("2026-11-17T17:00:00Z");
+        PendingTaskInput opening = new PendingTaskInput(
+                message("open", Role.ROLE_USER, "task-1", "context-1"), List.of(), null, Map.of(),
+                new PendingTaskInput.Admission("task-1", "context-1", "tenant-a", true, true), timestamp);
+        Task proposed = Task.builder().id("task-1").contextId("context-1")
+                .status(new TaskStatus(TaskState.TASK_STATE_SUBMITTED, null, timestamp)).build();
+
+        MutationPlan plan = TaskMutationPlanner.planTaskProposal(null, proposed, opening);
+
+        assertEquals(2, plan.events().size());
+        assertInstanceOf(TaskMessageUpdateEvent.class, plan.events().get(0));
+        assertInstanceOf(TaskStatusUpdateEvent.class, plan.events().get(1));
+        assertEquals(2, plan.task().generation());
+        assertEquals(timestamp, plan.task().status().timestamp());
+    }
+
+    @Test
     void bootstrapAndSeparateStatusUseTheSelectedGenerationTrace() {
         OffsetDateTime receivedAt = OffsetDateTime.parse("2026-11-17T17:00:00Z");
         PendingTaskInput opening = new PendingTaskInput(message("open", Role.ROLE_USER, null, null), List.of(
