@@ -409,6 +409,33 @@ class TransportObservationTest {
     }
 
     @Test
+    void blockedDeadlineDetachDoesNotDelayAnotherOpeningDeadline() throws Exception {
+        CountDownLatch detachStarted = new CountDownLatch(1);
+        CountDownLatch releaseDetach = new CountDownLatch(1);
+        TransportObservation blocked = TransportObservation.create(
+                new SpiCallOptions(Instant.now().plusMillis(10), 1, 8), () -> {
+                    detachStarted.countDown();
+                    try {
+                        if (!releaseDetach.await(2, TimeUnit.SECONDS)) {
+                            throw new AssertionError("test did not release the detach action");
+                        }
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(interrupted);
+                    }
+                });
+        TransportObservation delayed = TransportObservation.create(
+                new SpiCallOptions(Instant.now().plusMillis(100), 1, 8), () -> { });
+
+        assertTrue(detachStarted.await(2, TimeUnit.SECONDS));
+        TransportEnd delayedEnd = delayed.completion().toCompletableFuture().get(2, TimeUnit.SECONDS);
+        assertEquals(TransportEnd.Kind.DEADLINE, delayedEnd.kind());
+        releaseDetach.countDown();
+        assertEquals(TransportEnd.Kind.DEADLINE,
+                blocked.completion().toCompletableFuture().get(2, TimeUnit.SECONDS).kind());
+    }
+
+    @Test
     void invalidDemandErrorDoesNotInterleaveWithAnOnNextSignal() {
         TransportObservation observation = TransportObservation.create(
                 new SpiCallOptions(Instant.now().plusSeconds(10), 1, 8), () -> { });

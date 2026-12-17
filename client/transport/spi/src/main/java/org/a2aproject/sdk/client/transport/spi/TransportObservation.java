@@ -7,6 +7,7 @@ import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
 import java.util.concurrent.ScheduledExecutorService;
@@ -20,6 +21,11 @@ import org.jspecify.annotations.Nullable;
 public final class TransportObservation implements Flow.Publisher<TransportFrame> {
     private static final ScheduledExecutorService DEADLINE_TIMER = Executors.newSingleThreadScheduledExecutor(task -> {
         Thread thread = new Thread(task, "a2a-transport-observation-deadline");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final ExecutorService READ_DETACHER = Executors.newCachedThreadPool(task -> {
+        Thread thread = new Thread(task, "a2a-transport-read-detacher");
         thread.setDaemon(true);
         return thread;
     });
@@ -188,13 +194,19 @@ public final class TransportObservation implements Flow.Publisher<TransportFrame
     private void expireOpening() {
         TimeoutException timeout = new TimeoutException("Transport observation opening deadline exceeded");
         if (finish(TransportEnd.deadline(timeout))) {
-            detachReadOnce();
+            detachReadOnceAsync();
         }
     }
 
     private void detachReadOnce() {
         if (readDetached.compareAndSet(false, true)) {
             cancelAction.run();
+        }
+    }
+
+    private void detachReadOnceAsync() {
+        if (readDetached.compareAndSet(false, true)) {
+            READ_DETACHER.execute(cancelAction);
         }
     }
 
