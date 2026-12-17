@@ -100,7 +100,7 @@ public class ResultAggregator {
         AtomicReference<@Nullable TaskSnapshot> stoppingSnapshot = new AtomicReference<>();
         AtomicReference<@Nullable Task> stoppingTask = new AtomicReference<>();
         AtomicBoolean interrupted = new AtomicBoolean(false);
-        AtomicReference<Throwable> errorRef = new AtomicReference<>();
+        AtomicReference<@Nullable Throwable> errorRef = new AtomicReference<>();
         CompletableFuture<Void> completionFuture = new CompletableFuture<>();
         // Separate future for tracking background consumption completion
         CompletableFuture<Void> consumptionCompletionFuture = new CompletableFuture<>();
@@ -352,7 +352,8 @@ public class ResultAggregator {
                 eventKind,
                 interrupted.get(),
                 consumptionCompletionFuture,
-                matchingSnapshot);
+                matchingSnapshot,
+                errorRef);
     }
 
     private @Nullable Task reconcileTaskStore(boolean blocking) throws A2AError {
@@ -413,11 +414,12 @@ public class ResultAggregator {
     }
 
     public record EventTypeAndInterrupt(EventKind eventType, boolean interrupted,
-            CompletableFuture<Void> consumptionFuture, @Nullable TaskSnapshot committedSnapshot) {
+            CompletableFuture<Void> consumptionFuture, @Nullable TaskSnapshot committedSnapshot,
+            AtomicReference<@Nullable Throwable> error) {
 
         public EventTypeAndInterrupt(EventKind eventType, boolean interrupted,
                 CompletableFuture<Void> consumptionFuture) {
-            this(eventType, interrupted, consumptionFuture, null);
+            this(eventType, interrupted, consumptionFuture, null, new AtomicReference<>());
         }
 
     }

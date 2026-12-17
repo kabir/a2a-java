@@ -90,6 +90,7 @@ import org.a2aproject.sdk.server.tasks.TaskStore;
 import org.a2aproject.sdk.server.tasks.TaskStoreException;
 import org.a2aproject.sdk.server.tasks.WebhookDeliveryVersion;
 import org.a2aproject.sdk.server.util.CdiUtils;
+import org.a2aproject.sdk.spec.util.Utils;
 import org.a2aproject.sdk.server.util.async.EventConsumerExecutorProducer.EventConsumerExecutor;
 import org.a2aproject.sdk.server.util.async.Internal;
 import org.a2aproject.sdk.server.version.ServerVersionPolicy;
@@ -1622,6 +1623,10 @@ public class DefaultRequestHandler implements RequestHandler {
                     if (etai.consumptionFuture() != null) {
                         etai.consumptionFuture().get(consumptionCompletionTimeoutSeconds, SECONDS);
                         LOGGER.debug("DefaultRequestHandler: Step 3 - Consumption completed for task {}", taskId.get());
+                        Throwable lateError = etai.error().get();
+                        if (lateError != null) {
+                            Utils.rethrow(lateError);
+                        }
                     }
 
                     // Step 4: Wait until the queue has nothing left in flight
