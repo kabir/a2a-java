@@ -654,7 +654,7 @@ public class GrpcTransport implements VersionedClientTransport {
         observerReference.set(observer);
         activeObservations.add(observation);
         observation.completion().whenComplete((ignored, failure) -> activeObservations.remove(observation));
-        if (cancellationRequested.get()) {
+        if (cancellationRequested.get() || observation.completion().toCompletableFuture().isDone()) {
             observer.cancel();
             return observation;
         }

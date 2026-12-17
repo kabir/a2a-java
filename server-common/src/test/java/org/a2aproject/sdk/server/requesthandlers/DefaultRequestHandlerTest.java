@@ -3866,6 +3866,7 @@ public class DefaultRequestHandlerTest {
 
         CountDownLatch workingEventProcessing = new CountDownLatch(1);
         CountDownLatch releaseWorkingEvent = new CountDownLatch(1);
+        CountDownLatch releaseErrorEvent = new CountDownLatch(1);
         CountDownLatch failedMutationProcessed = new CountDownLatch(1);
         AtomicReference<TaskStatusUpdateEvent> failedMutation = new AtomicReference<>();
         mainEventBusProcessor.setCallback(new MainEventBusProcessorCallback() {
@@ -3883,6 +3884,12 @@ public class DefaultRequestHandlerTest {
                         && statusUpdate.status().state() == TaskState.TASK_STATE_FAILED) {
                     failedMutation.set(statusUpdate);
                     failedMutationProcessed.countDown();
+                } else if (expectedErrorClass.isInstance(event)) {
+                    try {
+                        releaseErrorEvent.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
                 }
             }
 
@@ -3983,6 +3990,7 @@ public class DefaultRequestHandlerTest {
                     "The agent worker should return to the executor pool without an interrupt flag");
         } finally {
             releaseWorkingEvent.countDown();
+            releaseErrorEvent.countDown();
             controller.shutdownNow();
         }
     }

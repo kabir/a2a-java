@@ -511,8 +511,8 @@ AndroidGetBuilder(SSEParserConfig sseParserConfig, RedirectHeaderPolicy redirect
         @Override
         public void cancel() {
           if (cancelled.compareAndSet(false, true)) {
-            connection.disconnect();
             worker.cancel(true);
+            connection.disconnect();
           }
         }
       };
@@ -670,8 +670,8 @@ AndroidPostBuilder(SSEParserConfig sseParserConfig, RedirectHeaderPolicy redirec
         @Override
         public void cancel() {
           if (cancelled.compareAndSet(false, true)) {
-            connection.disconnect();
             worker.cancel(true);
+            connection.disconnect();
           }
         }
       };
@@ -711,8 +711,8 @@ AndroidPostBuilder(SSEParserConfig sseParserConfig, RedirectHeaderPolicy redirec
         @Override
         public void cancel() {
           if (cancelled.compareAndSet(false, true)) {
-            connection.disconnect();
             worker.cancel(true);
+            connection.disconnect();
           }
         }
       };
