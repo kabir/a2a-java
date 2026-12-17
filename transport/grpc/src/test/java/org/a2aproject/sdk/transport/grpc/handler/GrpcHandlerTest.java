@@ -414,16 +414,18 @@ public class GrpcHandlerTest extends AbstractA2ARequestHandlerTest {
 
         withVersion("1.1", () -> handler.getTask(GetTaskRequest.newBuilder()
                 .setId(MINIMAL_TASK.id()).setCurrentGeneration(0).build(), zero));
+        zero.awaitCompletion(5, TimeUnit.SECONDS);
+        Assertions.assertNull(zero.getError());
         withVersion("1.1", () -> handler.getTask(GetTaskRequest.newBuilder()
                 .setId(MINIMAL_TASK.id()).setCurrentGeneration(7).setTimelineLength(5).build(), positive));
+        positive.awaitCompletion(5, TimeUnit.SECONDS);
+        Assertions.assertNull(positive.getError());
         withVersion("1.1", () -> handler.getTask(GetTaskRequest.newBuilder()
                 .setId(MINIMAL_TASK.id()).setCurrentGeneration(-1).build(), negative));
         zero.awaitCompletion(5, TimeUnit.SECONDS);
-        positive.awaitCompletion(5, TimeUnit.SECONDS);
         negative.awaitCompletion(5, TimeUnit.SECONDS);
 
         Assertions.assertNull(zero.getError());
-        Assertions.assertNull(positive.getError());
         assertGrpcReason(negative, Status.Code.INVALID_ARGUMENT, "INVALID_PARAMS");
         ArgumentCaptor<org.a2aproject.sdk.spec.TaskQueryParams> captor =
                 ArgumentCaptor.forClass(org.a2aproject.sdk.spec.TaskQueryParams.class);
