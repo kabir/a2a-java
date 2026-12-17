@@ -15,6 +15,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jspecify.annotations.Nullable;
 
 /** A bounded, serialized, single-subscriber stream of transport frames. */
@@ -37,7 +38,7 @@ public final class TransportObservation implements Flow.Publisher<TransportFrame
     private final Queue<TransportFrame> pending = new ArrayDeque<>();
     private final CompletableFuture<Void> ready = new CompletableFuture<>();
     private final CompletableFuture<TransportEnd> completion = new CompletableFuture<>();
-    private final ScheduledFuture<?> openingTimer;
+    private final AtomicReference<ScheduledFuture<?>> openingTimer = new AtomicReference<>();
     private Flow.@Nullable Subscriber<? super TransportFrame> subscriber;
     private long requested;
     private long pendingBytes;
@@ -56,7 +57,7 @@ public final class TransportObservation implements Flow.Publisher<TransportFrame
         } catch (ArithmeticException overflow) {
             delayMillis = Long.MAX_VALUE;
         }
-        this.openingTimer = DEADLINE_TIMER.schedule(this::expireOpening, delayMillis, TimeUnit.MILLISECONDS);
+        this.openingTimer.set(DEADLINE_TIMER.schedule(this::expireOpening, delayMillis, TimeUnit.MILLISECONDS));
     }
 
     /** Creates a pending observation. Cancellation detaches the underlying read only. */
@@ -87,7 +88,7 @@ public final class TransportObservation implements Flow.Publisher<TransportFrame
             }
             ready.complete(null);
         }
-        openingTimer.cancel(false);
+        cancelOpeningTimer();
         return true;
     }
 
@@ -184,7 +185,7 @@ public final class TransportObservation implements Flow.Publisher<TransportFrame
             }
         }
         if (accepted) {
-            openingTimer.cancel(false);
+            cancelOpeningTimer();
             completion.complete(terminal);
             drain();
         }
@@ -195,6 +196,13 @@ public final class TransportObservation implements Flow.Publisher<TransportFrame
         TimeoutException timeout = new TimeoutException("Transport observation opening deadline exceeded");
         if (finish(TransportEnd.deadline(timeout))) {
             detachReadOnceAsync();
+        }
+    }
+
+    private void cancelOpeningTimer() {
+        ScheduledFuture<?> timer = openingTimer.get();
+        if (timer != null) {
+            timer.cancel(false);
         }
     }
 

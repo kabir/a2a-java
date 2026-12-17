@@ -409,6 +409,16 @@ class TransportObservationTest {
     }
 
     @Test
+    void immediateOpeningDeadlineAlwaysCompletesBeforeTheTimerIsAssigned() throws Exception {
+        for (int round = 0; round < 1000; round++) {
+            TransportObservation observation = TransportObservation.create(
+                    new SpiCallOptions(Instant.now().minusSeconds(1), 1, 8), () -> { });
+            TransportEnd end = observation.completion().toCompletableFuture().get(1, TimeUnit.SECONDS);
+            assertEquals(TransportEnd.Kind.DEADLINE, end.kind());
+        }
+    }
+
+    @Test
     void blockedDeadlineDetachDoesNotDelayAnotherOpeningDeadline() throws Exception {
         CountDownLatch detachStarted = new CountDownLatch(1);
         CountDownLatch releaseDetach = new CountDownLatch(1);
