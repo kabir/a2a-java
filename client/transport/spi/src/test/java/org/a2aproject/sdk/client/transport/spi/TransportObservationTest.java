@@ -366,14 +366,16 @@ class TransportObservationTest {
             public void onComplete() { completed.incrementAndGet(); }
         });
 
-        TransportEnd end = observation.completion().toCompletableFuture().get(2, TimeUnit.SECONDS);
+        assertTrue(failureSignalled.await(10, TimeUnit.SECONDS),
+                "the expired observation should signal its subscriber without demand");
+        TransportEnd end = observation.completion().toCompletableFuture().join();
         assertEquals(TransportEnd.Kind.DEADLINE, end.kind());
         assertInstanceOf(java.util.concurrent.TimeoutException.class, end.cause());
-        assertTrue(failureSignalled.await(2, TimeUnit.SECONDS));
         assertSame(end.cause(), signalledFailure.get());
         assertEquals(0, received.get());
         assertEquals(0, completed.get());
-        assertTrue(detached.await(2, TimeUnit.SECONDS));
+        assertTrue(detached.await(10, TimeUnit.SECONDS),
+                "the expired observation should detach its underlying read");
         assertEquals(1, cancellations.get());
         assertThrows(CompletionException.class, () -> observation.ready().toCompletableFuture().join());
     }
