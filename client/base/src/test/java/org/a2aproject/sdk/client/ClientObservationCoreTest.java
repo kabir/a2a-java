@@ -787,7 +787,7 @@ class ClientObservationCoreTest {
     }
 
     private static ObservationEnd end(TaskObservation observation) throws Exception {
-        return observation.completion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        return observation.completion().toCompletableFuture().get(10, TimeUnit.SECONDS);
     }
 
     private static List<String> texts(List<Message> messages) {

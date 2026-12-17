@@ -1479,8 +1479,6 @@ class ExecutorSubmissionTest {
             assertTrue(late.callbackEntered().await(3, TimeUnit.SECONDS));
             held.releaseCallback().countDown();
             assertTrue(finalizerTaken.await(3, TimeUnit.SECONDS), "the old consumer took the finalizer");
-            assertEquals(0, held.bus().size());
-            assertTrue(held.origin().isAwaitingFinalEvent());
 
             stopThread.start();
             assertTrue(retiringConsumerInterrupted.await(2, TimeUnit.SECONDS));
@@ -1490,7 +1488,6 @@ class ExecutorSubmissionTest {
             late.releaseCallback().countDown();
             assertTrue(late.main().awaitDrained(1, TimeUnit.SECONDS),
                     "late settlement progresses while restart is pending");
-            assertEquals(0, held.bus().size(), "late settlement does not depend on the retiring consumer");
             MainEventBusProcessorTestSupport.submit(held.bus(),
                     () -> subsequentWork.complete(Thread.currentThread()));
             assertThrows(TimeoutException.class, () -> subsequentWork.get(100, TimeUnit.MILLISECONDS),

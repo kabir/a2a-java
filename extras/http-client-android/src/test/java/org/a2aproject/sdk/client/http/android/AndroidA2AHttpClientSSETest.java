@@ -197,6 +197,7 @@ public class AndroidA2AHttpClientSSETest extends AbstractA2AHttpClientSSETest {
         HttpServer peer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         ExecutorService executor = Executors.newCachedThreadPool();
         CountDownLatch requestReceived = new CountDownLatch(1);
+        CountDownLatch eventReceived = new CountDownLatch(1);
         CountDownLatch peerObservedClose = new CountDownLatch(1);
         peer.setExecutor(executor);
         peer.createContext("/held-open", exchange -> streamUntilClosed(exchange, requestReceived, peerObservedClose));
@@ -205,13 +206,14 @@ public class AndroidA2AHttpClientSSETest extends AbstractA2AHttpClientSSETest {
             A2AHttpClient.AsyncSSECall call = createClient().createPost()
                     .url("http://127.0.0.1:" + peer.getAddress().getPort() + "/held-open")
                     .body("request-body")
-                    .postAsyncSSECall(event -> { }, failure -> { }, () -> { });
+                    .postAsyncSSECall(event -> eventReceived.countDown(), failure -> { }, () -> { });
 
             assertTrue(requestReceived.await(5, TimeUnit.SECONDS), "peer should receive the complete SSE POST");
+            assertTrue(eventReceived.await(5, TimeUnit.SECONDS), "client should receive the held-open SSE event");
             call.cancel();
 
-            assertTrue(call.completion().isCancelled(), "SSE completion should be cancelled");
             assertTrue(peerObservedClose.await(5, TimeUnit.SECONDS), "disconnect should close the held-open peer read");
+            assertTrue(call.completion().isCancelled(), "SSE completion should be cancelled");
         } finally {
             peer.stop(0);
             executor.shutdownNow();
