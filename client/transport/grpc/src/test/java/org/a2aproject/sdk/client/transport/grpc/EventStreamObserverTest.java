@@ -12,6 +12,7 @@ import io.grpc.stub.ClientCallStreamObserver;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -50,9 +51,13 @@ class EventStreamObserverTest {
     @Test
     void expiredDeadlineBeforeObserverInstallationCancelsLateCallAndTerminatesOnce() throws Exception {
         AtomicBoolean cancellationRequested = new AtomicBoolean();
+        CountDownLatch cancellationDetached = new CountDownLatch(1);
         TransportObservation observation = TransportObservation.create(
                 new SpiCallOptions(Instant.now().minusSeconds(1), 2, 1024),
-                () -> cancellationRequested.set(true));
+                () -> {
+                    cancellationRequested.set(true);
+                    cancellationDetached.countDown();
+                });
         assertEquals(TransportEnd.Kind.DEADLINE,
                 observation.completion().toCompletableFuture().get(5, TimeUnit.SECONDS).kind());
 
@@ -117,6 +122,8 @@ class EventStreamObserverTest {
             public void onCompleted() { }
         });
 
+        assertTrue(cancellationDetached.await(5, TimeUnit.SECONDS),
+                "the expired opening deadline must detach the late call");
         assertTrue(cancellationRequested.get());
         assertEquals(1, cancellations.get(), "a late gRPC call must be cancelled before it can read");
         assertEquals(1, terminals.get(), "the deadline must produce exactly one terminal signal");
