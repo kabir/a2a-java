@@ -58,6 +58,7 @@ import org.a2aproject.sdk.spec.TaskState;
 import org.a2aproject.sdk.spec.TaskStatus;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
 import org.a2aproject.sdk.spec.TimelineEntry;
+import org.awaitility.Awaitility;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -521,6 +522,8 @@ class ExecutorSubmissionTest {
             assertNotNull(recovered);
             assertEquals(TaskState.TASK_STATE_FAILED, recovered.status().state());
             assertEquals(active.history(), recovered.history(), "recovery preserves accepted task data");
+            Awaitility.await().atMost(3, TimeUnit.SECONDS)
+                    .until(() -> recoveryStore.currentExecutionClaim(taskId) == null);
             assertNull(recoveryStore.currentExecutionClaim(taskId));
             assertFalse(injectUnknownOutcome.get(), "the injected unknown storage outcome was exercised");
         } finally {
