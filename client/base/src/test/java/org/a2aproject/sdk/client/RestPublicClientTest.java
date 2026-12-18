@@ -139,7 +139,7 @@ class RestPublicClientTest {
         ClientCallInterceptor interceptor = new ClientCallInterceptor() {
             @Override
             public PayloadAndHeaders intercept(String method, @Nullable Object payload, Map<String, String> headers,
-                    @Nullable AgentCard agentCard, @Nullable ClientCallContext context) {
+                    @Nullable AgentCard agentCard, @Nullable ClientCallContext context, @Nullable String tenant) {
                 return new PayloadAndHeaders(payload, Map.of("X-Phase2", "public"));
             }
         };

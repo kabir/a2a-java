@@ -10,6 +10,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.mockserver.model.HttpRequest.request;
 import static org.mockserver.model.HttpResponse.response;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.mockserver.integration.ClientAndServer;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -21,6 +24,7 @@ import java.net.InetSocketAddress;
 import java.net.Authenticator;
 import java.net.CookieHandler;
 import java.net.CookieManager;
+import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.ProxySelector;
 import java.net.ServerSocket;
@@ -32,6 +36,8 @@ import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
@@ -65,6 +71,40 @@ public class JdkA2AHttpClientTest {
         if (collector != null) {
             collector.stop();
         }
+    }
+
+    @Test
+    void normalizedHttpsDefaultPortPreservesHostHeader() throws Exception {
+        HttpsDefaultPortFixture.assertHostPreserved(connection -> new JdkA2AHttpClient(HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .proxy(ProxySelector.of(connection.proxy()))
+                .sslContext(connection.tls()).build()));
+    }
+
+    @Test
+    public void normalizedDefaultPortIsOmittedFromHostHeader() throws Exception {
+        var proxy = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var host = new AtomicReference<String>();
+        proxy.createContext("/", exchange -> {
+            host.set(exchange.getRequestHeaders().getFirst("Host"));
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        proxy.start();
+        try {
+            var jdkClient = HttpClient.newBuilder().proxy(ProxySelector.of(
+                    new InetSocketAddress("127.0.0.1", proxy.getAddress().getPort()))).build();
+            var client = new JdkA2AHttpClient(jdkClient);
+            assertEquals(200, client.createGet().url(HttpEndpoint.normalize("http://example.test/agent")).get().status());
+            assertEquals("example.test", host.get());
+        } finally {
+            proxy.stop(0);
+        }
+    }
+
+    @Test
+    public void encodedPathIsPreservedOnWire() throws Exception {
+        AbstractA2AHttpClientIntegrationTest.assertEncodedPathOnWire(new JdkA2AHttpClient());
     }
 
     @Test
@@ -462,7 +502,7 @@ public class JdkA2AHttpClientTest {
 
     @Test
     public void testConstructorRejectsNullHttpClient() {
-        assertThrows(IllegalArgumentException.class, () -> new JdkA2AHttpClient((java.net.http.HttpClient) null), "foo");
+        assertThrows(IllegalArgumentException.class, () -> new JdkA2AHttpClient((HttpClient) null), "foo");
     }
 
     @Test
@@ -556,6 +596,87 @@ public class JdkA2AHttpClientTest {
     }
 
     @Test
+    public void testSameOriginPostRedirectDoesNotUseSuppliedCookieHandler() throws Exception {
+        server = ClientAndServer.startClientAndServer(0);
+        int port = server.getLocalPort();
+        server.when(request().withMethod("POST").withPath("/redirect"))
+                .respond(response()
+                        .withStatusCode(307)
+                        .withHeader("Location", "http://localhost:" + port + "/target"));
+        server.when(request().withMethod("POST").withPath("/target"))
+                .respond(response().withStatusCode(200).withBody("redirected"));
+
+        CookieManager cookieManager = new CookieManager();
+        cookieManager.put(
+                URI.create("http://localhost:" + port + "/redirect"),
+                Map.of("Set-Cookie", List.of("session=secret; Path=/")));
+        HttpClient suppliedClient = HttpClient.newBuilder()
+                .cookieHandler(cookieManager)
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+
+        A2AHttpResponse result = new JdkA2AHttpClient(suppliedClient).createPost()
+                .url("http://localhost:" + port + "/redirect")
+                .body("{}")
+                .followRedirects(true)
+                .post();
+
+        assertEquals(200, result.status());
+        org.mockserver.model.HttpRequest[] original = server.retrieveRecordedRequests(
+                request().withMethod("POST").withPath("/redirect"));
+        assertEquals(1, original.length);
+        assertEquals("session=secret", original[0].getFirstHeader("Cookie"));
+        org.mockserver.model.HttpRequest[] redirected = server.retrieveRecordedRequests(
+                request().withMethod("POST").withPath("/target"));
+        assertEquals(1, redirected.length);
+        String cookie = redirected[0].getFirstHeader("Cookie");
+        assertTrue(cookie == null || cookie.isEmpty(),
+                "A POST redirect must not allow a supplied CookieHandler to inject cookies");
+    }
+
+    @Test
+    public void testSameOriginPostRedirectDoesNotUseSuppliedAuthenticator() throws Exception {
+        server = ClientAndServer.startClientAndServer(0);
+        int port = server.getLocalPort();
+        String credentials = "Basic " + java.util.Base64.getEncoder()
+                .encodeToString("user:secret".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        server.when(request().withMethod("POST").withPath("/redirect"))
+                .respond(response()
+                        .withStatusCode(307)
+                        .withHeader("Location", "http://localhost:" + port + "/target"));
+        server.when(request().withMethod("POST").withPath("/target").withHeader("Authorization", credentials))
+                .respond(response().withStatusCode(200).withBody("authenticated"));
+        server.when(request().withMethod("POST").withPath("/target"))
+                .respond(response().withStatusCode(401).withHeader("WWW-Authenticate", "Basic realm=\"a2a\""));
+        HttpClient suppliedClient = HttpClient.newBuilder()
+                .authenticator(new Authenticator() {
+                    @Override
+                    protected java.net.PasswordAuthentication getPasswordAuthentication() {
+                        return new java.net.PasswordAuthentication("user", "secret".toCharArray());
+                    }
+                })
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+        JdkA2AHttpClient client = new JdkA2AHttpClient(suppliedClient);
+
+        A2AHttpResponse direct = client.createPost()
+                .url("http://localhost:" + port + "/target")
+                .body("{}")
+                .followRedirects(true)
+                .post();
+        assertEquals(200, direct.status(), "The supplied Authenticator must answer the challenge");
+
+        assertThrows(IOException.class, () -> client.createPost()
+                .url("http://localhost:" + port + "/redirect")
+                .body("{}")
+                .followRedirects(true)
+                .post());
+        assertEquals(1, server.retrieveRecordedRequests(
+                request().withMethod("POST").withPath("/target").withHeader("Authorization", credentials)).length,
+                "A POST redirect must not allow a supplied Authenticator to answer a challenge");
+    }
+
+    @Test
     public void testCrossOriginRedirectPreservesSuppliedProxySelector() throws Exception {
         server = ClientAndServer.startClientAndServer(0);
         collector = ClientAndServer.startClientAndServer(0);
@@ -632,6 +753,55 @@ public class JdkA2AHttpClientTest {
 
         assertEquals(302, response.status(),
                 "GET must not follow native redirects; the SDK always uses a no-redirect client");
+    }
+
+    @Test
+    public void cancellationAfterCompleteResponseDoesNotCancelExchange() throws Exception {
+        AtomicReference<HttpResponse.BodySubscriber<?>> subscriber = new AtomicReference<>();
+        AtomicReference<CompletableFuture<Void>> result = new AtomicReference<>();
+        AtomicBoolean requestCancelled = new AtomicBoolean();
+        HttpClient fakeClient = new StubHttpClient() {
+            @Override
+            public <T> CompletableFuture<HttpResponse<T>> sendAsync(
+                    HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+                subscriber.set(handler.apply(new FakeResponseInfo(200, "application/json")));
+                return new CompletableFuture<>() {
+                    @Override
+                    public boolean cancel(boolean mayInterruptIfRunning) {
+                        requestCancelled.set(true);
+                        return super.cancel(mayInterruptIfRunning);
+                    }
+                };
+            }
+        };
+
+        result.set(new JdkA2AHttpClient(fakeClient).createPost().url("http://example.com/")
+                .body("{}").postAsyncSSE(event -> result.get().cancel(true), error -> {}, () -> {}));
+        subscriber.get().onSubscribe(new NoOpSubscription());
+        subscriber.get().onNext(List.of(ByteBuffer.wrap("{}".getBytes(StandardCharsets.UTF_8))));
+        subscriber.get().onComplete();
+
+        assertTrue(result.get().isCancelled());
+        assertFalse(requestCancelled.get(), "A completed response must not cancel the underlying exchange");
+    }
+
+    @Test
+    public void cancellationWhileResponseIsActiveCancelsExchange() throws Exception {
+        AtomicReference<CompletableFuture<?>> request = new AtomicReference<>();
+        HttpClient fakeClient = new StubHttpClient() {
+            @Override
+            public <T> CompletableFuture<HttpResponse<T>> sendAsync(
+                    HttpRequest httpRequest, HttpResponse.BodyHandler<T> handler) {
+                CompletableFuture<HttpResponse<T>> future = new CompletableFuture<>();
+                request.set(future);
+                return future;
+            }
+        };
+
+        CompletableFuture<Void> result = new JdkA2AHttpClient(fakeClient).createPost()
+                .url("http://example.com/").body("{}").postAsyncSSE(event -> {}, error -> {}, () -> {});
+        result.cancel(true);
+        assertTrue(request.get().isCancelled());
     }
 
     @Test

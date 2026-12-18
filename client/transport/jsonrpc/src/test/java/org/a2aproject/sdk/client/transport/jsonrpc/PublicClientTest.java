@@ -206,7 +206,7 @@ class PublicClientTest {
         ClientCallInterceptor interceptor = new ClientCallInterceptor() {
             @Override
             public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                    org.a2aproject.sdk.spec.AgentCard card, ClientCallContext context) {
+                    org.a2aproject.sdk.spec.AgentCard card, ClientCallContext context, String tenant) {
                 assertEquals("SendMessage", method);
                 assertEquals("from-interceptor", context.getHeaders().get("X-Context"));
                 assertEquals("1.1", headers.get("A2A-Version"));
@@ -489,7 +489,7 @@ class PublicClientTest {
             ClientCallInterceptor interceptor = new ClientCallInterceptor() {
                 @Override
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                        org.a2aproject.sdk.spec.AgentCard card, ClientCallContext context) {
+                        org.a2aproject.sdk.spec.AgentCard card, ClientCallContext context, String tenant) {
                     assertEquals("SendStreamingMessage", method);
                     Map<String, String> intercepted = new java.util.LinkedHashMap<>(headers);
                     intercepted.put("X-Intercepted", "stream");

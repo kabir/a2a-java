@@ -1,6 +1,5 @@
 package org.a2aproject.sdk.spec;
 
-import org.a2aproject.sdk.util.Assert;
 import org.a2aproject.sdk.spec.util.Utils;
 import org.jspecify.annotations.Nullable;
 
@@ -29,8 +28,8 @@ public record TaskQueryParams(String id, @Nullable Integer historyLength, @Nulla
      * @throws IllegalArgumentException if historyLength is negative
      */
     public TaskQueryParams {
-        Assert.checkNotNullParam("id", id);
-        Utils.validateTenant(tenant);
+        ResourceIdValidation.check("taskId", id);
+        Utils.canonicalizeTenant(tenant);
         if (historyLength != null && historyLength < 0) {
             throw new IllegalArgumentException("Invalid history length");
         }
@@ -139,7 +138,7 @@ public record TaskQueryParams(String id, @Nullable Integer historyLength, @Nulla
          */
         public TaskQueryParams build() {
             return new TaskQueryParams(
-                Assert.checkNotNullParam("id", id),
+                ResourceIdValidation.check("taskId", id),
                 historyLength,
                 tenant,
                 currentGeneration,

@@ -75,7 +75,7 @@ class GrpcOwnedCallAdmissionTest {
                 AgentCard card = AgentCard.builder().name("admission").description("admission").version("1")
                         .supportedInterfaces(List.of(descriptor)).capabilities(AgentCapabilities.builder().pushNotifications(true).build())
                         .defaultInputModes(List.of("text")).defaultOutputModes(List.of("text")).skills(List.of()).build();
-                Channel handle = config.getChannelFactory().apply(endpoint);
+                Channel handle = config.getChannelFactory().orElseThrow().apply(endpoint);
                 GrpcTransport owner = GrpcTransport.forInterface(handle, card, descriptor, null);
                 try {
                     int before = streams.get();

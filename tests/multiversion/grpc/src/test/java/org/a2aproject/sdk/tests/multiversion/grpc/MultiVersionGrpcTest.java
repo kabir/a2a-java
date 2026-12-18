@@ -28,6 +28,8 @@ import org.a2aproject.sdk.grpc.A2AServiceGrpc;
 import org.a2aproject.sdk.grpc.GetTaskRequest;
 import org.a2aproject.sdk.server.apps.common.AbstractPairedVersionServerTest;
 import org.a2aproject.sdk.server.apps.common.PairedVersionTestProfile;
+import org.a2aproject.sdk.server.apps.common.AbstractA2AServerTest;
+import org.a2aproject.sdk.server.util.GrpcTestEndpoint;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
@@ -45,7 +47,7 @@ public class MultiVersionGrpcTest extends AbstractPairedVersionServerTest {
     }
 
     public MultiVersionGrpcTest() {
-        super(8081);
+        super(GrpcTestEndpoint.PORT);
     }
 
     @Test
@@ -70,7 +72,7 @@ public class MultiVersionGrpcTest extends AbstractPairedVersionServerTest {
 
     @Override
     protected String getTransportUrl() {
-        return "localhost:8081";
+        return GrpcTestEndpoint.AUTHORITY;
     }
 
     @Override

@@ -848,7 +848,7 @@ public class InMemoryTaskStore implements AtomicTaskStore, TaskStateProvider, Ex
                 .filter(task -> params.statusTimestampAfter() == null ||
                         (task.status() != null &&
                          task.status().timestamp() != null &&
-                         task.status().timestamp().toInstant().isAfter(params.statusTimestampAfter())))
+                         !task.status().timestamp().toInstant().isBefore(params.statusTimestampAfter())))
                 .filter(task -> isReadAuthorized(provider, context, task.id()))
                 .sorted(Comparator.comparing(
                         (Task t) -> (t.status() != null && t.status().timestamp() != null)

@@ -71,7 +71,7 @@ class GrpcLiveTransportTest {
             ClientCallInterceptor interceptor = new ClientCallInterceptor() {
                 @Override
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                        AgentCard card, ClientCallContext context) {
+                        AgentCard card, ClientCallContext context, String tenant) {
                     intercepts.incrementAndGet();
                     assertEquals("SendLiveMessage", method);
                     Map<String, String> updated = new java.util.HashMap<>(headers);
@@ -129,7 +129,7 @@ class GrpcLiveTransportTest {
             ClientCallInterceptor interceptor = new ClientCallInterceptor() {
                 @Override
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                        AgentCard card, ClientCallContext context) {
+                        AgentCard card, ClientCallContext context, String tenant) {
                     intercepts.incrementAndGet();
                     Map<String, String> updated = new java.util.HashMap<>(headers);
                     updated.put("x-live-trace", "frozen");
@@ -528,7 +528,7 @@ class GrpcLiveTransportTest {
             ClientCallInterceptor addArtifact = new ClientCallInterceptor() {
                 @Override
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                        AgentCard card, org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
+                        AgentCard card, org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context, String tenant) {
                     var stream = (StreamRequest) payload;
                     // T07b R3 correction: only blank provisional update IDs keep this bootstrap opener's
                     // identity; an artifact naming another task would change the opener's task target.
@@ -568,7 +568,7 @@ class GrpcLiveTransportTest {
             ClientCallInterceptor breakIdentity = new ClientCallInterceptor() {
                 @Override
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                        AgentCard card, org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
+                        AgentCard card, org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context, String tenant) {
                     var stream = (StreamRequest) payload;
                     return new PayloadAndHeaders(stream.toBuilder().setSendMessage(
                             stream.getSendMessage().toBuilder()
@@ -592,7 +592,7 @@ class GrpcLiveTransportTest {
             ClientCallInterceptor breakArtifactIdentity = new ClientCallInterceptor() {
                 @Override
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                        AgentCard card, org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context) {
+                        AgentCard card, org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext context, String tenant) {
                     var stream = (StreamRequest) payload;
                     var rewritten = org.a2aproject.sdk.grpc.utils.ProtoUtils.ToProto.taskArtifactUpdateEvent(
                             artifact("other-task", "artifact-only-opener", "payload", false, true, 74));
@@ -669,7 +669,7 @@ class GrpcLiveTransportTest {
             ClientCallInterceptor targetOtherTask = new ClientCallInterceptor() {
                 @Override
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                        AgentCard card, ClientCallContext context) {
+                        AgentCard card, ClientCallContext context, String tenant) {
                     StreamRequest stream = (StreamRequest) payload;
                     var update = ToProto.taskArtifactUpdateEvent(
                             artifact("other-task", "other-task-artifact", "payload", false, true, 91));
@@ -700,7 +700,7 @@ class GrpcLiveTransportTest {
             ClientCallInterceptor addInconsistent = new ClientCallInterceptor() {
                 @Override
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                        AgentCard card, ClientCallContext context) {
+                        AgentCard card, ClientCallContext context, String tenant) {
                     StreamRequest stream = (StreamRequest) payload;
                     var update = ToProto.taskArtifactUpdateEvent(
                             artifact("other-task", "inconsistent-artifact", "payload", false, true, 92));

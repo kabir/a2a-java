@@ -1,1 +1,2 @@
 org.a2aproject.sdk.client.TestClientTransportProvider
+org.a2aproject.sdk.client.ClientBuilderTest$UnsupportedRoutingProvider

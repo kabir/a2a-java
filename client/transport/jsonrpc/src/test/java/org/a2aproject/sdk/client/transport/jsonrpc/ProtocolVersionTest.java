@@ -118,7 +118,7 @@ class ProtocolVersionTest {
         ClientCallInterceptor interceptor = new ClientCallInterceptor() {
             @Override
             public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                    AgentCard card, ClientCallContext context) {
+                    AgentCard card, ClientCallContext context, String tenant) {
                 return new PayloadAndHeaders(payload, Map.of("A2A-Version", "1.1", "a2a-version", "1.0"));
             }
         };

@@ -20,13 +20,13 @@ import org.a2aproject.sdk.client.transport.spi.ClientTransportConfig;
 import org.a2aproject.sdk.client.transport.spi.ClientTransportConfigBuilder;
 import org.a2aproject.sdk.client.transport.spi.ClientTransportProvider;
 import org.a2aproject.sdk.client.transport.spi.ClientTransportWrapper;
+import org.a2aproject.sdk.client.transport.spi.interceptors.ClientRoutingInterceptor;
 import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
-
 
 /**
  * Builder for creating instances of {@link Client} to communicate with A2A agents.
@@ -342,6 +342,11 @@ public class ClientBuilder {
             throw new A2AClientException("Invalid provider capability declaration from "
                     + clientTransportProvider.getClass().getName(), failure);
         }
+        if (!clientTransportProvider.supportsTenantRouting()
+                && clientTransportConfig.getInterceptors().stream().anyMatch(ClientRoutingInterceptor.class::isInstance)) {
+            throw new A2AClientException("The selected transport does not support tenant routing");
+        }
+
         return wrap(clientTransportProvider.create(clientTransportConfig, agentCard, agentInterface), clientTransportConfig,
                 Set.copyOf(features));
     }

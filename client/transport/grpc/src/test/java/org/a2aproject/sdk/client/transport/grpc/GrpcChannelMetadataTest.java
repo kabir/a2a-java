@@ -96,7 +96,7 @@ class GrpcChannelMetadataTest {
             ClientCallInterceptor interceptor = new ClientCallInterceptor() {
                 @Override
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                        AgentCard agentCard, ClientCallContext context) {
+                        AgentCard agentCard, ClientCallContext context, String tenant) {
                     if (!"SendLiveMessage".equals(method)) {
                         return new PayloadAndHeaders(payload, headers);
                     }
@@ -158,7 +158,7 @@ class GrpcChannelMetadataTest {
             ClientCallInterceptor appendArtifact = new ClientCallInterceptor() {
                 @Override
                 public PayloadAndHeaders intercept(String method, Object payload, Map<String, String> headers,
-                        AgentCard agentCard, ClientCallContext context) {
+                        AgentCard agentCard, ClientCallContext context, String tenant) {
                     intercepts.incrementAndGet();
                     StreamRequest request = (StreamRequest) payload;
                     var update = org.a2aproject.sdk.grpc.TaskArtifactUpdateEvent.newBuilder()
@@ -395,7 +395,7 @@ class GrpcChannelMetadataTest {
                 })).build().start();
         OwnedGrpcChannel channel = (OwnedGrpcChannel) new GrpcTransportConfigBuilder().managedChannel(
                 GrpcManagedChannelOptions.builder().usePlaintext().authentication(authentication).build())
-                .build().getChannelFactory().apply("localhost:" + server.getPort());
+                .build().getChannelFactory().orElseThrow().apply("localhost:" + server.getPort());
         return new Fixture(server, channel, ingress, streams, versions, authorization, trace, liveRequest,
                 liveCalls, liveFrames, liveRequestSeen, liveInputSeen);
     }

@@ -258,6 +258,25 @@ client.deleteTaskPushNotificationConfigurations(
 
 ### Client Interceptor Payloads
 
+**Migration:** `ClientCallInterceptor.intercept` now has a sixth parameter,
+`@Nullable String tenant`, containing the tenant selected for the call. Update
+custom interceptor implementations to accept it:
+
+```java
+@Override
+public PayloadAndHeaders intercept(String methodName, Object payload,
+        Map<String, String> headers, @Nullable AgentCard agentCard,
+        @Nullable ClientCallContext context, @Nullable String tenant) {
+    return new PayloadAndHeaders(payload, headers);
+}
+```
+
+The built-in REST, JSON-RPC, and gRPC transports initially pass a protobuf
+request builder. An earlier interceptor can return a built message, so an
+interceptor used in a chain may receive either form. To select a different
+tenant, implement `ClientRoutingInterceptor`; ordinary interceptors cannot
+change the selected tenant.
+
 Client call interceptors receive a non-null request payload and must return a
 `PayloadAndHeaders` with a non-null payload. The `PayloadAndHeaders` constructor
 throws `IllegalArgumentException` if the payload is null. Headers may still be
@@ -274,9 +293,9 @@ return new PayloadAndHeaders(payload, updatedHeaders);
 
 For REST extended-agent-card calls, interceptors previously received a null
 payload. They now receive a `GetExtendedAgentCardRequest.Builder` containing
-the tenant, or an empty tenant string when none was supplied. The REST URL uses
-the tenant from the request returned by the interceptor, including when it
-returns a replacement `GetExtendedAgentCardRequest`.
+the selected tenant, or an empty tenant string for an unscoped request. Use
+`ClientRoutingInterceptor.routeTenant()` to choose the tenant before the REST URL
+and credential lookup are determined.
 
 ### JSON-RPC with a Custom HTTP Client
 
@@ -292,6 +311,40 @@ Client client = Client
                 new JSONRPCTransportConfig(new JdkA2AHttpClient(jdkHttpClient)))
         .build();
 ```
+
+With `followRedirects(true)`, a non-streaming POST carrying any header other than the A2A headers,
+standard content negotiation headers such as `Accept` or `User-Agent`, or a W3C trace context header
+still does not follow redirects. See
+[HTTP Redirect Handling](security#http-redirect-handling).
+
+### REST stream and HTTP client lifecycle
+
+Closing a REST transport cancels its active SSE streams. Interrupted streams deliver a
+`CancellationException` to the terminal callback. A stream that already completed normally
+keeps its successful outcome. REST and JSON-RPC close the clients they own when those clients
+implement `AutoCloseable`. The application or container manages injected and shared clients.
+Configuration builders defer default HTTP client selection until the transport has validated
+the endpoint. `getHttpClient()` returns the injected client, or `null` when the transport
+selects a default client.
+
+### Interceptor changes on the wire
+
+REST serializes explicit query defaults such as `historyLength=0` on Get Task and
+`includeArtifacts=false` on List Tasks. An interceptor can clear fields with protobuf
+presence to omit them. For List Tasks, REST also omits empty `contextId` and `pageToken`
+values and an unspecified `status`. Those protobuf fields have implicit defaults.
+
+For v0.3 REST, the List Push Notification Configurations request provides the parent as
+<code>tasks/&#123;id&#125;</code>. The transport appends `/pushNotificationConfigs` and sends an unpaginated list request.
+Get and Delete Push Notification Configuration interceptors both receive the resource name
+<code>tasks/&#123;id&#125;/pushNotificationConfigs/&#123;configId&#125;</code>.
+These protobuf resource names contain the original IDs. Supply raw IDs when replacing
+`name` or `parent` in an interceptor. The transport percent-encodes each ID when
+constructing the HTTP path. For push configuration creation, the effective `parent`
+sets the task in both the URL and the nested configuration name. An explicit
+`configId` takes precedence over the ID in the nested name.
+
+Both gRPC versions honor interceptor replacements that have the expected protobuf request type.
 
 ### Setting a Custom `Host` Header
 
@@ -321,6 +374,10 @@ try (VertxA2AHttpClient httpClient = new VertxA2AHttpClient()) {
 }
 ```
 
+When the SDK manages credentials, the final `Host` must match the authority approved for the
+endpoint. To use a different virtual host, configure an explicit `HttpTargetBinding` and add
+`Host` to the request. See [HTTP credential destinations](security.md#credential-destinations-for-http-transports).
+
 ### REST with a Custom HTTP Client
 
 ```java
@@ -349,6 +406,10 @@ applying transport preferences; an unavailable version fails without negotiation
 fallback. Protocol 0.3 clients remain in their separate compatibility modules.
 
 ### gRPC
+
+For authenticated calls, configure trusted channel bindings and destination-aware credentials as
+described in the [security guide](security#credential-destinations-for-grpc). The example below
+shows a channel factory without SDK-managed authentication.
 
 ```java
 GrpcManagedChannelOptions channelOptions = GrpcManagedChannelOptions.builder().build();
@@ -393,6 +454,63 @@ Client client = Client
         .withTransport(RestTransport.class, new RestTransportConfig())
         .build();
 ```
+
+### Authentication
+
+The SDK does not add credentials to requests by default. Add an `AuthInterceptor` to each transport
+configuration that must authenticate. It reads the security requirements of the Agent Card, selects the
+first alternative whose schemes it can satisfy, and adds a header for each scheme of that alternative.
+A `CredentialService` checks the transport's destination and the scheme name from the Agent Card
+before returning a credential. It returns `null` when no credential matches.
+
+```java
+String approvedDestination = HttpEndpoint.normalizeJsonRpc("https://agent.example/rpc");
+CredentialService credentialService = (destination, schemeName, context) ->
+        approvedDestination.equals(destination) && "bearerAuth".equals(schemeName)
+                ? System.getenv("AGENT_TOKEN")
+                : null;
+
+Client client = Client
+        .builder(agentCard)
+        .withTransport(JSONRPCTransport.class, new JSONRPCTransportConfigBuilder()
+                .addInterceptor(new AuthInterceptor(credentialService))
+                .build())
+        .build();
+```
+
+Choose the approved endpoint from application configuration. `InMemoryContextCredentialService`
+scopes credentials by destination, tenant, session, and scheme, using the `sessionId` entry of the
+`ClientCallContext` state. Use `setTenantCredential` for tenant-scoped calls. See
+[Credential destinations for HTTP transports](security#credential-destinations-for-http-transports).
+
+Use `AuthInterceptor.builder(credentialService)` to change the defaults:
+
+- `mutualTlsConfigured(true)` declares that the transport presents a client certificate, so that mutual
+  TLS schemes of the Agent Card are satisfied. The interceptor cannot see the TLS configuration of the
+  transport, so by default it selects another alternative.
+- `additionalApiKeyHeaders(...)` allows API keys in headers other than the default ones, such as
+  `X-Custom-Key`. The built-in HTTP transports disable POST redirects when an authentication
+  interceptor is configured.
+
+```java
+// An A2AHttpClient whose TLS context presents a client certificate
+A2AHttpClient httpClient = ...
+
+Client client = Client
+        .builder(agentCard)
+        .withTransport(JSONRPCTransport.class, new JSONRPCTransportConfigBuilder()
+                .httpClient(httpClient)
+                .addInterceptor(AuthInterceptor.builder(credentialService)
+                        .mutualTlsConfigured(true)
+                        .additionalApiKeyHeaders(Set.of("X-Custom-Key"))
+                        .build())
+                .build())
+        .build();
+```
+
+`AuthInterceptor_v0_3` offers the same builder for v0.3 agents. See
+[API Key Header Name Validation](security#api-key-header-name-validation) and
+[Security Requirement Alternatives](security#security-requirement-alternatives).
 
 ### SSE Parser Configuration
 

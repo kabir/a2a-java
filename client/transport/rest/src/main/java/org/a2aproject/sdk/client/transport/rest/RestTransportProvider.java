@@ -21,6 +21,11 @@ public class RestTransportProvider implements ClientTransportProvider<RestTransp
     }
 
     @Override
+    public boolean supportsTenantRouting() {
+        return true;
+    }
+
+    @Override
     public String getTransportProtocol() {
         return TransportProtocol.HTTP_JSON.asString();
     }
@@ -30,7 +35,8 @@ public class RestTransportProvider implements ClientTransportProvider<RestTransp
         RestTransportConfig transportConfig = clientTransportConfig == null ? new RestTransportConfig() : clientTransportConfig;
         try {
             return new RestTransport(transportConfig.getHttpClient(), agentCard, agentInterface,
-                    transportConfig.getInterceptors(), transportConfig.isFollowRedirects(),
+                    transportConfig.getInterceptors(),
+                    transportConfig.createPostRedirectPolicy(),
                     () -> A2AHttpClientFactory.createWithOwnership(transportConfig.httpClientConfiguration()));
         } catch (IllegalArgumentException e) {
             throw new A2AClientException("Invalid HTTP transport endpoint", e);

@@ -379,7 +379,7 @@ class ClientGenerationTest {
         return new ClientCallInterceptor() {
             @Override
             public PayloadAndHeaders intercept(String methodName, Object payload, Map<String, String> headers,
-                    AgentCard agentCard, ClientCallContext clientCallContext) {
+                    AgentCard agentCard, ClientCallContext clientCallContext, String tenant) {
                 return intercept.apply(methodName, payload, headers);
             }
         };

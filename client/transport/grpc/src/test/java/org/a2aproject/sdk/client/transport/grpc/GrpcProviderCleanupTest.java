@@ -30,7 +30,7 @@ class GrpcProviderCleanupTest {
     @Test
     void sdkFactoryHandlesAreObservableUntilClosed() throws Exception {
         String target = target();
-        Channel handle = config().getChannelFactory().apply("http://" + target);
+        Channel handle = config().getChannelFactory().orElseThrow().apply("http://" + target);
         try {
             assertEquals(1, channelsFor(target).size());
         } finally {
@@ -63,7 +63,7 @@ class GrpcProviderCleanupTest {
         String target = target();
         AgentInterface descriptor = new AgentInterface("GRPC", "http://" + target, null, "1.1");
         IllegalStateException failure = new IllegalStateException("interceptor configuration unavailable");
-        GrpcTransportConfig failingConfig = new GrpcTransportConfig(config().getChannelFactory()) {
+        GrpcTransportConfig failingConfig = new GrpcTransportConfig(config().getChannelFactory().orElseThrow()) {
             @Override
             public List<ClientCallInterceptor> getInterceptors() {
                 throw failure;

@@ -218,7 +218,7 @@ class GrpcGlobalProviderIsolationTest {
         LoadBalancerRegistry registry = LoadBalancerRegistry.getDefaultRegistry();
         try (Peer peer = new Peer()) {
             for (String version : List.of("1.0", "1.1")) {
-                Channel handle = new GrpcTransportConfigBuilder().managedChannel(options()).build().getChannelFactory().apply(peer.endpoint());
+                Channel handle = new GrpcTransportConfigBuilder().managedChannel(options()).build().getChannelFactory().orElseThrow().apply(peer.endpoint());
                 GrpcTransport transport = GrpcTransport.forInterface(handle, card(peer.endpoint()), descriptor(peer.endpoint(), version), null);
                 HostileBalancer provider = new HostileBalancer("1.0".equals(version) ? "1.1" : "1.0");
                 registry.register(provider);

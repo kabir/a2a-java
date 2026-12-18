@@ -1,55 +1,68 @@
 package org.a2aproject.sdk.client.transport.grpc;
 
+import java.util.Optional;
 import java.util.function.Function;
 
+import org.a2aproject.sdk.client.transport.grpc.binding.GrpcTargetBinding;
 import org.a2aproject.sdk.client.transport.spi.ClientTransportConfig;
+import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.util.Assert;
+
 import io.grpc.Channel;
+import org.jspecify.annotations.Nullable;
 
 /**
- * Configuration for SDK-owned gRPC channels. Use
- * {@link GrpcTransportConfigBuilder#managedChannel(GrpcManagedChannelOptions)}.
- * Each transport owns a dedicated channel and closes it within its configured timeout.
- * TLS with system trust is the default; plaintext requires explicit selection.
- * <p>
- * The legacy factory constructor and getter retain their descriptors. Arbitrary factories
- * are rejected before invocation for both protocol 1.0 and 1.1. SDK-issued factory handles
- * are bound to the selected endpoint and may be claimed by only one transport.
- * <pre>{@code
- * GrpcTransportConfig config = new GrpcTransportConfigBuilder()
- *     .managedChannel(GrpcManagedChannelOptions.builder().build())
- *     .build();
- * }</pre>
+ * Configuration for SDK-owned gRPC channels and trusted channel bindings. SDK-managed
+ * authentication requires a trusted binding so credentials cannot be redirected to another
+ * target. Legacy raw channel factories are retained for compatibility but are rejected by the
+ * transport provider before invocation.
  */
 public class GrpcTransportConfig extends ClientTransportConfig<GrpcTransport> {
 
-    private final Function<String, Channel> channelFactory;
+    private final @Nullable Function<String, Channel> channelFactory;
+    private @Nullable Function<AgentInterface, GrpcTargetBinding> bindingFactory;
+    private boolean allowInsecureAuthentication;
+    private boolean applicationManagedAuthentication;
     private boolean liveFixtureEnabled;
 
-    /**
-     * Retains the legacy factory descriptor. Arbitrary factories are rejected by the provider.
-     * <p>
-     * Consider using {@link GrpcTransportConfigBuilder} instead for a more fluent API.
-     *
-     * @param channelFactory function to create gRPC channels from agent URLs (must not be null)
-     * @throws IllegalArgumentException if channelFactory is null
-     */
+    GrpcTransportConfig() {
+        this.channelFactory = null;
+    }
+
     public GrpcTransportConfig(Function<String, Channel> channelFactory) {
         Assert.checkNotNullParam("channelFactory", channelFactory);
         this.channelFactory = channelFactory;
     }
 
-    /**
-     * Get the configured channel factory.
-     *
-     * @return the channel factory function
-     */
-    public Function<String, Channel> getChannelFactory() {
-        return this.channelFactory;
+    void setBindingFactory(Function<AgentInterface, GrpcTargetBinding> factory) {
+        this.bindingFactory = factory;
     }
 
-    /** Returns whether the process-local A2A 1.1 gRPC live fixture is enabled for this transport. */
-    public boolean isLiveFixtureEnabled() {
+    @Nullable Function<AgentInterface, GrpcTargetBinding> getBindingFactory() {
+        return bindingFactory;
+    }
+
+    void setApplicationManagedAuthentication(boolean enabled) {
+        this.applicationManagedAuthentication = enabled;
+    }
+
+    boolean isApplicationManagedAuthentication() {
+        return applicationManagedAuthentication;
+    }
+
+    void setAllowInsecureAuthentication(boolean allow) {
+        this.allowInsecureAuthentication = allow;
+    }
+
+    boolean isInsecureAuthenticationAllowed() {
+        return allowInsecureAuthentication;
+    }
+
+    public Optional<Function<String, Channel>> getChannelFactory() {
+        return Optional.ofNullable(channelFactory);
+    }
+
+    boolean isLiveFixtureEnabled() {
         return liveFixtureEnabled;
     }
 

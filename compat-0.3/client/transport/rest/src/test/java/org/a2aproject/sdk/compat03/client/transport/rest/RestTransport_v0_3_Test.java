@@ -22,7 +22,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockserver.model.HttpRequest.request;
 import static org.mockserver.model.HttpResponse.response;
 
+import com.google.gson.JsonParser;
+import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -34,9 +39,22 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.logging.Logger;
-
+import java.util.stream.Stream;
+import org.a2aproject.sdk.client.http.HttpEndpoint;
 import org.a2aproject.sdk.compat03.client.transport.spi.interceptors.ClientCallContext_v0_3;
 import org.a2aproject.sdk.compat03.client.transport.spi.interceptors.ClientCallInterceptor_v0_3;
+import org.a2aproject.sdk.compat03.client.transport.spi.interceptors.PayloadAndHeaders_v0_3;
+import org.a2aproject.sdk.compat03.client.transport.spi.interceptors.auth.AuthInterceptor_v0_3;
+import org.a2aproject.sdk.compat03.client.transport.spi.interceptors.auth.InMemoryContextCredentialService_v0_3;
+import org.a2aproject.sdk.compat03.grpc.CancelTaskRequest;
+import org.a2aproject.sdk.compat03.grpc.CreateTaskPushNotificationConfigRequest;
+import org.a2aproject.sdk.compat03.grpc.DeleteTaskPushNotificationConfigRequest;
+import org.a2aproject.sdk.compat03.grpc.GetAgentCardRequestOrBuilder;
+import org.a2aproject.sdk.compat03.grpc.GetTaskPushNotificationConfigRequest;
+import org.a2aproject.sdk.compat03.grpc.GetTaskRequest;
+import org.a2aproject.sdk.compat03.grpc.ListTaskPushNotificationConfigRequest;
+import org.a2aproject.sdk.compat03.grpc.TaskSubscriptionRequest;
+import org.a2aproject.sdk.compat03.spec.A2AClientException_v0_3;
 import org.a2aproject.sdk.compat03.spec.AgentCapabilities_v0_3;
 import org.a2aproject.sdk.compat03.spec.AgentCard_v0_3;
 import org.a2aproject.sdk.compat03.spec.AgentSkill_v0_3;
@@ -48,6 +66,8 @@ import org.a2aproject.sdk.compat03.spec.FilePart_v0_3;
 import org.a2aproject.sdk.compat03.spec.FileWithBytes_v0_3;
 import org.a2aproject.sdk.compat03.spec.FileWithUri_v0_3;
 import org.a2aproject.sdk.compat03.spec.GetTaskPushNotificationConfigParams_v0_3;
+import org.a2aproject.sdk.compat03.spec.HTTPAuthSecurityScheme_v0_3;
+import org.a2aproject.sdk.compat03.spec.InvalidParamsError_v0_3;
 import org.a2aproject.sdk.compat03.spec.ListTaskPushNotificationConfigParams_v0_3;
 import org.a2aproject.sdk.compat03.spec.MessageSendConfiguration_v0_3;
 import org.a2aproject.sdk.compat03.spec.MessageSendParams_v0_3;
@@ -66,11 +86,37 @@ import org.a2aproject.sdk.compat03.spec.TextPart_v0_3;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.ThrowingConsumer;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockserver.integration.ClientAndServer;
 import org.mockserver.matchers.MatchType;
+import org.mockserver.model.HttpRequest;
 import org.mockserver.model.JsonBody;
 
 public class RestTransport_v0_3_Test {
+
+    @ParameterizedTest
+    @ValueSource(strings = {"invalid", "tasks/.."})
+    void invalidInterceptorResourceNamesAreClientInvalidParamsErrors(String name) {
+        ClientCallInterceptor_v0_3 interceptor = new ClientCallInterceptor_v0_3() {
+            @Override
+            public PayloadAndHeaders_v0_3 intercept(String method, Object payload, Map<String, String> headers,
+                    AgentCard_v0_3 card, ClientCallContext_v0_3 context) {
+                ((GetTaskRequest.Builder) payload).setName(name);
+                return new PayloadAndHeaders_v0_3(payload, headers);
+            }
+        };
+        try (var client = new RestTransport_v0_3(null, CARD, CARD.url(), List.of(interceptor))) {
+            var error = assertThrows(A2AClientException_v0_3.class,
+                    () -> client.getTask(new TaskQueryParams_v0_3("valid", 0), null));
+            assertInstanceOf(InvalidParamsError_v0_3.class, error.getCause());
+            assertEquals(0, server.retrieveRecordedRequests(request()).length);
+        }
+    }
 
     private static final Logger LOGGER = Logger.getLogger(RestTransport_v0_3_Test.class.getName());
     private static final Throwable NOT_INVOKED = new Throwable("terminal callback was not delivered");
@@ -98,6 +144,21 @@ public class RestTransport_v0_3_Test {
                 .protocolVersion("0.3.0")
                 .build();
 
+    @ParameterizedTest
+    @ValueSource(strings = {"../../other", "id?other", "id/other", ".."})
+    void rejectsUnsafeTaskIdsBeforeCredentialLookup(String id) {
+        AtomicInteger lookups = new AtomicInteger();
+        AuthInterceptor_v0_3 auth = new AuthInterceptor_v0_3((destination, scheme, context) -> {
+            lookups.incrementAndGet();
+            return "secret";
+        });
+        RestTransport_v0_3 transport = new RestTransport_v0_3(null, CARD, "http://localhost:4001", List.of(auth));
+        assertThrows(InvalidParamsError_v0_3.class, () -> transport.getTask(new TaskQueryParams_v0_3(id), null));
+        assertThrows(InvalidParamsError_v0_3.class, () -> transport.getTaskPushNotificationConfiguration(
+                new GetTaskPushNotificationConfigParams_v0_3("task", "../bad"), null));
+        assertEquals(0, lookups.get());
+    }
+
     @BeforeEach
     public void setUp() throws IOException {
         server = new ClientAndServer(4001);
@@ -117,100 +178,210 @@ public class RestTransport_v0_3_Test {
                 .respond(response().withStatusCode(200).withBody(GET_TASK_TEST_RESPONSE));
         ClientCallInterceptor_v0_3 interceptor = new ClientCallInterceptor_v0_3() {
             @Override
-            public org.a2aproject.sdk.compat03.client.transport.spi.interceptors.PayloadAndHeaders_v0_3 intercept(
+            public PayloadAndHeaders_v0_3 intercept(
                     String method, Object payload, Map<String, String> headers, AgentCard_v0_3 card,
                     ClientCallContext_v0_3 context) {
-                ((org.a2aproject.sdk.compat03.grpc.GetTaskRequest.Builder) payload).setName("tasks/changed");
-                return new org.a2aproject.sdk.compat03.client.transport.spi.interceptors.PayloadAndHeaders_v0_3(payload, null);
+                ((GetTaskRequest.Builder) payload).setName("tasks/changed");
+                return new PayloadAndHeaders_v0_3(payload, null);
             }
         };
         RestTransport_v0_3 client = new RestTransport_v0_3(null, CARD, CARD.url(), List.of(interceptor));
         client.getTask(new TaskQueryParams_v0_3("original"), null);
     }
 
-    @Test
-    public void urlBoundFieldsFollowInterceptorBuilderAndImmutableMessages() throws Exception {
+    @ParameterizedTest
+    @NullAndEmptySource
+    void missingPushConfigurationIdDefaultsBeforeInterception(String configId) throws Exception {
+        String path = "/v1/tasks/task-1/pushNotificationConfigs/task-1";
+        server.when(request().withMethod("GET").withPath(path))
+                .respond(response().withStatusCode(200).withBody(GET_TASK_PUSH_NOTIFICATION_CONFIG_TEST_RESPONSE));
+        ClientCallInterceptor_v0_3 interceptor = new ClientCallInterceptor_v0_3() {
+            @Override
+            public PayloadAndHeaders_v0_3 intercept(String method, Object payload, Map<String, String> headers,
+                    AgentCard_v0_3 card, ClientCallContext_v0_3 context) {
+                var builder = (org.a2aproject.sdk.compat03.grpc.GetTaskPushNotificationConfigRequest.Builder) payload;
+                assertEquals("tasks/task-1/pushNotificationConfigs/task-1", builder.getName());
+                return new PayloadAndHeaders_v0_3(builder, headers);
+            }
+        };
+        try (var client = new RestTransport_v0_3(null, CARD, CARD.url(), List.of(interceptor))) {
+            client.getTaskPushNotificationConfiguration(new GetTaskPushNotificationConfigParams_v0_3("task-1", configId), null);
+            assertEquals(1, server.retrieveRecordedRequests(request().withMethod("GET").withPath(path)).length);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void urlBoundFieldsFollowInterceptorBuilderAndImmutableMessages(boolean immutable) throws Exception {
         this.server.when(request().withMethod("GET").withPath("/v1/tasks/changed")
                 .withQueryStringParameter("historyLength", "5"))
                 .respond(response().withStatusCode(200).withBody(GET_TASK_TEST_RESPONSE));
         this.server.when(request().withMethod("POST").withPath("/v1/tasks/changed:cancel"))
                 .respond(response().withStatusCode(200).withBody(CANCEL_TASK_TEST_RESPONSE));
-        this.server.when(request().withMethod("POST").withPath("/v1/tasks/changed/pushNotificationConfigs"))
+        this.server.when(request().withMethod("POST").withPath("/v1/tasks/changed/pushNotificationConfigs")
+                .withBody(JsonBody.json("""
+                        {"parent":"tasks/changed","config":{"name":"tasks/changed/pushNotificationConfigs"}}
+                        """, MatchType.ONLY_MATCHING_FIELDS)))
                 .respond(response().withStatusCode(200).withBody(SET_TASK_PUSH_NOTIFICATION_CONFIG_TEST_RESPONSE));
         this.server.when(request().withMethod("GET").withPath("/v1/tasks/changed/pushNotificationConfigs/other"))
                 .respond(response().withStatusCode(200).withBody(GET_TASK_PUSH_NOTIFICATION_CONFIG_TEST_RESPONSE));
-        this.server.when(request().withMethod("GET").withPath("/v1/tasks/changed/pushNotificationConfigs")
-                .withQueryStringParameter("pageSize", "12").withQueryStringParameter("pageToken", "a b"))
+        this.server.when(request().withMethod("GET").withPath("/v1/tasks/changed/pushNotificationConfigs"))
                 .respond(response().withStatusCode(200).withBody(LIST_TASK_PUSH_NOTIFICATION_CONFIG_TEST_RESPONSE));
         this.server.when(request().withMethod("DELETE").withPath("/v1/tasks/changed/pushNotificationConfigs/other"))
                 .respond(response().withStatusCode(200));
         this.server.when(request().withMethod("POST").withPath("/v1/tasks/changed:subscribe"))
                 .respond(response().withStatusCode(200).withHeader("Content-Type", "text/event-stream")
                         .withBody(TASK_RESUBSCRIPTION_REQUEST_TEST_RESPONSE));
-        for (boolean immutable : new boolean[] { false, true }) {
-            ClientCallInterceptor_v0_3 interceptor = new ClientCallInterceptor_v0_3() {
-                @Override
-                public org.a2aproject.sdk.compat03.client.transport.spi.interceptors.PayloadAndHeaders_v0_3 intercept(
-                        String method, Object payload, Map<String, String> headers, AgentCard_v0_3 card,
-                        ClientCallContext_v0_3 context) {
-                    Object result = payload;
-                    if (payload instanceof org.a2aproject.sdk.compat03.grpc.GetTaskRequest.Builder b) {
-                        b.setName("tasks/changed").setHistoryLength(5); result = immutable ? b.build() : b;
-                    } else if (payload instanceof org.a2aproject.sdk.compat03.grpc.CancelTaskRequest.Builder b) {
-                        b.setName("tasks/changed"); result = immutable ? b.build() : b;
-                    } else if (payload instanceof org.a2aproject.sdk.compat03.grpc.CreateTaskPushNotificationConfigRequest.Builder b) {
-                        b.setParent("tasks/changed"); result = immutable ? b.build() : b;
-                    } else if (payload instanceof org.a2aproject.sdk.compat03.grpc.GetTaskPushNotificationConfigRequest.Builder b) {
-                        b.setName("tasks/changed/pushNotificationConfigs/other"); result = immutable ? b.build() : b;
-                    } else if (payload instanceof org.a2aproject.sdk.compat03.grpc.ListTaskPushNotificationConfigRequest.Builder b) {
-                        b.setParent("tasks/changed").setPageSize(12).setPageToken("a b"); result = immutable ? b.build() : b;
-                    } else if (payload instanceof org.a2aproject.sdk.compat03.grpc.DeleteTaskPushNotificationConfigRequest.Builder b) {
-                        b.setName("tasks/changed/pushNotificationConfigs/other"); result = immutable ? b.build() : b;
-                    } else if (payload instanceof org.a2aproject.sdk.compat03.grpc.TaskSubscriptionRequest.Builder b) {
-                        b.setName("tasks/changed"); result = immutable ? b.build() : b;
-                    }
-                    return new org.a2aproject.sdk.compat03.client.transport.spi.interceptors.PayloadAndHeaders_v0_3(result, headers);
-                }
-            };
-            RestTransport_v0_3 client = new RestTransport_v0_3(null, CARD, CARD.url(), List.of(interceptor));
-            client.getTask(new TaskQueryParams_v0_3("original", 2), null);
-            client.cancelTask(new TaskIdParams_v0_3("original"), null);
-            client.setTaskPushNotificationConfiguration(new TaskPushNotificationConfig_v0_3("original",
-                    new PushNotificationConfig_v0_3.Builder().url("https://example.com/callback").build()), null);
-            client.getTaskPushNotificationConfiguration(new GetTaskPushNotificationConfigParams_v0_3("original", "old", null), null);
-            client.listTaskPushNotificationConfigurations(new ListTaskPushNotificationConfigParams_v0_3("original"), null);
-            client.deleteTaskPushNotificationConfigurations(new DeleteTaskPushNotificationConfigParams_v0_3("original", "old"), null);
-            CountDownLatch latch = new CountDownLatch(1);
-            client.resubscribe(new TaskIdParams_v0_3("original"), event -> latch.countDown(), error -> {}, null);
-            assertTrue(latch.await(10, TimeUnit.SECONDS));
-        }
-    }
-
-    @Test
-    public void urlBoundOperationsRejectNullInterceptorPayloadBeforeSending() throws Exception {
         ClientCallInterceptor_v0_3 interceptor = new ClientCallInterceptor_v0_3() {
             @Override
-            public org.a2aproject.sdk.compat03.client.transport.spi.interceptors.PayloadAndHeaders_v0_3 intercept(
+            public PayloadAndHeaders_v0_3 intercept(
                     String method, Object payload, Map<String, String> headers, AgentCard_v0_3 card,
                     ClientCallContext_v0_3 context) {
-                return new org.a2aproject.sdk.compat03.client.transport.spi.interceptors.PayloadAndHeaders_v0_3(null, null);
+                Object result = payload;
+                if (payload instanceof GetTaskRequest.Builder b) {
+                    b.setName("tasks/changed").setHistoryLength(5); result = immutable ? b.build() : b;
+                } else if (payload instanceof CancelTaskRequest.Builder b) {
+                    b.setName("tasks/changed"); result = immutable ? b.build() : b;
+                } else if (payload instanceof CreateTaskPushNotificationConfigRequest.Builder b) {
+                    b.setParent("tasks/changed"); result = immutable ? b.build() : b;
+                } else if (payload instanceof GetTaskPushNotificationConfigRequest.Builder b) {
+                    assertEquals("tasks/original/pushNotificationConfigs/old", b.getName());
+                    b.setName("tasks/changed/pushNotificationConfigs/other"); result = immutable ? b.build() : b;
+                } else if (payload instanceof ListTaskPushNotificationConfigRequest.Builder b) {
+                    b.setParent("tasks/changed").setPageSize(12).setPageToken("a b&+?"); result = immutable ? b.build() : b;
+                } else if (payload instanceof DeleteTaskPushNotificationConfigRequest.Builder b) {
+                    assertEquals("tasks/original/pushNotificationConfigs/old", b.getName());
+                    b.setName("tasks/changed/pushNotificationConfigs/other"); result = immutable ? b.build() : b;
+                } else if (payload instanceof TaskSubscriptionRequest.Builder b) {
+                    b.setName("tasks/changed"); result = immutable ? b.build() : b;
+                }
+                return new PayloadAndHeaders_v0_3(result, headers);
             }
         };
         RestTransport_v0_3 client = new RestTransport_v0_3(null, CARD, CARD.url(), List.of(interceptor));
-        List<org.junit.jupiter.api.function.Executable> calls = List.of(
-                () -> client.getTask(new TaskQueryParams_v0_3("original", 2), null),
-                () -> client.cancelTask(new TaskIdParams_v0_3("original"), null),
-                () -> client.setTaskPushNotificationConfiguration(new TaskPushNotificationConfig_v0_3("original",
-                        new PushNotificationConfig_v0_3.Builder().url("https://example.com/callback").build()), null),
-                () -> client.getTaskPushNotificationConfiguration(new GetTaskPushNotificationConfigParams_v0_3("original", "old", null), null),
-                () -> client.listTaskPushNotificationConfigurations(new ListTaskPushNotificationConfigParams_v0_3("original"), null),
-                () -> client.deleteTaskPushNotificationConfigurations(new DeleteTaskPushNotificationConfigParams_v0_3("original", "old"), null),
-                () -> client.resubscribe(new TaskIdParams_v0_3("original"), event -> {}, error -> {}, null));
-        for (org.junit.jupiter.api.function.Executable call : calls) {
-            IllegalArgumentException error = assertThrows(IllegalArgumentException.class, call);
-            assertTrue(error.getMessage().contains("payload"));
+        client.getTask(new TaskQueryParams_v0_3("original", 2), null);
+        client.cancelTask(new TaskIdParams_v0_3("original"), null);
+        client.setTaskPushNotificationConfiguration(new TaskPushNotificationConfig_v0_3("original",
+                new PushNotificationConfig_v0_3.Builder().url("https://example.com/callback").build()), null);
+        client.getTaskPushNotificationConfiguration(new GetTaskPushNotificationConfigParams_v0_3("original", "old", null), null);
+        client.listTaskPushNotificationConfigurations(new ListTaskPushNotificationConfigParams_v0_3("original"), null);
+        var lists = server.retrieveRecordedRequests(request().withMethod("GET")
+                .withPath("/v1/tasks/changed/pushNotificationConfigs")
+                .withQueryStringParameter("pageSize", "12")
+                .withQueryStringParameter("pageToken", "a b&+?"));
+        assertEquals(1, lists.length);
+        client.deleteTaskPushNotificationConfigurations(new DeleteTaskPushNotificationConfigParams_v0_3("original", "old"), null);
+        CountDownLatch latch = new CountDownLatch(1);
+        client.resubscribe(new TaskIdParams_v0_3("original"), event -> latch.countDown(), error -> {}, null);
+        assertTrue(latch.await(10, TimeUnit.SECONDS));
+    }
+
+    @ParameterizedTest
+    @MethodSource("pushConfigurationIds")
+    void createPushConfigurationUsesInterceptedRawIdsInBodyAndEncodesUrl(boolean explicitConfigId, String configId) throws Exception {
+        String taskId = "urn:task:café%2E";
+        String parent = "tasks/" + taskId;
+        var receivedUri = new AtomicReference<URI>();
+        var receivedBody = new AtomicReference<String>();
+        HttpServer capture = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        capture.createContext("/", exchange -> {
+            try (exchange) {
+                receivedUri.set(exchange.getRequestURI());
+                receivedBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                byte[] responseBody = SET_TASK_PUSH_NOTIFICATION_CONFIG_TEST_RESPONSE.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, responseBody.length);
+                exchange.getResponseBody().write(responseBody);
+            }
+        });
+        capture.start();
+        var interceptor = new ClientCallInterceptor_v0_3() {
+            @Override
+            public PayloadAndHeaders_v0_3 intercept(
+                    String method, Object payload, Map<String, String> headers, AgentCard_v0_3 card,
+                    ClientCallContext_v0_3 context) {
+                var builder = (CreateTaskPushNotificationConfigRequest.Builder) payload;
+                assertEquals("tasks/original/pushNotificationConfigs/old", builder.getConfig().getName());
+                builder.setParent(parent);
+                if (explicitConfigId) {
+                    builder.setConfigId(configId);
+                } else {
+                    builder.clearConfigId();
+                    builder.getConfigBuilder().setName("tasks/original/pushNotificationConfigs/" + configId);
+                }
+                return new PayloadAndHeaders_v0_3(builder.build(), headers);
+            }
+        };
+        try (var client = new RestTransport_v0_3(null, CARD,
+                "http://127.0.0.1:" + capture.getAddress().getPort(), List.of(interceptor))) {
+            client.setTaskPushNotificationConfiguration(new TaskPushNotificationConfig_v0_3("original",
+                    new PushNotificationConfig_v0_3.Builder().id("old").url("https://example.com/callback").build()), null);
+
+            URI uri = receivedUri.get();
+            assertEquals("/v1/tasks/urn%3Atask%3Acaf%C3%A9%252E/pushNotificationConfigs", uri.getRawPath());
+            assertEquals("/v1/" + parent + "/pushNotificationConfigs", uri.getPath());
+            var body = JsonParser.parseString(receivedBody.get()).getAsJsonObject();
+            assertEquals(parent, body.get("parent").getAsString());
+            String expectedName = parent + "/pushNotificationConfigs";
+            if (!configId.isBlank()) {
+                expectedName += "/" + configId;
+            } else if (explicitConfigId) {
+                expectedName += "/old";
+            }
+            assertEquals(expectedName,
+                    body.getAsJsonObject("config").get("name").getAsString());
+            if (explicitConfigId) {
+                assertEquals(configId, body.get("configId").getAsString());
+            } else {
+                assertNull(body.get("configId"));
+            }
+        } finally {
+            capture.stop(0);
         }
-        assertEquals(0, server.retrieveRecordedRequests(request()).length);
+    }
+
+    private static Stream<Arguments> pushConfigurationIds() {
+        return Stream.of(Arguments.of(true, "cfg:jalapeño%2f"),
+                Arguments.of(false, "cfg:jalapeño%2f"), Arguments.of(true, "  "), Arguments.of(false, "  "));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("urlBoundOperations")
+    void urlBoundOperationsRejectNullInterceptorPayloadBeforeSending(String operation,
+            ThrowingConsumer<RestTransport_v0_3> call) {
+        ClientCallInterceptor_v0_3 interceptor = new ClientCallInterceptor_v0_3() {
+            @Override
+            public PayloadAndHeaders_v0_3 intercept(
+                    String method, Object payload, Map<String, String> headers, AgentCard_v0_3 card,
+                    ClientCallContext_v0_3 context) {
+                return new PayloadAndHeaders_v0_3(null, null);
+            }
+        };
+        try (var client = new RestTransport_v0_3(null, CARD, CARD.url(), List.of(interceptor))) {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> call.accept(client));
+            assertTrue(error.getMessage().contains("payload"));
+            assertEquals(0, server.retrieveRecordedRequests(request()).length);
+        }
+    }
+
+    private static Stream<Arguments> urlBoundOperations() {
+        return Stream.of(
+                operation("getTask", client -> client.getTask(new TaskQueryParams_v0_3("original", 2), null)),
+                operation("cancelTask", client -> client.cancelTask(new TaskIdParams_v0_3("original"), null)),
+                operation("createPushConfig", client -> client.setTaskPushNotificationConfiguration(
+                        new TaskPushNotificationConfig_v0_3("original",
+                                new PushNotificationConfig_v0_3.Builder().url("https://example.com/callback").build()), null)),
+                operation("getPushConfig", client -> client.getTaskPushNotificationConfiguration(
+                        new GetTaskPushNotificationConfigParams_v0_3("original", "old", null), null)),
+                operation("listPushConfigs", client -> client.listTaskPushNotificationConfigurations(
+                        new ListTaskPushNotificationConfigParams_v0_3("original"), null)),
+                operation("deletePushConfig", client -> client.deleteTaskPushNotificationConfigurations(
+                        new DeleteTaskPushNotificationConfigParams_v0_3("original", "old"), null)),
+                operation("resubscribe", client -> client.resubscribe(new TaskIdParams_v0_3("original"),
+                        event -> {}, error -> {}, null)));
+    }
+
+    private static Arguments operation(String name, ThrowingConsumer<RestTransport_v0_3> call) {
+        return Arguments.of(name, call);
     }
 
     @Test
@@ -222,17 +393,52 @@ public class RestTransport_v0_3_Test {
         AtomicInteger calls = new AtomicInteger();
         ClientCallInterceptor_v0_3 interceptor = new ClientCallInterceptor_v0_3() {
             @Override
-            public org.a2aproject.sdk.compat03.client.transport.spi.interceptors.PayloadAndHeaders_v0_3 intercept(
+            public PayloadAndHeaders_v0_3 intercept(
                     String method, Object payload, Map<String, String> headers, AgentCard_v0_3 card,
                     ClientCallContext_v0_3 context) {
-                assertTrue(payload instanceof org.a2aproject.sdk.compat03.grpc.GetAgentCardRequestOrBuilder);
+                assertTrue(payload instanceof GetAgentCardRequestOrBuilder);
                 calls.incrementAndGet();
-                return new org.a2aproject.sdk.compat03.client.transport.spi.interceptors.PayloadAndHeaders_v0_3(payload, null);
+                return new PayloadAndHeaders_v0_3(payload, null);
             }
         };
         RestTransport_v0_3 client = new RestTransport_v0_3(null, null, CARD.url(), List.of(interceptor));
         assertEquals("GeoSpatial Route Planner Agent Extended", client.getAgentCard(null).name());
         assertEquals(1, calls.get());
+    }
+
+    @Test
+    public void credentialsAreBoundToTheSelectedEndpoint() throws Exception {
+        String agentA = "http://localhost:4001/agent-a/";
+        String agentB = "http://localhost:4001/agent-b";
+        String body = """
+                {"id":"task-1","contextId":"context-1","status":{"state":"TASK_STATE_COMPLETED"}}
+                """;
+        server.when(request().withMethod("GET"))
+                .respond(response().withStatusCode(200).withBody(body));
+        AgentCard_v0_3 card = new AgentCard_v0_3.Builder()
+                .name("agent").description("agent").url(agentA).version("1")
+                .capabilities(new AgentCapabilities_v0_3.Builder().build())
+                .defaultInputModes(List.of("text")).defaultOutputModes(List.of("text")).skills(List.of())
+                .security(List.of(Map.of("bearer", List.of())))
+                .securitySchemes(Map.of("bearer", new HTTPAuthSecurityScheme_v0_3(null, "bearer", "Bearer")))
+                .build();
+        InMemoryContextCredentialService_v0_3 credentials = new InMemoryContextCredentialService_v0_3();
+        credentials.setCredential(HttpEndpoint.normalizeRest(agentA), "session", "bearer", "token-a");
+        AuthInterceptor_v0_3 auth = new AuthInterceptor_v0_3(credentials);
+        ClientCallContext_v0_3 context = new ClientCallContext_v0_3(Map.of("sessionId", "session"), Map.of());
+        TaskQueryParams_v0_3 params = new TaskQueryParams_v0_3("task-1", 0);
+
+        new RestTransport_v0_3(null, card, agentA, List.of(auth)).getTask(params, context);
+        new RestTransport_v0_3(null, card, "http://localhost:4001/agent-a", List.of(auth)).getTask(params, context);
+        new RestTransport_v0_3(null, card, agentB, List.of(auth)).getTask(params, context);
+
+        HttpRequest[] agentARequests = server.retrieveRecordedRequests(request().withPath("/agent-a/v1/tasks/task-1"));
+        assertEquals(2, agentARequests.length);
+        for (HttpRequest agentARequest : agentARequests) {
+            assertEquals("Bearer token-a", agentARequest.getFirstHeader("Authorization"));
+        }
+        assertTrue(server.retrieveRecordedRequests(request().withPath("/agent-b/v1/tasks/task-1"))[0]
+                .getHeader("Authorization").isEmpty());
     }
 
     /**

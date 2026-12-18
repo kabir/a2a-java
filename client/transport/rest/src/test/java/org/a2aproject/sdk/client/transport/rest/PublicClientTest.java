@@ -155,7 +155,7 @@ class PublicClientTest {
         ClientCallInterceptor interceptor = new ClientCallInterceptor() {
             @Override
             public PayloadAndHeaders intercept(String methodName, @Nullable Object payload, Map<String, String> headers,
-                    @Nullable AgentCard agentCard, @Nullable ClientCallContext context) {
+                    @Nullable AgentCard agentCard, @Nullable ClientCallContext context, @Nullable String tenant) {
                 return new PayloadAndHeaders(payload, Map.of("X-Async-Get", "intercepted"));
             }
         };
@@ -253,7 +253,7 @@ class PublicClientTest {
         ClientCallInterceptor interceptor = new ClientCallInterceptor() {
             @Override
             public PayloadAndHeaders intercept(String method, @Nullable Object payload, Map<String, String> headers,
-                    @Nullable AgentCard card, @Nullable ClientCallContext context) {
+                    @Nullable AgentCard card, @Nullable ClientCallContext context, @Nullable String tenant) {
                 assertEquals("SendMessage", method);
                 Map<String, String> result = new java.util.LinkedHashMap<>(headers);
                 result.put("X-Intercepted", "yes");

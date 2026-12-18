@@ -36,6 +36,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import org.a2aproject.sdk.client.transport.grpc.binding.GrpcTargetBinding;
+import org.a2aproject.sdk.client.transport.grpc.internal.A2ACallCredentials;
+import org.a2aproject.sdk.client.transport.grpc.internal.GrpcStubMetadata;
 import org.a2aproject.sdk.client.transport.spi.ClientFeature;
 import org.a2aproject.sdk.client.transport.spi.ClientProtocolVersion;
 import org.a2aproject.sdk.client.transport.spi.LiveOpenParams;
@@ -50,7 +53,11 @@ import org.a2aproject.sdk.client.transport.spi.TransportResult;
 import org.a2aproject.sdk.client.transport.spi.VersionedClientTransport;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallContext;
 import org.a2aproject.sdk.client.transport.spi.interceptors.ClientCallInterceptor;
+import org.a2aproject.sdk.client.transport.spi.interceptors.ClientRequestInterceptors;
+import org.a2aproject.sdk.client.transport.spi.interceptors.ClientRequestInterceptors.RoutedRequest;
 import org.a2aproject.sdk.client.transport.spi.interceptors.PayloadAndHeaders;
+import org.a2aproject.sdk.client.transport.spi.interceptors.auth.AuthInterceptor;
+import org.a2aproject.sdk.common.A2AHeaders;
 import org.a2aproject.sdk.grpc.A2AServiceGrpc;
 import org.a2aproject.sdk.grpc.A2AServiceGrpc.A2AServiceBlockingV2Stub;
 import org.a2aproject.sdk.grpc.A2AServiceGrpc.A2AServiceStub;
@@ -62,6 +69,7 @@ import org.a2aproject.sdk.grpc.utils.ProtoUtils.FromProto;
 import org.a2aproject.sdk.grpc.utils.ProtoUtils.ToProto;
 import org.a2aproject.sdk.grpc.utils.StreamDecodeResult;
 import org.a2aproject.sdk.grpc.utils.StreamDecoder;
+import org.a2aproject.sdk.grpc.utils.RequestTenant;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
 import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.AgentCard;
@@ -79,6 +87,7 @@ import org.a2aproject.sdk.spec.MessageSendParams;
 import org.a2aproject.sdk.spec.ObserveTaskParams;
 import org.a2aproject.sdk.spec.SendInputParams;
 import org.a2aproject.sdk.spec.StreamRequest;
+import org.a2aproject.sdk.spec.SecurityRequirement;
 import org.a2aproject.sdk.spec.StreamingEventKind;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskArtifactUpdateEvent;
@@ -88,20 +97,34 @@ import org.a2aproject.sdk.spec.TaskQueryParams;
 import org.a2aproject.sdk.spec.util.ProtocolVersions;
 import org.a2aproject.sdk.spec.util.Utils;
 import org.a2aproject.sdk.util.InterceptorPayloads;
+import com.google.protobuf.Message;
+import com.google.protobuf.Timestamp;
+import io.grpc.stub.AbstractStub;
 import org.jspecify.annotations.Nullable;
 
 public class GrpcTransport implements VersionedClientTransport {
 
     private final String protocolVersion;
-    private final OwnedGrpcChannel ownedChannel;
+    private static final Metadata.Key<String> EXTENSIONS_KEY = Metadata.Key.of(
+            A2AHeaders.A2A_EXTENSIONS.toLowerCase(),
+            Metadata.ASCII_STRING_MARSHALLER);
+    private static final Metadata.Key<String> VERSION_KEY = Metadata.Key.of(
+            A2AHeaders.A2A_VERSION.toLowerCase(),
+            Metadata.ASCII_STRING_MARSHALLER);
     private final A2AServiceBlockingV2Stub blockingStub;
     private final A2AServiceStub asyncStub;
     private final @Nullable List<ClientCallInterceptor> interceptors;
     private final AgentCard agentCard;
     private final String agentTenant;
+    private final @Nullable OwnedGrpcChannel ownedChannel;
     private final Set<TransportObservation> activeObservations = ConcurrentHashMap.newKeySet();
     private final Set<GrpcLiveSession> activeLiveSessions = ConcurrentHashMap.newKeySet();
     private final boolean liveFixtureEnabled;
+    private final @Nullable String destination;
+    private final @Nullable GrpcTargetBinding targetBinding;
+    private final boolean allowInsecureAuthentication;
+    private final @Nullable AuthInterceptor authentication;
+    private final AtomicBoolean warnedAboutUnsatisfiedRequirements = new AtomicBoolean();
 
     /** Creates a transport using protocol 1.1. Use the version overload to select 1.0. */
     public GrpcTransport(Channel channel, AgentCard agentCard) {
@@ -146,6 +169,16 @@ public class GrpcTransport implements VersionedClientTransport {
         return new GrpcTransport(channel, selected, agentCard, null);
     }
 
+    public static GrpcTransport withBinding(GrpcTargetBinding binding, AgentCard agentCard, @Nullable String agentTenant,
+            @Nullable List<ClientCallInterceptor> interceptors) {
+        return withBinding(binding, agentCard, agentTenant, interceptors, ClientProtocolVersion.DEFAULT, false);
+    }
+
+    public static GrpcTransport withInsecureBinding(GrpcTargetBinding binding, AgentCard agentCard, @Nullable String agentTenant,
+            @Nullable List<ClientCallInterceptor> interceptors) {
+        return withBinding(binding, agentCard, agentTenant, interceptors, ClientProtocolVersion.DEFAULT, true);
+    }
+
     private GrpcTransport(Channel channel, AgentInterface agentInterface, AgentCard agentCard,
             @Nullable List<ClientCallInterceptor> interceptors) {
         this(channel, agentInterface, agentCard, interceptors, false);
@@ -161,10 +194,44 @@ public class GrpcTransport implements VersionedClientTransport {
         this.asyncStub = A2AServiceGrpc.newStub(ownedChannel).withOption(OwnedGrpcChannel.VERSION_OPTION, protocolVersion);
         this.blockingStub = A2AServiceGrpc.newBlockingV2Stub(ownedChannel).withOption(OwnedGrpcChannel.VERSION_OPTION, protocolVersion);
         this.agentCard = agentCard;
-        this.interceptors = interceptors;
         this.liveFixtureEnabled = liveFixtureEnabled && ProtocolVersions.V1_1.equals(protocolVersion);
         Utils.validateTenant(agentInterface.tenant());
         this.agentTenant = normalizeTenant(agentInterface.tenant());
+        this.destination = null;
+        this.targetBinding = null;
+        this.allowInsecureAuthentication = false;
+        this.authentication = findAuthentication(interceptors);
+        if (this.authentication != null) {
+            throw new IllegalArgumentException("gRPC authentication requires a trusted channel binding");
+        }
+        this.interceptors = withoutAuthentication(interceptors);
+    }
+
+    private static GrpcTransport withBinding(GrpcTargetBinding binding, AgentCard agentCard, @Nullable String agentTenant,
+            @Nullable List<ClientCallInterceptor> interceptors, String protocolVersion, boolean allowInsecureAuthentication) {
+        AgentInterface selected = selectTenantInterface(agentCard, agentTenant, protocolVersion);
+        return new GrpcTransport(binding.channel(), binding, selected, agentCard, interceptors, allowInsecureAuthentication,
+                binding.trustedRecipient());
+    }
+
+    private GrpcTransport(Channel channel, @Nullable GrpcTargetBinding binding, AgentInterface agentInterface, AgentCard agentCard,
+            @Nullable List<ClientCallInterceptor> interceptors, boolean allowInsecureAuthentication,
+            @Nullable String destination) {
+        this.protocolVersion = ClientProtocolVersion.validate(agentInterface.protocolVersion());
+        checkNotNullParam("channel", channel);
+        checkNotNullParam("agentCard", agentCard);
+        Utils.validateTenant(agentInterface.tenant());
+        this.destination = destination;
+        this.asyncStub = A2AServiceGrpc.newStub(channel);
+        this.blockingStub = A2AServiceGrpc.newBlockingV2Stub(channel);
+        this.agentCard = agentCard;
+        this.agentTenant = normalizeTenant(agentInterface.tenant());
+        this.targetBinding = binding;
+        this.allowInsecureAuthentication = allowInsecureAuthentication;
+        this.authentication = findAuthentication(interceptors);
+        this.interceptors = withoutAuthentication(interceptors);
+        this.liveFixtureEnabled = false;
+        this.ownedChannel = null;
     }
 
     private static AgentInterface selectTenantInterface(AgentCard card, @Nullable String tenant, String protocolVersion) {
@@ -199,14 +266,42 @@ public class GrpcTransport implements VersionedClientTransport {
         return Set.of(ClientFeature.ORDINARY);
     }
 
-    /**
-     * Resolves the tenant to use, preferring the request tenant over the agent default.
-     *
-     * @param requestTenant the tenant from the request, may be null or blank
-     * @return the tenant to use (request tenant if provided, otherwise agent default)
-     */
     private String resolveTenant(@Nullable String requestTenant) {
-        return (requestTenant == null || requestTenant.isBlank()) ? agentTenant : requestTenant;
+        return requestTenant == null || requestTenant.isBlank() ? agentTenant : requestTenant;
+    }
+
+    private @Nullable A2ACallCredentials credentials(@Nullable ClientCallContext context, @Nullable String tenant) {
+        List<SecurityRequirement> requirements = agentCard.securityRequirements();
+        if (authentication == null || targetBinding == null || requirements == null || requirements.isEmpty()) {
+            return null;
+        }
+        boolean anonymousAllowed = requirements.stream()
+                .anyMatch(requirement -> requirement != null && requirement.schemes().isEmpty());
+        ClientCallContext snapshot = context == null ? null
+                : new ClientCallContext(A2ACallCredentials.snapshotSessionState(context.getState()), Map.of());
+        return new A2ACallCredentials(targetBinding, allowInsecureAuthentication, anonymousAllowed,
+                authentication.sdkManagedHeaderNames(agentCard, snapshot, tenant),
+                recipient -> authentication.resolveCredentials(recipient, tenant, agentCard, snapshot),
+                warnedAboutUnsatisfiedRequirements);
+    }
+
+    private static @Nullable AuthInterceptor findAuthentication(@Nullable List<ClientCallInterceptor> interceptors) {
+        List<AuthInterceptor> auth = interceptors == null ? List.of() : interceptors.stream()
+                .filter(AuthInterceptor.class::isInstance).map(AuthInterceptor.class::cast).toList();
+        if (auth.size() > 1) {
+            throw new IllegalArgumentException("Only one gRPC AuthInterceptor is supported");
+        }
+        return auth.isEmpty() ? null : auth.get(0);
+    }
+
+    private static @Nullable List<ClientCallInterceptor> withoutAuthentication(
+            @Nullable List<ClientCallInterceptor> interceptors) {
+        if (interceptors == null) {
+            return null;
+        }
+        List<ClientCallInterceptor> filtered = interceptors.stream()
+                .filter(interceptor -> !(interceptor instanceof AuthInterceptor)).toList();
+        return filtered.isEmpty() ? null : filtered;
     }
 
     @Override
@@ -274,7 +369,7 @@ public class GrpcTransport implements VersionedClientTransport {
         Map<String, String> headers = ClientProtocolVersion.normalizeHeaders(payloadAndHeaders.getHeaders(),
                 protocolVersion);
         GrpcLiveSession session = new GrpcLiveSession(asyncStub, effective, options, tenant, headers,
-                ownedChannel.authenticationHeaders(), activeObservations, activeLiveSessions);
+                Objects.requireNonNull(ownedChannel).authenticationHeaders(), activeObservations, activeLiveSessions);
         activeLiveSessions.add(session);
         session.start();
         return session;
@@ -725,15 +820,14 @@ public class GrpcTransport implements VersionedClientTransport {
     @Override
     public EventKind sendMessage(MessageSendParams request, @Nullable ClientCallContext context) throws A2AClientException {
         checkNotNullParam("request", request);
-        MessageSendParams tenantRequest = createRequestWithTenant(request);
-
-        org.a2aproject.sdk.grpc.SendMessageRequest sendMessageRequest = createGrpcSendMessageRequest(tenantRequest, context);
-        PayloadAndHeaders payloadAndHeaders = applyInterceptors(SEND_MESSAGE_METHOD, sendMessageRequest,
-                agentCard, context);
+        org.a2aproject.sdk.grpc.SendMessageRequest sendMessageRequest = ToProto.sendMessageRequest(request);
+        RoutedRequest call = applyInterceptors(SEND_MESSAGE_METHOD, sendMessageRequest,
+                request.tenant(), context);
 
         try {
-            A2AServiceBlockingV2Stub stubWithMetadata = createBlockingStubWithMetadata(context, payloadAndHeaders);
-            org.a2aproject.sdk.grpc.SendMessageResponse response = stubWithMetadata.sendMessage(interceptedPayload(payloadAndHeaders, sendMessageRequest));
+            A2AServiceBlockingV2Stub stubWithMetadata = createStubWithMetadata(blockingStub, context, call);
+            org.a2aproject.sdk.grpc.SendMessageResponse response = stubWithMetadata.sendMessage(
+                    InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(), org.a2aproject.sdk.grpc.SendMessageRequest.class, Message.Builder.class, Message.Builder::build));
             if (response.hasMessage()) {
                 return FromProto.message(response.getMessage());
             } else if (response.hasTask()) {
@@ -758,25 +852,24 @@ public class GrpcTransport implements VersionedClientTransport {
             Consumer<Throwable> errorConsumer, @Nullable ClientCallContext context) throws A2AClientException {
         checkNotNullParam("request", request);
         checkNotNullParam("eventConsumer", eventConsumer);
-        MessageSendParams tenantRequest = createRequestWithTenant(request);
-
-        org.a2aproject.sdk.grpc.SendMessageRequest grpcRequest = createGrpcSendMessageRequest(tenantRequest, context);
-        PayloadAndHeaders payloadAndHeaders = applyInterceptors(SEND_STREAMING_MESSAGE_METHOD,
-                grpcRequest, agentCard, context);
+        org.a2aproject.sdk.grpc.SendMessageRequest grpcRequest = ToProto.sendMessageRequest(request);
+        RoutedRequest call = applyInterceptors(SEND_STREAMING_MESSAGE_METHOD,
+                grpcRequest, request.tenant(), context);
         if (ProtocolVersions.V1_1.equals(protocolVersion)) {
-            var effective = interceptedPayload(payloadAndHeaders, grpcRequest);
+            var effective = InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(),
+                    org.a2aproject.sdk.grpc.SendMessageRequest.class, Message.Builder.class, Message.Builder::build);
             TransportObservation observation = startObservation(SpiCallOptions.defaults(),
                     "Failed to send streaming message: ", observer ->
-                            createAsyncStubWithMetadata(context, payloadAndHeaders)
-                                    .sendStreamingMessage(effective, observer));
+                            createStubWithMetadata(asyncStub, context, call).sendStreamingMessage(effective, observer));
             bridgeObservation(observation, eventConsumer, errorConsumer);
             return;
         }
         StreamObserver<org.a2aproject.sdk.grpc.StreamResponse> streamObserver = new EventStreamObserver(eventConsumer, errorConsumer);
 
         try {
-            A2AServiceStub stubWithMetadata = createAsyncStubWithMetadata(context, payloadAndHeaders);
-            stubWithMetadata.sendStreamingMessage(interceptedPayload(payloadAndHeaders, grpcRequest), streamObserver);
+            A2AServiceStub stubWithMetadata = createStubWithMetadata(asyncStub, context, call);
+            stubWithMetadata.sendStreamingMessage(
+                    InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(), org.a2aproject.sdk.grpc.SendMessageRequest.class, Message.Builder.class, Message.Builder::build), streamObserver);
         } catch (StatusRuntimeException e) {
             throw GrpcErrorMapper.mapGrpcError(e, "Failed to send streaming message request: ");
         }
@@ -786,14 +879,20 @@ public class GrpcTransport implements VersionedClientTransport {
     public Task getTask(TaskQueryParams request, @Nullable ClientCallContext context) throws A2AClientException {
         checkNotNullParam("request", request);
         requireSupportedTaskQuery(request);
-        org.a2aproject.sdk.grpc.GetTaskRequest getTaskRequest = ToProto.getTaskRequest(request).toBuilder()
-                .setTenant(resolveTenant(request.tenant())).build();
-        PayloadAndHeaders payloadAndHeaders = applyInterceptors(GET_TASK_METHOD, getTaskRequest,
-                agentCard, context);
+        org.a2aproject.sdk.grpc.GetTaskRequest.Builder requestBuilder = org.a2aproject.sdk.grpc.GetTaskRequest.newBuilder();
+        requestBuilder.setId(request.id());
+        if (request.historyLength() != null) {
+            requestBuilder.setHistoryLength(request.historyLength());
+        }
+        org.a2aproject.sdk.grpc.GetTaskRequest getTaskRequest = requestBuilder.build();
+        RoutedRequest call = applyInterceptors(GET_TASK_METHOD, getTaskRequest,
+                request.tenant(), context);
 
         try {
-            A2AServiceBlockingV2Stub stubWithMetadata = createBlockingStubWithMetadata(context, payloadAndHeaders);
-            org.a2aproject.sdk.grpc.Task response = stubWithMetadata.getTask(interceptedPayload(payloadAndHeaders, getTaskRequest));
+            A2AServiceBlockingV2Stub stubWithMetadata = createStubWithMetadata(blockingStub, context, call);
+            org.a2aproject.sdk.grpc.Task response = stubWithMetadata.getTask(
+                    InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(),
+                            org.a2aproject.sdk.grpc.GetTaskRequest.class, Message.Builder.class, Message.Builder::build));
             if (ProtocolVersions.V1_1.equals(protocolVersion)) {
                 try {
                     return StreamDecoder.decodeTask(response, protocolVersion).task();
@@ -813,13 +912,13 @@ public class GrpcTransport implements VersionedClientTransport {
 
         org.a2aproject.sdk.grpc.CancelTaskRequest cancelTaskRequest = org.a2aproject.sdk.grpc.CancelTaskRequest.newBuilder()
                 .setId(request.id())
-                .setTenant(resolveTenant(request.tenant()))
                 .build();
-        PayloadAndHeaders payloadAndHeaders = applyInterceptors(CANCEL_TASK_METHOD, cancelTaskRequest, agentCard, context);
+        RoutedRequest call = applyInterceptors(CANCEL_TASK_METHOD, cancelTaskRequest, request.tenant(), context);
 
         try {
-            A2AServiceBlockingV2Stub stubWithMetadata = createBlockingStubWithMetadata(context, payloadAndHeaders);
-            return FromProto.task(stubWithMetadata.cancelTask(interceptedPayload(payloadAndHeaders, cancelTaskRequest)));
+            A2AServiceBlockingV2Stub stubWithMetadata = createStubWithMetadata(blockingStub, context, call);
+            return FromProto.task(stubWithMetadata.cancelTask(
+                    InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(), org.a2aproject.sdk.grpc.CancelTaskRequest.class, Message.Builder.class, Message.Builder::build)));
         } catch (StatusRuntimeException | StatusException e) {
             throw GrpcErrorMapper.mapGrpcError(e, "Failed to cancel task: ");
         }
@@ -829,13 +928,40 @@ public class GrpcTransport implements VersionedClientTransport {
     public ListTasksResult listTasks(ListTasksParams request, @Nullable ClientCallContext context) throws A2AClientException {
         checkNotNullParam("request", request);
         requireSupportedListQuery(request);
-        org.a2aproject.sdk.grpc.ListTasksRequest listTasksRequest = ToProto.listTasksParams(request).toBuilder()
-                .setTenant(resolveTenant(request.tenant())).build();
-        PayloadAndHeaders payloadAndHeaders = applyInterceptors(LIST_TASK_METHOD, listTasksRequest, agentCard, context);
+
+        org.a2aproject.sdk.grpc.ListTasksRequest.Builder requestBuilder = org.a2aproject.sdk.grpc.ListTasksRequest.newBuilder();
+        if (request.contextId() != null) {
+            requestBuilder.setContextId(request.contextId());
+        }
+        if (request.status() != null) {
+            requestBuilder.setStatus(ToProto.taskState(request.status()));
+        }
+        if (request.pageSize() != null) {
+            requestBuilder.setPageSize(request.pageSize());
+        }
+        if (request.pageToken() != null) {
+            requestBuilder.setPageToken(request.pageToken());
+        }
+        if (request.historyLength() != null) {
+            requestBuilder.setHistoryLength(request.historyLength());
+        }
+        if (request.statusTimestampAfter() != null) {
+            requestBuilder.setStatusTimestampAfter(
+                    Timestamp.newBuilder()
+                            .setSeconds(request.statusTimestampAfter().getEpochSecond())
+                            .setNanos(request.statusTimestampAfter().getNano())
+                            .build());
+        }
+        if (request.includeArtifacts() != null) {
+            requestBuilder.setIncludeArtifacts(request.includeArtifacts());
+        }
+        org.a2aproject.sdk.grpc.ListTasksRequest listTasksRequest = requestBuilder.build();
+        RoutedRequest call = applyInterceptors(LIST_TASK_METHOD, listTasksRequest, request.tenant(), context);
 
         try {
-            A2AServiceBlockingV2Stub stubWithMetadata = createBlockingStubWithMetadata(context, payloadAndHeaders);
-            org.a2aproject.sdk.grpc.ListTasksResponse grpcResponse = stubWithMetadata.listTasks(interceptedPayload(payloadAndHeaders, listTasksRequest));
+            A2AServiceBlockingV2Stub stubWithMetadata = createStubWithMetadata(blockingStub, context, call);
+            org.a2aproject.sdk.grpc.ListTasksResponse grpcResponse = stubWithMetadata.listTasks(
+                    InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(), org.a2aproject.sdk.grpc.ListTasksRequest.class, Message.Builder.class, Message.Builder::build));
 
             if (ProtocolVersions.V1_1.equals(protocolVersion)) {
                 return StreamDecoder.decodeTaskList(grpcResponse, protocolVersion).value();
@@ -853,15 +979,13 @@ public class GrpcTransport implements VersionedClientTransport {
             @Nullable ClientCallContext context) throws A2AClientException {
         checkNotNullParam("request", request);
 
-        org.a2aproject.sdk.grpc.TaskPushNotificationConfig grpcRequest = ToProto.taskPushNotificationConfig(request)
-                .toBuilder()
-                .setTenant(resolveTenant(request.tenant()))
-                .build();
-        PayloadAndHeaders payloadAndHeaders = applyInterceptors(SET_TASK_PUSH_NOTIFICATION_CONFIG_METHOD, grpcRequest, agentCard, context);
+        org.a2aproject.sdk.grpc.TaskPushNotificationConfig grpcRequest = ToProto.taskPushNotificationConfig(request);
+        RoutedRequest call = applyInterceptors(SET_TASK_PUSH_NOTIFICATION_CONFIG_METHOD, grpcRequest, request.tenant(), context);
 
         try {
-            A2AServiceBlockingV2Stub stubWithMetadata = createBlockingStubWithMetadata(context, payloadAndHeaders);
-            return FromProto.taskPushNotificationConfig(stubWithMetadata.createTaskPushNotificationConfig(interceptedPayload(payloadAndHeaders, grpcRequest)));
+            A2AServiceBlockingV2Stub stubWithMetadata = createStubWithMetadata(blockingStub, context, call);
+            return FromProto.taskPushNotificationConfig(stubWithMetadata.createTaskPushNotificationConfig(
+                    InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(), org.a2aproject.sdk.grpc.TaskPushNotificationConfig.class, Message.Builder.class, Message.Builder::build)));
         } catch (StatusRuntimeException | StatusException e) {
             throw GrpcErrorMapper.mapGrpcError(e, "Failed to create task push notification config: ");
         }
@@ -876,14 +1000,14 @@ public class GrpcTransport implements VersionedClientTransport {
 
         org.a2aproject.sdk.grpc.GetTaskPushNotificationConfigRequest grpcRequest = org.a2aproject.sdk.grpc.GetTaskPushNotificationConfigRequest.newBuilder()
                 .setTaskId(request.taskId())
-                .setTenant(resolveTenant(request.tenant()))
                 .setId(configId == null ? "" : configId)
                 .build();
-        PayloadAndHeaders payloadAndHeaders = applyInterceptors(GET_TASK_PUSH_NOTIFICATION_CONFIG_METHOD, grpcRequest, agentCard, context);
+        RoutedRequest call = applyInterceptors(GET_TASK_PUSH_NOTIFICATION_CONFIG_METHOD, grpcRequest, request.tenant(), context);
 
         try {
-            A2AServiceBlockingV2Stub stubWithMetadata = createBlockingStubWithMetadata(context, payloadAndHeaders);
-            return FromProto.taskPushNotificationConfig(stubWithMetadata.getTaskPushNotificationConfig(interceptedPayload(payloadAndHeaders, grpcRequest)));
+            A2AServiceBlockingV2Stub stubWithMetadata = createStubWithMetadata(blockingStub, context, call);
+            return FromProto.taskPushNotificationConfig(stubWithMetadata.getTaskPushNotificationConfig(
+                    InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(), org.a2aproject.sdk.grpc.GetTaskPushNotificationConfigRequest.class, Message.Builder.class, Message.Builder::build)));
         } catch (StatusRuntimeException | StatusException e) {
             throw GrpcErrorMapper.mapGrpcError(e, "Failed to get task push notification config: ");
         }
@@ -897,16 +1021,16 @@ public class GrpcTransport implements VersionedClientTransport {
 
         org.a2aproject.sdk.grpc.ListTaskPushNotificationConfigsRequest grpcRequest = org.a2aproject.sdk.grpc.ListTaskPushNotificationConfigsRequest.newBuilder()
                 .setTaskId(request.id())
-                .setTenant(resolveTenant(request.tenant()))
                 .setPageSize(request.pageSize())
                 .setPageToken(request.pageToken())
                 .build();
-        PayloadAndHeaders payloadAndHeaders = applyInterceptors(LIST_TASK_PUSH_NOTIFICATION_CONFIG_METHOD,
-                grpcRequest, agentCard, context);
+        RoutedRequest call = applyInterceptors(LIST_TASK_PUSH_NOTIFICATION_CONFIG_METHOD,
+                grpcRequest, request.tenant(), context);
 
         try {
-            A2AServiceBlockingV2Stub stubWithMetadata = createBlockingStubWithMetadata(context, payloadAndHeaders);
-            org.a2aproject.sdk.grpc.ListTaskPushNotificationConfigsResponse grpcResponse = stubWithMetadata.listTaskPushNotificationConfigs(interceptedPayload(payloadAndHeaders, grpcRequest));
+            A2AServiceBlockingV2Stub stubWithMetadata = createStubWithMetadata(blockingStub, context, call);
+            org.a2aproject.sdk.grpc.ListTaskPushNotificationConfigsResponse grpcResponse = stubWithMetadata.listTaskPushNotificationConfigs(
+                    InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(), org.a2aproject.sdk.grpc.ListTaskPushNotificationConfigsRequest.class, Message.Builder.class, Message.Builder::build));
             return FromProto.listTaskPushNotificationConfigsResult(grpcResponse);
         } catch (StatusRuntimeException | StatusException e) {
             throw GrpcErrorMapper.mapGrpcError(e, "Failed to list task push notification configs: ");
@@ -921,13 +1045,13 @@ public class GrpcTransport implements VersionedClientTransport {
         org.a2aproject.sdk.grpc.DeleteTaskPushNotificationConfigRequest grpcRequest = org.a2aproject.sdk.grpc.DeleteTaskPushNotificationConfigRequest.newBuilder()
                 .setTaskId(request.taskId())
                 .setId(request.id())
-                .setTenant(resolveTenant(request.tenant()))
                 .build();
-        PayloadAndHeaders payloadAndHeaders = applyInterceptors(DELETE_TASK_PUSH_NOTIFICATION_CONFIG_METHOD, grpcRequest, agentCard, context);
+        RoutedRequest call = applyInterceptors(DELETE_TASK_PUSH_NOTIFICATION_CONFIG_METHOD, grpcRequest, request.tenant(), context);
 
         try {
-            A2AServiceBlockingV2Stub stubWithMetadata = createBlockingStubWithMetadata(context, payloadAndHeaders);
-            stubWithMetadata.deleteTaskPushNotificationConfig(interceptedPayload(payloadAndHeaders, grpcRequest));
+            A2AServiceBlockingV2Stub stubWithMetadata = createStubWithMetadata(blockingStub, context, call);
+            stubWithMetadata.deleteTaskPushNotificationConfig(
+                    InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(), org.a2aproject.sdk.grpc.DeleteTaskPushNotificationConfigRequest.class, Message.Builder.class, Message.Builder::build));
         } catch (StatusRuntimeException | StatusException e) {
             throw GrpcErrorMapper.mapGrpcError(e, "Failed to delete task push notification config: ");
         }
@@ -940,17 +1064,16 @@ public class GrpcTransport implements VersionedClientTransport {
         checkNotNullParam("eventConsumer", eventConsumer);
 
         org.a2aproject.sdk.grpc.SubscribeToTaskRequest grpcRequest = org.a2aproject.sdk.grpc.SubscribeToTaskRequest.newBuilder()
-                .setTenant(resolveTenant(request.tenant()))
                 .setId(request.id())
                 .build();
-        PayloadAndHeaders payloadAndHeaders = applyInterceptors(SUBSCRIBE_TO_TASK_METHOD, grpcRequest, agentCard, context);
+        RoutedRequest call = applyInterceptors(SUBSCRIBE_TO_TASK_METHOD, grpcRequest, request.tenant(), context);
 
         if (ProtocolVersions.V1_1.equals(protocolVersion)) {
-            var effective = interceptedPayload(payloadAndHeaders, grpcRequest);
+            var effective = InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(),
+                    org.a2aproject.sdk.grpc.SubscribeToTaskRequest.class, Message.Builder.class, Message.Builder::build);
             TransportObservation observation = startObservation(SpiCallOptions.defaults(),
                     "Failed to subscribe to task: ", observer ->
-                            createAsyncStubWithMetadata(context, payloadAndHeaders)
-                                    .subscribeToTask(effective, observer));
+                            createStubWithMetadata(asyncStub, context, call).subscribeToTask(effective, observer));
             bridgeObservation(observation, eventConsumer, errorConsumer);
             return;
         }
@@ -958,38 +1081,24 @@ public class GrpcTransport implements VersionedClientTransport {
         StreamObserver<org.a2aproject.sdk.grpc.StreamResponse> streamObserver = new EventStreamObserver(eventConsumer, errorConsumer);
 
         try {
-            A2AServiceStub stubWithMetadata = createAsyncStubWithMetadata(context, payloadAndHeaders);
-            stubWithMetadata.subscribeToTask(interceptedPayload(payloadAndHeaders, grpcRequest), streamObserver);
+            A2AServiceStub stubWithMetadata = createStubWithMetadata(asyncStub, context, call);
+            stubWithMetadata.subscribeToTask(
+                    InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(), org.a2aproject.sdk.grpc.SubscribeToTaskRequest.class, Message.Builder.class, Message.Builder::build), streamObserver);
         } catch (StatusRuntimeException e) {
             throw GrpcErrorMapper.mapGrpcError(e, "Failed to subscribe to task: ");
         }
     }
 
-    /**
-     * Ensure tenant is set, using agent default if not provided in request
-     *
-     * @param request the initial request.
-     * @return the updated request with the tenant set.
-     */
-    private MessageSendParams createRequestWithTenant(MessageSendParams request) {
-        return MessageSendParams.builder()
-                .configuration(request.configuration())
-                .message(request.message())
-                .metadata(request.metadata())
-                .tenant(resolveTenant(request.tenant()))
-                .build();
-    }
-
     @Override
     public AgentCard getExtendedAgentCard(GetExtendedAgentCardParams params, @Nullable ClientCallContext context) throws A2AClientException {
         GetExtendedAgentCardRequest request = GetExtendedAgentCardRequest.newBuilder()
-                .setTenant(resolveTenant(params.tenant()))
                 .build();
-        PayloadAndHeaders payloadAndHeaders = applyInterceptors(GET_EXTENDED_AGENT_CARD_METHOD, request, agentCard, context);
+        RoutedRequest call = applyInterceptors(GET_EXTENDED_AGENT_CARD_METHOD, request, params.tenant(), context);
 
         try {
-            A2AServiceBlockingV2Stub stubWithMetadata = createBlockingStubWithMetadata(context, payloadAndHeaders);
-            org.a2aproject.sdk.grpc.AgentCard response = stubWithMetadata.getExtendedAgentCard(interceptedPayload(payloadAndHeaders, request));
+            A2AServiceBlockingV2Stub stubWithMetadata = createStubWithMetadata(blockingStub, context, call);
+            org.a2aproject.sdk.grpc.AgentCard response = stubWithMetadata.getExtendedAgentCard(
+                    InterceptorPayloads.buildAndCast(call.payloadAndHeaders().getPayload(), GetExtendedAgentCardRequest.class, Message.Builder.class, Message.Builder::build));
 
             return FromProto.agentCard(response);
         } catch (StatusRuntimeException | StatusException e) {
@@ -1023,7 +1132,9 @@ public class GrpcTransport implements VersionedClientTransport {
             }
         }
         try {
-            ownedChannel.close();
+            if (ownedChannel != null) {
+                ownedChannel.close();
+            }
         } catch (RuntimeException failure) {
             if (closeFailure == null) {
                 closeFailure = failure;
@@ -1102,13 +1213,41 @@ public class GrpcTransport implements VersionedClientTransport {
                 ClientProtocolVersion.normalizeHeaders(clientCallContext != null ? clientCallContext.getHeaders() : Map.of(), protocolVersion));
         if (interceptors != null && !interceptors.isEmpty()) {
             for (ClientCallInterceptor interceptor : interceptors) {
-                payloadAndHeaders = interceptor.intercept(methodName, payloadAndHeaders.getPayload(),
-                        payloadAndHeaders.getHeaders(), agentCard, clientCallContext);
+                payloadAndHeaders = interceptor.intercept(destination, methodName, payloadAndHeaders.getPayload(),
+                        payloadAndHeaders.getHeaders(), agentCard, clientCallContext, agentTenant);
                 payloadAndHeaders = new PayloadAndHeaders(payloadAndHeaders.getPayload(),
                         ClientProtocolVersion.normalizeHeaders(payloadAndHeaders.getHeaders(), protocolVersion));
             }
         }
         return payloadAndHeaders;
+    }
+
+    private <S extends AbstractStub<S>> S createStubWithMetadata(S stub, @Nullable ClientCallContext context,
+            RoutedRequest call) {
+        A2ACallCredentials callCredentials = credentials(context, call.tenant());
+        Metadata metadata = new Metadata();
+        metadata.put(VERSION_KEY, AgentInterface.CURRENT_PROTOCOL_VERSION);
+        if (context != null && context.getHeaders() != null) {
+            for (Map.Entry<String, String> header : context.getHeaders().entrySet()) {
+                String value = header.getValue();
+                if (value != null) {
+                    if (A2AHeaders.A2A_VERSION.equalsIgnoreCase(header.getKey())) {
+                        metadata.put(VERSION_KEY, value);
+                    } else if (A2AHeaders.A2A_EXTENSIONS.equalsIgnoreCase(header.getKey())) {
+                        metadata.put(EXTENSIONS_KEY, value);
+                    }
+                }
+            }
+        }
+        return GrpcStubMetadata.attach(stub, metadata, call.payloadAndHeaders().getHeaders(),
+                callCredentials == null ? Set.of() : callCredentials.sdkManagedHeaderNames(), callCredentials);
+    }
+
+    private RoutedRequest applyInterceptors(String methodName, Message payload, @Nullable String requestTenant, @Nullable ClientCallContext context) {
+        return ClientRequestInterceptors.apply(ClientRequestInterceptors.Request.builder(methodName, payload.toBuilder(),
+                RequestTenant::setOnBuilder, RequestTenant::canonicalizeUnchanged)
+                .interceptors(interceptors).destination(destination).requestTenant(requestTenant).defaultTenant(agentTenant)
+                .headers(context == null ? null : context.getHeaders()).agentCard(agentCard).context(context).build());
     }
 
 }

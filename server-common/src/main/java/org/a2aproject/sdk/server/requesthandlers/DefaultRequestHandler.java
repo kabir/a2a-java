@@ -1500,6 +1500,19 @@ public class DefaultRequestHandler implements RequestHandler {
             queue = queueManager.createOrTap(queueTaskId);
             createdQueue.set(queue);
             retainOpening(queue, mss);
+
+            // Store push notification config SYNCHRONOUSLY for new tasks before agent starts (mirrors streaming logic)
+            // This ensures config is available when MainEventBusProcessor sends push notifications,
+            // including for an agent that finishes before its first event is consumed here
+            // For existing tasks, config is stored in initMessageSend()
+            if (mss.task() == null && shouldAddPushInfo(params)) {
+                LOGGER.debug("Storing push notification config for new task {} EARLY (original taskId from params: {})",
+                        queueTaskId, params.message().taskId());
+                String version = context != null ? context.getRequestedProtocolVersion() : null;
+                pushConfigStore.setInfo(TaskPushNotificationConfig.builder(params.configuration().taskPushNotificationConfig())
+                        .taskId(queueTaskId).build(), version);
+            }
+
             resultAggregator = new ResultAggregator(mss.taskManager, null, executor, eventConsumerExecutor,
                             SECONDS.toNanos(reconciliationTimeoutSeconds));
 

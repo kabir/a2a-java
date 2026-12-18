@@ -191,7 +191,7 @@ class GrpcOwnedChannelTest {
     @Test
     void endpointMismatchDoesNotConsumeCorrectHandle() throws Exception {
         try (Peer peer = new Peer()) {
-            Channel handle = new GrpcTransportConfigBuilder().managedChannel(options(Map.of())).build().getChannelFactory().apply(peer.endpoint());
+            Channel handle = new GrpcTransportConfigBuilder().managedChannel(options(Map.of())).build().getChannelFactory().orElseThrow().apply(peer.endpoint());
             assertThrows(A2AClientException.class, () -> GrpcTransport.forInterface(handle, card(peer.endpoint()),
                     descriptor(peer.endpoint() + "/other", "1.1"), null));
             GrpcTransport owner = GrpcTransport.forInterface(handle, card(peer.endpoint()), descriptor(peer.endpoint(), "1.1"), null);
@@ -207,7 +207,7 @@ class GrpcOwnedChannelTest {
     @Test
     void secondOwnerRejectionDoesNotCloseExistingOwner() throws Exception {
         try (Peer peer = new Peer()) {
-            Channel handle = new GrpcTransportConfigBuilder().managedChannel(options(Map.of())).build().getChannelFactory().apply(peer.endpoint());
+            Channel handle = new GrpcTransportConfigBuilder().managedChannel(options(Map.of())).build().getChannelFactory().orElseThrow().apply(peer.endpoint());
             GrpcTransport owner = GrpcTransport.forInterface(handle, card(peer.endpoint()), descriptor(peer.endpoint(), "1.0"), null);
             try {
                 assertThrows(A2AClientException.class, () -> GrpcTransport.forInterface(handle, card(peer.endpoint()),
@@ -224,7 +224,7 @@ class GrpcOwnedChannelTest {
     @Test
     void concurrentClaimsProduceOneOwner() throws Exception {
         try (Peer peer = new Peer()) {
-            Channel handle = new GrpcTransportConfigBuilder().managedChannel(options(Map.of())).build().getChannelFactory().apply(peer.endpoint());
+            Channel handle = new GrpcTransportConfigBuilder().managedChannel(options(Map.of())).build().getChannelFactory().orElseThrow().apply(peer.endpoint());
             ExecutorService executor = Executors.newFixedThreadPool(2);
             CountDownLatch start = new CountDownLatch(1);
             List<Future<GrpcTransport>> claims = new ArrayList<>();
@@ -284,7 +284,7 @@ class GrpcOwnedChannelTest {
     @Test
     void closedHandleRejectsReattachmentAndCalls() throws Exception {
         try (Peer peer = new Peer()) {
-            Channel handle = new GrpcTransportConfigBuilder().managedChannel(options(Map.of())).build().getChannelFactory().apply(peer.endpoint());
+            Channel handle = new GrpcTransportConfigBuilder().managedChannel(options(Map.of())).build().getChannelFactory().orElseThrow().apply(peer.endpoint());
             GrpcTransport owner = GrpcTransport.forInterface(handle, card(peer.endpoint()), descriptor(peer.endpoint(), "1.1"), null);
             owner.close();
             owner.close();
